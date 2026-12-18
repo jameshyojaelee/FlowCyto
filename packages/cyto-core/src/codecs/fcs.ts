@@ -220,7 +220,7 @@ export function detectModality(
       ),
   ).length;
   if (
-    cyt.includes('cytof') ||
+    /\bcytof\b/i.test(cyt) ||
     cyt.includes('helios') ||
     cyt.includes('fluidigm') ||
     /\bcytof\s*xt\b/i.test(cyt) ||

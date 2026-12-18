@@ -66,7 +66,7 @@ const BaseGateSchema = z.object({
     .object({
       confidence: finiteNumber.optional(),
       rationale: z.string().optional(),
-      proposedBy: z.enum(['user', 'ai', 'template', 'wsp', 'gatingml']).optional(),
+      proposedBy: z.enum(['user', 'ai', 'template', 'wsp', 'gatingml', 'xit']).optional(),
       fmoChecked: z.boolean().optional(),
     })
     .optional(),

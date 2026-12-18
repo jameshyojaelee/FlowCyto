@@ -7,6 +7,7 @@ import type {
 } from '../types.js';
 import { parseGatingMl } from './gatingml.js';
 import { parseWsp } from './wsp.js';
+import { isXitBytes, parseXit } from './xit.js';
 import { escapeXml, findChildren, findDescendants, getAttr, parseXml } from './xml.js';
 
 export type MatrixFormat = 'csv' | 'tsv' | 'mtx' | 'flowjo-xml' | 'cytobank-csv' | 'omiq-csv';
@@ -244,7 +245,7 @@ ${rows.join('\n')}
   return [header, ...rows].join('\n') + '\n';
 }
 
-export type MigrationSourceType = 'wsp' | 'gatingml' | 'matrix' | 'cytobank' | 'omiq' | 'fcs-express';
+export type MigrationSourceType = 'wsp' | 'xit' | 'gatingml' | 'matrix' | 'cytobank' | 'omiq' | 'fcs-express';
 
 export interface MigrationReport {
   sourceType: MigrationSourceType;
@@ -265,16 +266,19 @@ export function migrateWorkspace(options: {
   sourceType?: MigrationSourceType;
   fileName?: string;
   content: string;
+  contentBytes?: Uint8Array;
   workspaceName?: string;
 }): MigrationReport {
-  const { content, fileName = 'imported', workspaceName } = options;
+  const { content, contentBytes, fileName = 'imported', workspaceName } = options;
   const trimmed = content.trim();
   const warnings: string[] = [];
 
   let sourceType: MigrationSourceType = options.sourceType ?? 'wsp';
   if (!options.sourceType) {
     const lower = fileName.toLowerCase();
-    if (lower.endsWith('.wsp') || trimmed.includes('<Workspace')) {
+    if (lower.endsWith('.xit') || lower.endsWith('.xitm') || lower.endsWith('.xitc') || (contentBytes && isXitBytes(contentBytes))) {
+      sourceType = 'xit';
+    } else if (lower.endsWith('.wsp') || trimmed.includes('<Workspace')) {
       sourceType = 'wsp';
     } else if (trimmed.includes('Gating-ML')) {
       sourceType = 'gatingml';
@@ -343,7 +347,30 @@ export function migrateWorkspace(options: {
 
   let sampleGates: Record<string, GateNode[]> | undefined;
 
-  if (sourceType === 'wsp') {
+  if (sourceType === 'xit') {
+    if (!contentBytes || contentBytes.length === 0) {
+      throw new Error(`CytExpert "${fileName}" requires binary bytes (pass contentBytes).`);
+    }
+    const xit = parseXit(contentBytes, fileName);
+    workspace.gates = xit.gates;
+    workspace.transforms = xit.transforms;
+    if (xit.cytometer?.model) {
+      workspace.description = `Migrated from Beckman Coulter CytExpert (${xit.cytometer.model}, ${fileName})`;
+    }
+    if (xit.warnings.length > 0) warnings.push(...xit.warnings);
+    for (const s of xit.samples) {
+      workspace.samples.push({
+        id: s.uid,
+        name: s.name,
+        filePath: s.fileName,
+        groupId: workspace.groups[0]?.id ?? 'all_samples',
+        modality: 'conventional',
+      });
+    }
+    for (const m of xit.spilloverMatrices) {
+      workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+    }
+  } else if (sourceType === 'wsp') {
     const wsp = parseWsp(trimmed);
     workspace.gates = wsp.gates;
     workspace.transforms = wsp.transforms;

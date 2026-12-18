@@ -947,3 +947,75 @@ test('web Save and Save As use File System Access picker when supported and hand
   ]);
   expect(summary.writes.every((w) => w.bytes > 100)).toBe(true);
 });
+
+test('Send to SigCurve live BroadcastChannel sync and URL-hash raw-deflate handoff roundtrip', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const openedUrls: string[] = [];
+    const bcReceived: unknown[] = [];
+    let ackLive = false;
+    Object.assign(window, {
+      __sigcurveOpenedUrls: openedUrls,
+      __sigcurveBcReceived: bcReceived,
+      __setSigCurveAck: (v: boolean) => {
+        ackLive = v;
+      },
+      open: (url?: string | URL) => {
+        openedUrls.push(String(url ?? ''));
+        return null;
+      },
+    });
+    const listener = new BroadcastChannel('biosuite-handoff-v1');
+    listener.onmessage = (e) => {
+      const msg = e.data as { type?: string; payload?: { handoffId?: string } };
+      if (msg?.type === 'suite_handoff') {
+        bcReceived.push(msg.payload);
+        if (ackLive) {
+          listener.postMessage({
+            type: 'suite_handoff_ack',
+            handoffId: msg.payload?.handoffId,
+            ok: true,
+          });
+        }
+      }
+    };
+  });
+  await page.reload();
+  const id = (key: string) => page.getByTestId(key);
+  await id('tab-stats').click();
+  await expect(id('send-to-sigcurve')).toHaveText('Send to SigCurve →');
+
+  // First click (no live SigCurve tab ACK): opens URL hash #handoff=z1.<raw-deflate-base64url>
+  await id('send-to-sigcurve').click();
+  await expect(id('send-to-sigcurve')).toHaveText('Sync to SigCurve ↻');
+  const urls = await page.evaluate(() => (window as unknown as { __sigcurveOpenedUrls: string[] }).__sigcurveOpenedUrls);
+  expect(urls).toHaveLength(1);
+  expect(urls[0]).toMatch(/^https:\/\/jameshyojaelee\.github\.io\/SigCurve\/#handoff=z1\.[A-Za-z0-9_-]+$/);
+
+  // Verify the URL hash inflates cleanly with raw RFC 1951 deflate (matching SigCurve fflate.inflateSync)
+  const b64url = urls[0].split('#handoff=z1.')[1];
+  const { inflateRawSync } = await import('node:zlib');
+  const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
+  const inflated = JSON.parse(inflateRawSync(Buffer.from(padded, 'base64')).toString('utf8')) as {
+    protocol: string;
+    sourceApp: string;
+    handoffId: string;
+    tables: Array<{ id: string; rowTitles: string[]; columns: Array<{ name: string; values: unknown[] }> }>;
+    pzfxXml?: string;
+  };
+  expect(inflated.protocol).toBe('sigcurve-handoff-v1');
+  expect(inflated.sourceApp).toBe('FlowCyto');
+  expect(inflated.pzfxXml).toBeUndefined();
+  expect(inflated.tables.map((t) => t.id)).toEqual(['fc-pct-parent', 'fc-mfi']);
+  expect(inflated.tables[0].rowTitles.length).toBeGreaterThanOrEqual(2);
+
+  // Second click with live SigCurve tab ACKing via BroadcastChannel: syncs live without opening new tab
+  await page.evaluate(() => (window as unknown as { __setSigCurveAck: (v: boolean) => void }).__setSigCurveAck(true));
+  await id('send-to-sigcurve').click();
+  await expect(page.locator('.toast')).toContainText('Synced live to open SigCurve tab');
+  const urlsAfter = await page.evaluate(
+    () => (window as unknown as { __sigcurveOpenedUrls: string[] }).__sigcurveOpenedUrls,
+  );
+  expect(urlsAfter).toHaveLength(1);
+});

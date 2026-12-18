@@ -128,6 +128,18 @@ export function resolveChannelIndex(dataset: FcsDataset, query: string): number 
     if (ci >= 0) return ci;
   }
 
+  // Detector-token match for cytometers (e.g., Beckman CytoFLEX) that prepend custom stain labels
+  // onto the detector name in $PnS: query "B525-FITC-A" matches stain "GFP B525-FITC-A" on whole token boundary.
+  const qLower = stripped.toLowerCase();
+  if (qLower.length >= 4) {
+    const tokenRe = new RegExp(`(?:^|[\\s/(_-])${qLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[\\s/)_-])`, 'i');
+    const tokenIdx = dataset.channels.findIndex((c) => {
+      const s = c.stain.trim();
+      return s.length > 0 && tokenRe.test(s);
+    });
+    if (tokenIdx >= 0) return tokenIdx;
+  }
+
   // Hardened token-boundary ontology fallback (never overrides an explicit biological $PnS stain with $PnN)
   const targetOntId =
     matchSafeMarkerId(trimmed) ?? (stripped !== trimmed ? matchSafeMarkerId(stripped) : undefined);

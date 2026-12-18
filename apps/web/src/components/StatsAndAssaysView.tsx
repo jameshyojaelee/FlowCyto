@@ -5,6 +5,13 @@ import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 
 import { Channel, Icon, num, save } from './UI';
+import {
+  buildSigCurveHandoff,
+  sendHandoffToSigCurve,
+  stableHandoffId,
+} from '../store/sigcurveHandoff';
+
+const syncedHandoffIds = new Set<string>();
 
 const headers = [
   'Population',
@@ -158,10 +165,54 @@ export function StatsAndAssaysView() {
         sort.d * (sort.i ? Number(a[sort.i]) - Number(b[sort.i]) : String(a[0]).localeCompare(String(b[0]))),
     );
   const [batch, toggle] = useState(false);
+  const [sigcurveBusy, setSigcurveBusy] = useState(false);
   const group = useResult(
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
   );
+  const bioSampleNames = study.samples.filter((x) => x.role === 'sample').map((x) => x.name);
+  const handoffId = stableHandoffId(
+    study.workspace.id,
+    study.fixture,
+    bioSampleNames.length ? bioSampleNames : [data.sampleName],
+  );
+  const [hasSyncedSigCurve, setHasSyncedSigCurve] = useState(() => syncedHandoffIds.has(handoffId));
+  const alreadySynced = hasSyncedSigCurve || syncedHandoffIds.has(handoffId);
+
+  const sendToSigCurve = async () => {
+    if (sigcurveBusy) return;
+    setSigcurveBusy(true);
+    try {
+      const groupTable = group.value ?? (await run('groupStats', study.samples, activeChannel, s.exclude));
+      let pzfxXml: string | undefined;
+      try {
+        pzfxXml = await run('batchExport', groupTable, 'prism');
+      } catch {
+        pzfxXml = undefined;
+      }
+      const payload = buildSigCurveHandoff({
+        handoffId,
+        studyTitle: study.workspace.name || (study.fixture === 'local' ? 'FlowCyto Study' : study.fixture),
+        metricChannel: activeChannel,
+        groupTable,
+        pzfxXml,
+      });
+      const res = await sendHandoffToSigCurve(payload);
+      syncedHandoffIds.add(handoffId);
+      setHasSyncedSigCurve(true);
+      const msgByTransport: Record<string, string> = {
+        'desktop-ws': 'Synced live to SigCurve Desktop',
+        'desktop-launch': 'Launched SigCurve Desktop with workspace tables',
+        'web-broadcast': 'Synced live to open SigCurve tab',
+        'web-hash': 'Opened workspace tables in SigCurve Web Studio',
+      };
+      s.notify(msgByTransport[res.transport] ?? 'Sent workspace tables to SigCurve');
+    } catch (e) {
+      s.notify('Could not send to SigCurve: ' + (e instanceof Error ? e.message : String(e)), 'error');
+    } finally {
+      setSigcurveBusy(false);
+    }
+  };
   const wsp = () =>
     c.writeWsp({
       samples: [
@@ -228,6 +279,20 @@ export function StatsAndAssaysView() {
         <section className="card blockPanel">
           <div className="row wrap">
             <h2>Group · {s.exclude ? 'QC retained' : 'All events'}</h2>
+            <button
+              type="button"
+              className="primary"
+              data-testid="send-to-sigcurve-batch"
+              disabled={!group.value || sigcurveBusy}
+              title={
+                alreadySynced
+                  ? 'Live-update SigCurve tables in-place while preserving plot styles and significance brackets'
+                  : 'Send % Parent and MFI tables directly to SigCurve for publication-ready statistics & plots'
+              }
+              onClick={() => void sendToSigCurve()}
+            >
+              {alreadySynced ? 'Sync to SigCurve ↻' : 'Send to SigCurve →'}
+            </button>
             {(['csv', 'prism'] as const).map((format) => (
               <button
                 key={format}
@@ -278,6 +343,20 @@ export function StatsAndAssaysView() {
       ) : (
         <>
           <div className="row wrap">
+            <button
+              type="button"
+              className="primary"
+              data-testid="send-to-sigcurve"
+              disabled={!value || sigcurveBusy}
+              title={
+                alreadySynced
+                  ? 'Live-update SigCurve tables in-place while preserving plot styles and significance brackets'
+                  : 'Send % Parent and MFI tables directly to SigCurve for publication-ready statistics & plots'
+              }
+              onClick={() => void sendToSigCurve()}
+            >
+              {alreadySynced ? 'Sync to SigCurve ↻' : 'Send to SigCurve →'}
+            </button>
             {Object.entries(exports).map(([k, fn]) => {
               const scopeTitle: Record<string, string> = {
                 'Tidy CSV': 'Export all population stats (% Parent, MFI, rSD) for the active sample with displayed QC filter',

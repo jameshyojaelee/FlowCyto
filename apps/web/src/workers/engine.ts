@@ -196,7 +196,7 @@ function correct(
   return { ...next, workspace: study.workspace, layout: study.layout, views: study.views };
 }
 type Upload = { name: string; bytes: Uint8Array };
-const SUPPORTED_EXT = /\.(fcs|lmd|acs|wsp|xml|csv|tsv|mtx|json|flowcyto)$/i;
+const SUPPORTED_EXT = /\.(fcs|lmd|acs|wsp|xit|xitm|xitc|xml|csv|tsv|mtx|json|flowcyto)$/i;
 function ensureSampleName(ds: Data, fileName: string): Data {
   const base = fileName.split(/[\\/]/).at(-1) || 'Untitled.fcs';
   if (ds.sampleName && ds.sampleName.trim().length > 0 && ds.sampleName !== 'Untitled.fcs') return ds;
@@ -222,7 +222,7 @@ function migrate(
     const baseName = name.split(/[\\/]/).at(-1) || name;
     if (!sourceType && !SUPPORTED_EXT.test(baseName)) {
       throw Error(
-        `Unsupported file "${baseName}". Supported formats: .fcs, .lmd, .acs, .flowcyto, .flowcyto.json, .wsp, .xml, .csv, .tsv, .mtx.`,
+        `Unsupported file "${baseName}". Supported formats: .fcs, .lmd, .acs, .flowcyto, .flowcyto.json, .wsp, .xit, .xml, .csv, .tsv, .mtx.`,
       );
     }
     try {
@@ -261,12 +261,22 @@ function migrate(
             const nameWithExt = /\.fcs$/i.test(entryBase) ? entryPath : `${entryPath}.fcs`;
             read({ name: nameWithExt, bytes: content });
           } else if (
-            /\.(lmd|wsp|flowcyto\.json|flowcyto|xml)$/i.test(entryPath) &&
+            /\.(lmd|wsp|xit|xitm|xitc|flowcyto\.json|flowcyto|xml)$/i.test(entryPath) &&
             !/toc\d*\.xml$/i.test(entryBase)
           ) {
             read({ name: entryPath, bytes: content });
           }
         }
+      } else if (/\.(xit|xitm|xitc)$/i.test(baseName) || sourceType === 'xit' || c.isXitBytes(bytes)) {
+        const report = c.migrateWorkspace({
+          sourceType: 'xit',
+          fileName: baseName,
+          content: '',
+          contentBytes: bytes,
+        });
+        warnings.push(...report.warnings);
+        workspace = report.workspace;
+        workspaceFileName = baseName;
       } else {
         const content = new TextDecoder().decode(bytes);
         if (/\.(json|flowcyto)$/i.test(baseName)) {
@@ -373,8 +383,12 @@ function migrate(
       return { study: { ...next, workspace: workspace! }, warnings, current };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      const xitFcsList =
+        /\.(xit|xitm|xitc)$/i.test(workspaceFileName) && workspace?.samples.length
+          ? ` Expected companion .fcs files: ${workspace.samples.slice(0, 6).map((x) => x.filePath).join(', ')}${workspace.samples.length > 6 ? `, +${workspace.samples.length - 6} more` : ''}.`
+          : '';
       throw Error(
-        `Could not apply "${workspaceFileName || 'workspace'}" to ${s.name} (${msg}). Select it together with its matching .fcs files.`,
+        `Could not apply "${workspaceFileName || 'workspace'}" to ${s.name} (${msg}). Select it together with its matching .fcs files.${xitFcsList}`,
       );
     }
   }

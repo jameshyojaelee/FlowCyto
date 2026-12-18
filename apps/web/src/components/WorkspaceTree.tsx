@@ -80,7 +80,7 @@ export function WorkspaceTree() {
             type="button"
             className="wsActionBtn primaryTint"
             data-testid="import-migrate"
-            title={`Start a new workspace or open local FCS, LMD, ACS, WSP, or .flowcyto files (${MOD_KEY}O)`}
+            title={`Start a new workspace or open local FCS, LMD, ACS, WSP, XIT, or .flowcyto files (${MOD_KEY}O)`}
             onClick={() => s.openImport('replace')}
           >
             <Icon name="import" size={13} /> Open / New
@@ -231,7 +231,7 @@ export function WorkspaceTree() {
             onClick={() => s.openImport(isLocal ? 'append' : 'replace')}
           >
             <Icon name="import" size={12} />
-            <span>Drop .fcs, .lmd, .wsp, or .flowcyto anywhere</span>
+            <span>Drop .fcs, .lmd, .wsp, .xit, or .flowcyto anywhere</span>
           </button>
         </div>
         <div className="populations">

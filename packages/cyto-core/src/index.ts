@@ -16,6 +16,7 @@ export * from './codecs/lmd.js';
 export * from './codecs/acs.js';
 export * from './codecs/gatingml.js';
 export * from './codecs/wsp.js';
+export * from './codecs/xit.js';
 export * from './codecs/matrices.js';
 export * from './codecs/workspace.js';
 export * from './codecs/export.js';

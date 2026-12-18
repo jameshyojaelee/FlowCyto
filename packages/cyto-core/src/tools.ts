@@ -246,7 +246,7 @@ export const TOOL_SCHEMAS = {
     maxEvents: z.number().int().positive().optional(),
   }),
   migrate: z.object({
-    sourceType: z.enum(['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express']).optional(),
+    sourceType: z.enum(['wsp', 'xit', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express']).optional(),
     fileName: z.string().optional(),
     content: z.string().min(1),
     applyToWorkspace: z.boolean().optional(),

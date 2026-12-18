@@ -73,9 +73,20 @@ export async function openDownloadPage(): Promise<void> {
 
 export type OpenedFile = { path: string; name: string };
 export type SavedFileResult = { path: string; name: string; directory?: string | null };
+export type SigCurveSendResult = {
+  delivered: boolean;
+  transport: 'desktop-ws' | 'desktop-launch' | 'fallback-web' | 'web-broadcast' | 'web-hash';
+  handoffId: string;
+};
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   if (!window.__TAURI__) throw Error('Desktop command unavailable');
   return (await window.__TAURI__.core.invoke(command, args)) as T;
+}
+export async function sendToSigCurveDesktop(payloadJson: string): Promise<SigCurveSendResult> {
+  return invoke<SigCurveSendResult>('send_to_sigcurve', { payloadJson });
+}
+export async function openSigCurveWebDesktop(hashFragment: string): Promise<void> {
+  return invoke<void>('open_sigcurve_web', { hashFragment });
 }
 export async function saveFileDialog(args: {
   defaultName: string;

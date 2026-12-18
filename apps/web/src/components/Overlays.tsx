@@ -269,7 +269,7 @@ export function Overlays() {
         )}
         <p className="importLead">
           {effectiveMode === 'replace'
-            ? 'Load your own FCS/LMD/ACS files, or select a saved FlowCyto (.flowcyto.json) or FlowJo (.wsp) file together with its original .fcs files.'
+            ? 'Load your own FCS/LMD/ACS files, or select a saved FlowCyto (.flowcyto.json), FlowJo (.wsp), or Beckman CytExpert (.xit) file together with its .fcs files.'
             : 'Append additional .fcs or .lmd files to your current local project without losing existing samples or gates.'}
         </p>
         <label
@@ -294,7 +294,7 @@ export function Overlays() {
           </strong>
           <span>
             {effectiveMode === 'replace'
-              ? 'Raw data: .fcs (2.0–3.2), .lmd, .acs · Workspaces: .flowcyto.json, .wsp, .xml, .csv, .mtx'
+              ? 'Raw data: .fcs (2.0–3.2), .lmd, .acs · Workspaces: .flowcyto.json, .wsp, .xit, .xml, .csv, .mtx'
               : 'Event files only: .fcs (2.0–3.2), .lmd (existing samples & gates stay intact)'}
           </span>
           <input
@@ -305,7 +305,7 @@ export function Overlays() {
             accept={
               effectiveMode === 'append'
                 ? '.fcs,.lmd'
-                : '.fcs,.lmd,.acs,.wsp,.xml,.csv,.tsv,.mtx,.json,.flowcyto'
+                : '.fcs,.lmd,.acs,.wsp,.xit,.xitm,.xitc,.xml,.csv,.tsv,.mtx,.json,.flowcyto'
             }
             onChange={(e) => {
               if (e.target.files?.length) handleMigrationFiles(e.target.files);

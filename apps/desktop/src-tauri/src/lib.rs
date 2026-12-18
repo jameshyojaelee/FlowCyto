@@ -42,6 +42,231 @@ pub struct SavedFileResult {
     pub directory: Option<String>,
 }
 
+pub const MAX_SIGCURVE_HANDOFF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SIGCURVE_HASH_LEN: usize = 65_536;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SigCurveSendResult {
+    pub delivered: bool,
+    pub transport: String,
+    pub handoff_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SigCurveRuntimeInfo {
+    ws_url: String,
+    handoff_token: String,
+}
+
+pub fn validate_sigcurve_handoff_payload(
+    payload_json: &str,
+) -> Result<(serde_json::Value, String), String> {
+    if payload_json.len() > MAX_SIGCURVE_HANDOFF_BYTES {
+        return Err(format!(
+            "SigCurve handoff payload exceeds 2 MiB limit ({} bytes)",
+            payload_json.len()
+        ));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(payload_json).map_err(|e| format!("invalid SigCurve handoff JSON: {e}"))?;
+    let protocol = parsed.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+    if protocol != "sigcurve-handoff-v1" {
+        return Err(format!(
+            "unsupported SigCurve handoff protocol '{protocol}' (expected 'sigcurve-handoff-v1')"
+        ));
+    }
+    let handoff_id = parsed
+        .get("handoffId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing non-empty handoffId in SigCurve payload".to_string())?
+        .to_string();
+    let tables_ok = parsed
+        .get("tables")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !tables_ok {
+        return Err("SigCurve handoff payload must contain at least one table".to_string());
+    }
+    Ok((parsed, handoff_id))
+}
+
+pub fn validate_loopback_ws_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("ws://")
+        .ok_or_else(|| format!("SigCurve runtime wsUrl must use ws:// scheme (got '{trimmed}')"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    let (host, port_str) = host_port
+        .rsplit_once(':')
+        .ok_or_else(|| format!("SigCurve runtime wsUrl missing port: '{trimmed}'"))?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(format!(
+            "SigCurve runtime wsUrl must target loopback 127.0.0.1 or localhost (got '{host}')"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in SigCurve runtime wsUrl: '{port_str}'"))?;
+    if port == 0 {
+        return Err("invalid port 0 in SigCurve runtime wsUrl".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn sanitize_handoff_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "handoff".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub async fn push_sigcurve_handoff_ws(
+    ws_url: &str,
+    token: &str,
+    payload: &serde_json::Value,
+    expected_handoff_id: &str,
+) -> Result<bool, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let validated_url = validate_loopback_ws_url(ws_url)?;
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        tokio_tungstenite::connect_async(&validated_url),
+    )
+    .await
+    .map_err(|_| "timed out connecting to SigCurve Desktop WebSocket".to_string())?
+    .map_err(|e| format!("failed to connect to SigCurve Desktop WebSocket: {e}"))?;
+
+    let envelope = serde_json::json!({
+        "type": "suite_handoff",
+        "token": token,
+        "payload": payload,
+    });
+    ws.send(Message::Text(envelope.to_string().into()))
+        .await
+        .map_err(|e| format!("failed to send SigCurve handoff frame: {e}"))?;
+
+    let ack_res = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(frame) = ws.next().await {
+            let msg = frame.map_err(|e| format!("WebSocket read error waiting for SigCurve ACK: {e}"))?;
+            if let Message::Text(txt) = msg {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if json.get("type").and_then(|v| v.as_str()) == Some("suite_handoff_ack") {
+                        let ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let id_matches = json
+                            .get("handoffId")
+                            .and_then(|v| v.as_str())
+                            .map(|id| id == expected_handoff_id)
+                            .unwrap_or(true);
+                        return Ok(ok && id_matches);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|_| "timed out waiting for SigCurve ACK".to_string())?;
+
+    let _ = ws.close(None).await;
+    ack_res
+}
+
+pub fn write_sigcurve_inbox_file(
+    sigcurve_dir: &Path,
+    handoff_id: &str,
+    payload_json: &str,
+) -> Result<PathBuf, String> {
+    let inbox = sigcurve_dir.join("inbox");
+    fs::create_dir_all(&inbox)
+        .map_err(|e| format!("failed to create SigCurve inbox directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700));
+    }
+    let safe_id = sanitize_handoff_id(handoff_id);
+    let target = inbox.join(format!("flowcyto-{safe_id}.sigcurve-handoff.json"));
+    let saved = write_bytes_atomic(&target, payload_json.as_bytes())?;
+    let path = PathBuf::from(saved.path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+fn find_installed_sigcurve_app() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let system = PathBuf::from("/Applications/SigCurve.app");
+        if system.is_dir() {
+            return Some(system);
+        }
+        if let Some(home) = home_dir_os() {
+            let user_app = home.join("Applications").join("SigCurve.app");
+            if user_app.is_dir() {
+                return Some(user_app);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("SigCurve").join("sigcurve.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("SigCurve").join("sigcurve.exe"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/usr/bin/sigcurve"),
+            PathBuf::from("/usr/local/bin/sigcurve"),
+        ];
+        if let Some(home) = home_dir_os() {
+            candidates.push(home.join(".local/bin/sigcurve"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+}
+
+pub fn validate_sigcurve_hash_fragment(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_SIGCURVE_HASH_LEN {
+        return Err("SigCurve handoff URL fragment exceeds size limit".to_string());
+    }
+    let body = trimmed
+        .strip_prefix("z1.")
+        .ok_or_else(|| "SigCurve handoff URL fragment must start with 'z1.'".to_string())?;
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("SigCurve handoff URL fragment contains invalid characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn home_dir_os() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -317,6 +542,9 @@ pub fn is_supported_cytometry_file(path: &Path) -> bool {
         || name.ends_with(".wsp")
         || name.ends_with(".lmd")
         || name.ends_with(".acs")
+        || name.ends_with(".xit")
+        || name.ends_with(".xitm")
+        || name.ends_with(".xitc")
         || name.ends_with(".flowcyto.json")
         || name.ends_with(".flowcyto")
 }
@@ -1471,6 +1699,92 @@ pub mod commands {
             .await
             .map_err(|e| format!("failed to join save_workspace_to_path task: {e}"))?
     }
+
+    #[tauri::command]
+    pub async fn send_to_sigcurve(
+        window: tauri::WebviewWindow,
+        payload_json: String,
+    ) -> Result<SigCurveSendResult, String> {
+        require_main_window(&window)?;
+        let (parsed_payload, handoff_id) = validate_sigcurve_handoff_payload(&payload_json)?;
+
+        if let Some(home) = home_dir_os() {
+            let sigcurve_dir = home.join(".sigcurve");
+            let runtime_path = sigcurve_dir.join("desktop-runtime.json");
+
+            // 1. Live push to running SigCurve Desktop over authenticated loopback WebSocket
+            if let Ok(raw_runtime) = fs::read_to_string(&runtime_path) {
+                if let Ok(runtime) = serde_json::from_str::<SigCurveRuntimeInfo>(&raw_runtime) {
+                    if !runtime.handoff_token.trim().is_empty() {
+                        if let Ok(true) = push_sigcurve_handoff_ws(
+                            &runtime.ws_url,
+                            &runtime.handoff_token,
+                            &parsed_payload,
+                            &handoff_id,
+                        )
+                        .await
+                        {
+                            return Ok(SigCurveSendResult {
+                                delivered: true,
+                                transport: "desktop-ws".to_string(),
+                                handoff_id,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Auto-launch installed SigCurve Desktop with 0600 inbox handoff file
+            if let Some(app_path) = find_installed_sigcurve_app() {
+                let inbox_file = write_sigcurve_inbox_file(&sigcurve_dir, &handoff_id, &payload_json)?;
+                #[cfg(target_os = "macos")]
+                let launched = std::process::Command::new("open")
+                    .arg("-a")
+                    .arg(&app_path)
+                    .arg(&inbox_file)
+                    .spawn();
+                #[cfg(not(target_os = "macos"))]
+                let launched = std::process::Command::new(&app_path)
+                    .arg(&inbox_file)
+                    .spawn();
+                if launched.is_ok() {
+                    return Ok(SigCurveSendResult {
+                        delivered: true,
+                        transport: "desktop-launch".to_string(),
+                        handoff_id,
+                    });
+                }
+            }
+        }
+
+        // 3. Fall back to SigCurve Web Studio via URL hash
+        Ok(SigCurveSendResult {
+            delivered: false,
+            transport: "fallback-web".to_string(),
+            handoff_id,
+        })
+    }
+
+    #[tauri::command]
+    pub fn open_sigcurve_web(
+        window: tauri::WebviewWindow,
+        hash_fragment: String,
+    ) -> Result<(), String> {
+        require_main_window(&window)?;
+        let safe_hash = validate_sigcurve_hash_fragment(&hash_fragment)?;
+        let url = format!("https://jameshyojaelee.github.io/SigCurve/#handoff={safe_hash}");
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open").arg(&url).spawn();
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = std::process::Command::new("xdg-open").arg(&url).spawn();
+        status
+            .map(|_| ())
+            .map_err(|e| format!("failed to open SigCurve Web Studio: {e}"))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1552,6 +1866,8 @@ pub fn run() {
                 commands::open_download_page,
                 commands::save_file_dialog,
                 commands::save_workspace_to_path,
+                commands::send_to_sigcurve,
+                commands::open_sigcurve_web,
             ])
             .build(tauri::generate_context!())
             .expect("error while building FlowCyto desktop application");
@@ -2141,5 +2457,91 @@ mod tests {
             .write_allowlisted_workspace(&opened_fcs.display().to_string(), "OVERWRITE")
             .is_err());
         assert_eq!(fs::read_to_string(&opened_fcs).unwrap(), "FCS3.1");
+    }
+
+    #[test]
+    fn sigcurve_handoff_validates_payload_auth_ws_ack_and_inbox_permissions() {
+        let payload = serde_json::json!({
+            "protocol": "sigcurve-handoff-v1",
+            "sourceApp": "FlowCyto",
+            "sourceVersion": "0.1.10",
+            "handoffId": "fc_study_abc123",
+            "sentAt": "2026-12-18T20:00:00.000Z",
+            "studyTitle": "PBMC Cohort",
+            "metricChannel": "CD4-PE",
+            "tables": [{
+                "id": "fc-pct-parent",
+                "title": "Populations — % Parent",
+                "yTitle": "% of Parent",
+                "yUnits": "%",
+                "kind": "column",
+                "rowTitles": ["Healthy 1", "Stimulated 1"],
+                "columns": [{ "id": "cd4", "name": "CD4+", "values": [61.3, 44.2] }]
+            }]
+        });
+        let payload_str = payload.to_string();
+
+        // Payload + URL + hash validators
+        let (parsed, hid) = validate_sigcurve_handoff_payload(&payload_str).unwrap();
+        assert_eq!(hid, "fc_study_abc123");
+        assert!(validate_sigcurve_handoff_payload("{\"protocol\":\"wrong\"}").is_err());
+        assert!(validate_loopback_ws_url("ws://127.0.0.1:47841").is_ok());
+        assert!(validate_loopback_ws_url("ws://evil.example:47841").is_err());
+        assert!(validate_sigcurve_hash_fragment("z1.abcDEF_123-xyz").is_ok());
+        assert!(validate_sigcurve_hash_fragment("http://evil.example").is_err());
+
+        // Inbox file writes atomically with owner-only permissions
+        let dir = tempfile::tempdir().unwrap();
+        let inbox_file = write_sigcurve_inbox_file(dir.path(), "../fc_study_abc123", &payload_str).unwrap();
+        assert!(inbox_file.ends_with("inbox/flowcyto-fc_study_abc123.sigcurve-handoff.json"));
+        assert_eq!(fs::read_to_string(&inbox_file).unwrap(), payload_str);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&inbox_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Live loopback WS push verifies token check and ACK
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio::net::TcpListener;
+            use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let expected_token = "deadbeef0123456789abcdef";
+
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = accept_async(stream).await.unwrap();
+                    if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                        let ok = req.get("type").and_then(|v| v.as_str()) == Some("suite_handoff")
+                            && req.get("token").and_then(|v| v.as_str()) == Some(expected_token);
+                        let id = req
+                            .pointer("/payload/handoffId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let ack = serde_json::json!({
+                            "type": "suite_handoff_ack",
+                            "handoffId": id,
+                            "ok": ok
+                        });
+                        let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                    }
+                }
+            });
+
+            let url = format!("ws://127.0.0.1:{port}");
+            assert!(push_sigcurve_handoff_ws(&url, expected_token, &parsed, &hid).await.unwrap());
+            assert!(!push_sigcurve_handoff_ws(&url, "wrong_token", &parsed, &hid).await.unwrap());
+            server.await.unwrap();
+        });
     }
 }

@@ -111,7 +111,7 @@ export interface BaseGateNode {
   metadata?: {
     confidence?: number;
     rationale?: string;
-    proposedBy?: 'user' | 'ai' | 'template' | 'wsp' | 'gatingml';
+    proposedBy?: 'user' | 'ai' | 'template' | 'wsp' | 'gatingml' | 'xit';
     fmoChecked?: boolean;
   };
 }
