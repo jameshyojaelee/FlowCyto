@@ -1,5 +1,5 @@
 import type { FcsDataset } from '../types.js';
-import { parseFcs, writeMultiDatasetFcs, type WriteFcsOptions } from './fcs.js';
+import { detectModality, parseFcs, writeMultiDatasetFcs, type WriteFcsOptions } from './fcs.js';
 
 export interface LmdArchive {
   /** All datasets contained in the Beckman Coulter .lmd file (ordered as stored) */
@@ -8,6 +8,18 @@ export interface LmdArchive {
   primary: FcsDataset;
   /** Index of primary dataset in `datasets` */
   primaryIndex: number;
+}
+
+const LMD_STRUCTURAL_KW_RE =
+  /^(?:\$BEGIN.*|\$END.*|\$NEXTDATA|\$PAR|\$TOT|\$BYTEORD|\$DATATYPE|\$MODE|\$P\d+.*|\$SPILLOVER|\$SPILL|SPILL|\$COMP|\$DFC\d+TO\d+|\$TIMESTEP)$/i;
+
+function getKwCI(keywords: Record<string, string>, name: string): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(keywords, name)) return keywords[name];
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(keywords)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
 }
 
 /**
@@ -40,6 +52,58 @@ export function parseLmd(input: Uint8Array | ArrayBuffer): LmdArchive {
     ) {
       primaryIndex = i;
       bestRank = r;
+    }
+  }
+
+  // Beckman Coulter multi-dataset .lmd files store acquisition/sample metadata ($FIL, $CYT, $SMNO,
+  // $DATE, $BTIM, $ETIM, $SRC, $INST, $OP, @SAMPLEID1, @SAMPLEID2, etc.) only in datasets[0] (FCS 2.0).
+  // Merge missing non-structural metadata keywords into the primary dataset so sampleName & modality survive.
+  if (primaryIndex !== 0 && datasets.length > 1) {
+    const primary = datasets[primaryIndex];
+    const headerDs = datasets[0];
+    const mergedKeywords: Record<string, string> = {};
+    const existingNonEmptyUpper = new Set<string>();
+
+    for (const [k, v] of Object.entries(primary.keywords)) {
+      Object.defineProperty(mergedKeywords, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      if (v.trim().length > 0) {
+        existingNonEmptyUpper.add(k.toUpperCase());
+      }
+    }
+
+    let mergedAny = false;
+    for (const [k, v] of Object.entries(headerDs.keywords)) {
+      if (LMD_STRUCTURAL_KW_RE.test(k)) continue;
+      if (!v || v.trim().length === 0) continue;
+      const upper = k.toUpperCase();
+      if (existingNonEmptyUpper.has(upper)) continue;
+      Object.defineProperty(mergedKeywords, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      existingNonEmptyUpper.add(upper);
+      mergedAny = true;
+    }
+
+    if (mergedAny) {
+      const sampleName =
+        getKwCI(mergedKeywords, '$FIL')?.trim() ||
+        getKwCI(mergedKeywords, '$SMNO')?.trim() ||
+        primary.sampleName;
+      const modality = detectModality(mergedKeywords, primary.channels);
+      datasets[primaryIndex] = {
+        ...primary,
+        keywords: mergedKeywords,
+        sampleName,
+        modality,
+      };
     }
   }
 

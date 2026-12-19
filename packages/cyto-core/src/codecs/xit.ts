@@ -629,7 +629,7 @@ function quadrantRegionForPart(indexPart: number, name: string): 'Q1' | 'Q2' | '
 function buildTransformFromAxis(axisInfo: Rec): { channel: string; spec: TransformSpec } | null {
   const sig = asRec(axisInfo.m_AxisID);
   const channel = extractSignalName(sig);
-  if (!channel) return null;
+  if (!channel || /^count$/i.test(channel)) return null;
   const isLog = Boolean(axisInfo.m_IsLog);
   const minVal = typeof axisInfo.m_Min === 'number' && Number.isFinite(axisInfo.m_Min) ? axisInfo.m_Min : 0;
   const maxVal = typeof axisInfo.m_Max === 'number' && Number.isFinite(axisInfo.m_Max) ? axisInfo.m_Max : 0;
@@ -730,10 +730,14 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
     } else if (typeName === 'CTG_Cytometer_RDC.CytometerInfo' && !cytometer) {
       const sigList = extractListItems(rec.m_ListSignal)
         .map((item) => extractSignalName(item))
-        .filter((n) => n.length > 0);
+        .filter((n) => n.length > 0 && !/^count$/i.test(n));
       cytometer = {
-        model: typeof rec.m_CytometerTypeName === 'string' ? rec.m_CytometerTypeName.trim() : 'CytoFLEX',
-        manufacturer: typeof rec.m_Manufacturer === 'string' ? rec.m_Manufacturer.trim() : 'Beckman Coulter',
+        model:
+          (typeof rec.m_CytometerTypeName === 'string' ? rec.m_CytometerTypeName.trim() : '') ||
+          'CytoFLEX',
+        manufacturer:
+          (typeof rec.m_Manufacturer === 'string' ? rec.m_Manufacturer.trim() : '') ||
+          'Beckman Coulter',
         serialNumber: typeof rec.m_SerialNO === 'string' ? rec.m_SerialNO.trim() : '',
         channels: [...new Set(sigList)],
       };
@@ -758,7 +762,13 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
       const chNames = Array.isArray(rec.m_ArrayChannelName)
         ? (rec.m_ArrayChannelName as unknown[])
             .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-            .map((ch) => (/(?:-A|-H|-W)$/i.test(ch.trim()) ? ch.trim() : `${ch.trim()}-A`))
+            .map((ch) => {
+              const cleaned = ch.trim().replace(/\s+/g, ' ');
+              if (/(?:-A|-H|-W)$/i.test(cleaned)) {
+                return cleaned.replace(/(-[ahw])$/i, (m) => m.toUpperCase());
+              }
+              return `${cleaned}-A`;
+            })
         : [];
       const matBox = asRec(rec.m_CompensationMatrix);
       const lengths = Array.isArray(matBox?.lengths) ? (matBox.lengths as number[]) : [];
@@ -818,7 +828,7 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
           const chBase = typeof sigObj?.m_ChannelName === 'string' ? sigObj.m_ChannelName.trim() : '';
           const sigType = asRec(sigObj?.m_ChannelSignalType)?.value__;
           const suffix = sigType === 1 ? '-A' : sigType === 2 ? '-H' : sigType === 3 ? '-W' : '';
-          if (chBase && suffix) {
+          if (chBase && suffix && !/^count$/i.test(chBase)) {
             const detName = chBase.endsWith(suffix) ? chBase : `${chBase}${suffix}`;
             if (!transforms[detName]) transforms[detName] = parsedAxis.spec;
           }
@@ -1042,8 +1052,8 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
       const color = extractColorHex(gi.m_Color) ?? graphColor;
       const parentId = resolveParent(gi);
 
-      // 1D Histogram / Range gate
-      if (!yChannel || yChannel === xChannel) {
+      // 1D Histogram / Range gate (CytExpert GraphType=4 sets synthetic Y signal "Count")
+      if (!yChannel || yChannel === xChannel || /^count$/i.test(yChannel) || graphType === 4) {
         if (pts.length < 2) {
           warnings.push(`Skipped 1D CytExpert gate "${name}" with insufficient coordinates.`);
           continue;
