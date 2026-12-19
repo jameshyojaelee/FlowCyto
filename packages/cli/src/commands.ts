@@ -102,7 +102,7 @@ function loadCliVersion(): string {
   } catch {
     // Fallback below
   }
-  return '0.1.12';
+  return '0.1.13';
 }
 
 const CLI_VERSION = loadCliVersion();
