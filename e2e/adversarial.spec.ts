@@ -402,8 +402,7 @@ test('multi-gate rendering stays visible across tools and supports click-to-sele
   await expect(branchPop.locator('[data-sibling-id="ai_cd8_t"]')).toHaveCount(1);
 
   // Double-clicking leaf gate (CD8+) drills strictly into CD8+ subset events
-  const cd8Count = (await branchPop.getByTestId('pill-ai_cd8_t').innerText()).trim();
-  expect(cd8Count).toContain('%');
+  await expect(branchPop.getByTestId('pill-ai_cd8_t')).toContainText('%');
   const [leafPop] = await Promise.all([
     branchPop.waitForEvent('popup'),
     branchPop.getByTestId('pill-ai_cd8_t').dblclick(),

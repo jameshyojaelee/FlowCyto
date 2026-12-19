@@ -8,13 +8,138 @@ import type {
   TransformSpec,
 } from './types.js';
 
-function sortedPercentile(sorted: Float32Array, q: number): number {
-  const n = sorted.length;
-  if (n === 0) return 0;
-  const pos = Math.max(0, Math.min(n - 1, q * (n - 1)));
-  const lo = Math.floor(pos);
-  const hi = Math.min(n - 1, lo + 1);
-  return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+function medianOfThree(arr: Float32Array, a: number, b: number, c: number): number {
+  const va = arr[a];
+  const vb = arr[b];
+  const vc = arr[c];
+  if (va < vb) {
+    if (vb < vc) return vb;
+    return va < vc ? vc : va;
+  }
+  if (va < vc) return va;
+  return vb < vc ? vc : vb;
+}
+
+/**
+ * In-place 3-way multi-select (Dutch National Flag quickselect):
+ * places every sorted index in ascending `targets` into its exact sorted position in `arr`
+ * in O(n) expected time, handling heavy ties (zero-inflated CyTOF / clipped ADC) in linear time.
+ */
+function multiSelect(arr: Float32Array, targets: readonly number[]): void {
+  const n = arr.length;
+  if (n <= 1 || targets.length === 0) return;
+
+  // Iterative work stack of (tStart, tEnd, left, right) tuples — zero recursion risk
+  const stack: number[] = [0, targets.length - 1, 0, n - 1];
+
+  while (stack.length > 0) {
+    const right = stack.pop()!;
+    const left = stack.pop()!;
+    const tEnd = stack.pop()!;
+    const tStart = stack.pop()!;
+
+    if (tStart > tEnd || left >= right) continue;
+
+    if (right - left <= 32) {
+      for (let i = left + 1; i <= right; i++) {
+        const val = arr[i];
+        let j = i - 1;
+        while (j >= left && arr[j] > val) {
+          arr[j + 1] = arr[j];
+          j--;
+        }
+        arr[j + 1] = val;
+      }
+      continue;
+    }
+
+    const mid = (left + right) >>> 1;
+    // Median-of-three pivot guards against sorted/reverse-sorted arrays
+    const pivot = medianOfThree(arr, left, mid, right);
+
+    let lt = left;
+    let gt = right;
+    let i = left;
+    while (i <= gt) {
+      const v = arr[i];
+      if (v < pivot) {
+        arr[i] = arr[lt];
+        arr[lt] = v;
+        lt++;
+        i++;
+      } else if (v > pivot) {
+        arr[i] = arr[gt];
+        arr[gt] = v;
+        gt--;
+      } else {
+        i++;
+      }
+    }
+
+    // Elements in [lt..gt] equal pivot and are already in their exact sorted slots.
+    let leftEnd = tStart - 1;
+    while (leftEnd + 1 <= tEnd && targets[leftEnd + 1] < lt) {
+      leftEnd++;
+    }
+    let rightStart = tEnd + 1;
+    while (rightStart - 1 >= tStart && targets[rightStart - 1] > gt) {
+      rightStart--;
+    }
+
+    const hasLeft = tStart <= leftEnd && left < lt - 1;
+    const hasRight = rightStart <= tEnd && gt + 1 < right;
+
+    // Push larger partition first so stack depth stays O(log n)
+    if (hasLeft && hasRight) {
+      if (lt - left > right - gt) {
+        stack.push(tStart, leftEnd, left, lt - 1);
+        stack.push(rightStart, tEnd, gt + 1, right);
+      } else {
+        stack.push(rightStart, tEnd, gt + 1, right);
+        stack.push(tStart, leftEnd, left, lt - 1);
+      }
+    } else if (hasLeft) {
+      stack.push(tStart, leftEnd, left, lt - 1);
+    } else if (hasRight) {
+      stack.push(rightStart, tEnd, gt + 1, right);
+    }
+  }
+}
+
+/**
+ * Compute linear-interpolated quantiles at ascending probabilities `qs` (in [0, 1])
+ * using a single O(n) in-place multi-select pass (mutates `arr`).
+ */
+function selectQuantiles(arr: Float32Array, qs: readonly number[]): number[] {
+  const n = arr.length;
+  if (n === 0) return qs.map(() => 0);
+
+  const targets: number[] = [];
+  let prev = -1;
+  for (let i = 0; i < qs.length; i++) {
+    const pos = Math.max(0, Math.min(n - 1, qs[i] * (n - 1)));
+    const lo = Math.floor(pos);
+    const hi = Math.min(n - 1, lo + 1);
+    if (lo > prev) {
+      targets.push(lo);
+      prev = lo;
+    }
+    if (hi > prev) {
+      targets.push(hi);
+      prev = hi;
+    }
+  }
+
+  multiSelect(arr, targets);
+
+  const out = new Array<number>(qs.length);
+  for (let i = 0; i < qs.length; i++) {
+    const pos = Math.max(0, Math.min(n - 1, qs[i] * (n - 1)));
+    const lo = Math.floor(pos);
+    const hi = Math.min(n - 1, lo + 1);
+    out[i] = arr[lo] + (pos - lo) * (arr[hi] - arr[lo]);
+  }
+  return out;
 }
 
 export interface ChannelStatsOptions {
@@ -103,17 +228,11 @@ export function computeChannelStats(
   }
   const sd = count > 1 ? Math.sqrt(sqDiff / (count - 1)) : Number.NaN;
 
-  vals.sort();
-  const median = sortedPercentile(vals, 0.5);
-  const p5 = sortedPercentile(vals, 0.05);
-  const p25 = sortedPercentile(vals, 0.25);
-  const p75 = sortedPercentile(vals, 0.75);
-  const p95 = sortedPercentile(vals, 0.95);
+  const [p5, p25, median, p75, p95] = selectQuantiles(vals, [0.05, 0.25, 0.5, 0.75, 0.95]);
 
-  const absDevs = new Float32Array(count);
-  for (let i = 0; i < count; i++) absDevs[i] = Math.abs(vals[i] - median);
-  absDevs.sort();
-  const mad = sortedPercentile(absDevs, 0.5);
+  // Compute MAD in-place on `vals` (avoids second Float32Array allocation + second O(n log n) sort)
+  for (let i = 0; i < count; i++) vals[i] = Math.abs(vals[i] - median);
+  const [mad] = selectQuantiles(vals, [0.5]);
   const rSD = count > 1 ? 1.4826 * mad : Number.NaN;
 
   const cv = Number.isFinite(sd) && mean > 1e-9 ? (sd / mean) * 100 : Number.NaN;
@@ -168,19 +287,14 @@ export function computeStainIndex(
     if (posMask[i]) posVals[pi++] = v;
     if (negMask[i]) negVals[ni++] = v;
   }
-  posVals.sort();
-  negVals.sort();
-
-  const medPos = sortedPercentile(posVals, 0.5);
-  const medNeg = sortedPercentile(negVals, 0.5);
-  const p84Neg = sortedPercentile(negVals, 0.8413);
+  const [medPos] = selectQuantiles(posVals, [0.5]);
+  const [medNeg, p84Neg] = selectQuantiles(negVals, [0.5, 0.8413]);
   let rSdNeg = p84Neg - medNeg;
   if (rSdNeg <= 1e-9) {
-    // Fallback to symmetric MAD if upper half is tied while lower half varies
-    const devs = new Float32Array(negCount);
-    for (let i = 0; i < negCount; i++) devs[i] = Math.abs(negVals[i] - medNeg);
-    devs.sort();
-    rSdNeg = 1.4826 * sortedPercentile(devs, 0.5);
+    // Fallback to symmetric MAD if upper half is tied while lower half varies (in-place on negVals)
+    for (let i = 0; i < negCount; i++) negVals[i] = Math.abs(negVals[i] - medNeg);
+    const [madNeg] = selectQuantiles(negVals, [0.5]);
+    rSdNeg = 1.4826 * madNeg;
   }
   const denom = 2 * rSdNeg;
   if (!Number.isFinite(denom) || denom <= 1e-9) return Number.NaN;

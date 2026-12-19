@@ -27,35 +27,30 @@ const SHA256_K = new Uint32Array([
 
 const textEncoder = new TextEncoder();
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+
 /**
- * Pure-TS FIPS 180-4 SHA-256 (zero DOM / Node crypto dependencies) so identical
- * digests are computed in Browser, Web Worker, CLI, and MCP Server.
+ * Incremental FIPS 180-4 SHA-256 accumulator (zero DOM / Node crypto dependencies).
+ * Streams arbitrarily large byte buffers / Float32Array columns in 64-byte blocks
+ * with O(1) auxiliary memory, producing bit-identical digests to `sha256Hex`.
  */
-export function sha256Hex(input: Uint8Array | string): string {
-  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
-  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
-  const bitLenLo = (bytes.length * 8) >>> 0;
+export class Sha256Hasher {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
+  private readonly w = new Uint32Array(64);
+  private readonly block = new Uint8Array(64);
+  private readonly blockView = new DataView(this.block.buffer);
+  private blockLen = 0;
+  private totalBytes = 0;
 
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const buf = new Uint8Array(paddedLen);
-  buf.set(bytes);
-  buf[bytes.length] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(paddedLen - 8, bitLenHi, false);
-  view.setUint32(paddedLen - 4, bitLenLo, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Uint32Array(64);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  private compressBlock(view: DataView, offset: number): void {
+    const w = this.w;
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
@@ -71,14 +66,14 @@ export function sha256Hex(input: Uint8Array | string): string {
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
 
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
 
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
@@ -98,19 +93,77 @@ export function sha256Hex(input: Uint8Array | string): string {
       a = (temp1 + temp2) >>> 0;
     }
 
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((n) => n.toString(16).padStart(8, '0'))
-    .join('');
+  update(bytes: Uint8Array): this {
+    const len = bytes.length;
+    if (len === 0) return this;
+    this.totalBytes += len;
+
+    let pos = 0;
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, len);
+      this.block.set(bytes.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      pos += take;
+      if (this.blockLen === 64) {
+        this.compressBlock(this.blockView, 0);
+        this.blockLen = 0;
+      }
+    }
+
+    if (pos + 64 <= len) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      while (pos + 64 <= len) {
+        this.compressBlock(view, pos);
+        pos += 64;
+      }
+    }
+
+    if (pos < len) {
+      const rem = len - pos;
+      this.block.set(bytes.subarray(pos), 0);
+      this.blockLen = rem;
+    }
+    return this;
+  }
+
+  digestHex(): string {
+    const bitLenHi = Math.floor(this.totalBytes / 0x20000000);
+    const bitLenLo = (this.totalBytes << 3) >>> 0;
+
+    this.block[this.blockLen++] = 0x80;
+    if (this.blockLen > 56) {
+      this.block.fill(0, this.blockLen, 64);
+      this.compressBlock(this.blockView, 0);
+      this.blockLen = 0;
+    }
+    this.block.fill(0, this.blockLen, 56);
+    this.blockView.setUint32(56, bitLenHi, false);
+    this.blockView.setUint32(60, bitLenLo, false);
+    this.compressBlock(this.blockView, 0);
+
+    return [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7]
+      .map((n) => n.toString(16).padStart(8, '0'))
+      .join('');
+  }
+}
+
+/**
+ * Pure-TS FIPS 180-4 SHA-256 (zero DOM / Node crypto dependencies) so identical
+ * digests are computed in Browser, Web Worker, CLI, and MCP Server.
+ */
+export function sha256Hex(input: Uint8Array | string): string {
+  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
+  return new Sha256Hasher().update(bytes).digestHex();
 }
 
 /**
@@ -156,20 +209,36 @@ export function computeDatasetFingerprint(dataset: FcsDataset): string {
     })),
   });
   const headerBytes = textEncoder.encode(headerJson);
-  const perColBytes = dataset.eventCount * 4;
-  const totalBytes = headerBytes.length + 4 + dataset.columns.length * perColBytes;
-  const buf = new Uint8Array(totalBytes);
-  buf.set(headerBytes, 0);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(headerBytes.length, dataset.columns.length, true);
-  let off = headerBytes.length + 4;
+  const hasher = new Sha256Hasher();
+  hasher.update(headerBytes);
+
+  const colCountBuf = new Uint8Array(4);
+  new DataView(colCountBuf.buffer).setUint32(0, dataset.columns.length, true);
+  hasher.update(colCountBuf);
+
+  const eventCount = dataset.eventCount;
+  let scratch: Uint8Array | null = null;
+  let scratchView: DataView | null = null;
+
   for (const col of dataset.columns) {
-    for (let i = 0; i < dataset.eventCount; i++) {
-      dv.setFloat32(off, col[i], true);
-      off += 4;
+    if (IS_LITTLE_ENDIAN && col.length >= eventCount) {
+      hasher.update(new Uint8Array(col.buffer, col.byteOffset, eventCount * 4));
+    } else {
+      if (!scratch) {
+        scratch = new Uint8Array(16384);
+        scratchView = new DataView(scratch.buffer);
+      }
+      const chunkFloats = 4096;
+      for (let base = 0; base < eventCount; base += chunkFloats) {
+        const take = Math.min(chunkFloats, eventCount - base);
+        for (let i = 0; i < take; i++) {
+          scratchView!.setFloat32(i * 4, col[base + i], true);
+        }
+        hasher.update(take === chunkFloats ? scratch : scratch.subarray(0, take * 4));
+      }
     }
   }
-  return sha256Hex(buf);
+  return hasher.digestHex();
 }
 
 export interface RecipeFingerprintInput {

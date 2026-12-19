@@ -124,6 +124,7 @@ describe('@flowcyto/cli stress regressions', () => {
     const pbmc = generatePbmcStarterBundle(400);
     const parsed = parseFcs(pbmc.files['PBMC_Healthy_Donor1.fcs']);
     parsed.keywords.$CYT = 'Cytek Aurora';
+    parsed.keywords.FLOWCYTO_MODALITY = 'spectral';
     const spectralCompFcs = path.join(tmp, 'aurora_with_comp.fcs');
     fs.writeFileSync(spectralCompFcs, writeFcs(parsed, { version: 'FCS3.1' }));
     const reloaded = parseFcs(fs.readFileSync(spectralCompFcs));

@@ -743,6 +743,8 @@ test('native file startup and Finder events, vault round trip and installer prev
   }, bytes);
   await page.reload();
   const id = (key: string) => page.getByTestId(key);
+  await expect(id('fixture-switcher')).toHaveValue('local');
+  await expect(id('gate-count')).toHaveText('240');
   await expect(id('desktop-update-badge')).toHaveText('Update available: v9.9.9');
   await id('desktop-update-badge').click();
   expect(
@@ -756,8 +758,6 @@ test('native file startup and Finder events, vault round trip and installer prev
   await id('wizard-confirm-connect').click();
   await expect(id('wizard-connect-done')).toContainText('Connected to Cursor!');
   await page.keyboard.press('Escape');
-  await expect(id('fixture-switcher')).toHaveValue('local');
-  await expect(id('gate-count')).toHaveText('240');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
   await expect(page.getByLabel('Y channel')).toHaveValue('SSC-A');
   await id('exclude-qc').check();
