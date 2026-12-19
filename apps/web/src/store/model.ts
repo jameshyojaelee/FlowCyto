@@ -14,10 +14,29 @@ export const fixtures = {
   beads: 'LEGENDplex 6-Plex Beads',
 };
 export type Fixture = keyof typeof fixtures;
+export type SampleNameMode =
+  | 'auto'
+  | 'filename'
+  | 'fil'
+  | 'tube'
+  | 'specimen_tube'
+  | 'smno'
+  | 'src'
+  | 'well'
+  | 'template';
+export type SampleNameConfig = {
+  mode: SampleNameMode;
+  template?: string;
+  keepExtension?: boolean;
+  stripPrefix?: string;
+  stripSuffix?: string;
+};
 export type Sample = {
   raw: Data;
   data: Data;
   name: string;
+  fileName?: string;
+  customName?: string;
   role: NonNullable<c.WorkspaceSampleRef['role']>;
   qc: c.QcResult;
   gates: Gate[];
@@ -28,6 +47,7 @@ export type Sample = {
 export type Study = {
   fixture: Fixture | 'local';
   samples: Sample[];
+  sampleNaming?: SampleNameConfig;
   comp?: CompensationMatrix;
   model?: SpectralUnmixingModel;
   workspace: c.FlowCytoWorkspace;
@@ -74,6 +94,8 @@ export function snapshot(
     sampleGates: Object.fromEntries(samples.map((s, i) => [i, s.gates])),
     eventKeys: samples.map((s) => s.eventKey),
     derived: samples.map((s) => s.derived ?? []),
+    sampleNaming: study.sampleNaming,
+    customSampleNames: samples.map((s) => s.customName ?? null),
   };
   return {
     ...workspace,

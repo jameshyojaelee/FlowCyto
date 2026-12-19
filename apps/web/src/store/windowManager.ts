@@ -1,6 +1,6 @@
 import type { ColormapName, GateNode } from '@flowcyto/cyto-core';
 import { run } from './compute';
-import type { Fixture, Study, View } from './model';
+import type { Fixture, Sample, Study, View } from './model';
 
 interface Tauri {
   core: { invoke(command: string, args: Record<string, unknown>): Promise<unknown> };
@@ -25,7 +25,7 @@ type Settings = {
 };
 type State = Settings & { study: Study; syncing?: boolean; syncError?: string };
 type Snapshot = Settings &
-  Pick<Study, 'fixture' | 'comp' | 'model'> & {
+  Pick<Study, 'fixture' | 'comp' | 'model' | 'sampleNaming'> & {
     session: string;
     senderId: string;
     rev: number;
@@ -33,6 +33,9 @@ type Snapshot = Settings &
     liveData: boolean;
     gates: GateNode[][];
     sampleLists: number[];
+    sampleNames?: string[];
+    customNames?: (string | null)[];
+    sampleRoles?: Sample['role'][];
   };
 
 type WindowMessage = Snapshot | { request: string; to: string | null };
@@ -164,18 +167,48 @@ async function receive(payload: WindowMessage) {
     loading = undefined;
     dataset = payload.dataset;
   }
-  const { theme, exclude, lut, fmo, disabledComp, axes, gates, sampleLists } = payload;
+  const {
+    theme,
+    exclude,
+    lut,
+    fmo,
+    disabledComp,
+    axes,
+    gates,
+    sampleLists,
+    sampleNaming,
+    sampleNames,
+    customNames,
+    sampleRoles,
+  } = payload;
   // Keep identical trees referentially stable. A theme change must not invalidate
   // the evaluation cache or a local undo stack.
   const same = new Map<GateNode[], GateNode[]>();
   const samples = base.samples.map((sample, i) => {
     const list = gates[sampleLists[i]];
-    if (same.get(sample.gates) === list) return sample;
-    if (JSON.stringify(sample.gates) !== JSON.stringify(list)) return { ...sample, gates: list };
-    same.set(sample.gates, list);
-    return sample;
+    let nextGates = sample.gates;
+    if (same.get(sample.gates) !== list) {
+      if (JSON.stringify(sample.gates) !== JSON.stringify(list)) nextGates = list;
+      else same.set(sample.gates, list);
+    }
+    const nextName = sampleNames?.[i] ?? sample.name;
+    const nextCustom = customNames ? (customNames[i] ?? undefined) : sample.customName;
+    const nextRole = sampleRoles?.[i] ?? sample.role;
+    if (
+      nextGates === sample.gates &&
+      nextName === sample.name &&
+      nextCustom === sample.customName &&
+      nextRole === sample.role
+    ) {
+      return sample;
+    }
+    return { ...sample, gates: nextGates, name: nextName, customName: nextCustom, role: nextRole };
   });
-  const study = samples.every((s, i) => s === base.samples[i]) ? base : { ...base, samples };
+  const namingChanged = JSON.stringify(base.sampleNaming) !== JSON.stringify(sampleNaming);
+  const study =
+    samples.every((s, i) => s === base.samples[i]) && !namingChanged
+      ? base
+      : { ...base, samples, sampleNaming };
   render({
     study: { ...study, views: payload.views, layout: payload.layout },
     dirty: payload.dirty,
@@ -233,6 +266,7 @@ export function update(changes: Partial<State>, drag = false): boolean {
     ...settings,
     views: study.views,
     layout: study.layout,
+    sampleNaming: study.sampleNaming,
     fixture,
     comp,
     model,
@@ -243,6 +277,9 @@ export function update(changes: Partial<State>, drag = false): boolean {
     liveData,
     gates,
     sampleLists,
+    sampleNames: samples.map((s) => s.name),
+    customNames: samples.map((s) => s.customName ?? null),
+    sampleRoles: samples.map((s) => s.role),
   };
   publish(drag);
   render(next);

@@ -54,6 +54,7 @@ import {
 } from './gating.js';
 import { runTimeSeriesQc } from './qc.js';
 import { computePopulationStats } from './stats.js';
+import { verifyGatingReproducibility } from './verify.js';
 import type {
   CompensationMatrix,
   FcsDataset,
@@ -82,7 +83,8 @@ export type CytoToolName =
   | 'analyze_study'
   | 'compare_samples'
   | 'diagnose_panel'
-  | 'notion_export';
+  | 'notion_export'
+  | 'verify_reproducibility';
 
 export interface CytoToolContext {
   /** Active datasets keyed by sample name or sample id */
@@ -289,6 +291,11 @@ export const TOOL_SCHEMAS = {
     includeComparison: z.boolean().optional(),
     channels: z.array(z.string()).optional(),
     notes: z.string().optional(),
+  }),
+  verify_reproducibility: z.object({
+    sampleId: z.string().optional(),
+    repeats: z.number().int().min(2).max(10).optional(),
+    excludeQc: z.boolean().optional(),
   }),
 } as const;
 
@@ -1060,6 +1067,27 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         remainingChunks: page?.remainingChunks,
         diagnostics,
       };
+    },
+  },
+
+  verify_reproducibility: {
+    name: 'verify_reproducibility',
+    description:
+      'Audit deterministic gating reproducibility: computes SHA-256 dataset and canonical gate-recipe fingerprints and verifies 0-event drift across repeated runs, .flowcyto.json roundtrip, and Gating-ML 2.0 XML roundtrip.',
+    inputSchema: TOOL_SCHEMAS.verify_reproducibility,
+    execute(input, ctx) {
+      const ds = getDataset(ctx, input.sampleId);
+      const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : undefined;
+      return verifyGatingReproducibility({
+        dataset: ds,
+        gates: ctx.workspace.gates,
+        transforms: ctx.workspace.transforms,
+        compensation: ctx.workspace.compensationMatrices.at(-1),
+        unmixing: ctx.workspace.unmixingModels.at(-1),
+        workspace: ctx.workspace,
+        repeats: input.repeats,
+        rootMask,
+      });
     },
   },
 };

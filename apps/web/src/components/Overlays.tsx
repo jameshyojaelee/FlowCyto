@@ -4,6 +4,7 @@ import { resolveChannelIndex, type MigrationSourceType } from '@flowcyto/cyto-co
 import { DesktopActions } from './DesktopActions';
 import { NotionModal } from './NotionModal';
 import { AgentHubModal } from './AgentHubModal';
+import { SampleNamesModal } from './SampleNamesModal';
 import { APP_VERSION, checkDesktopUpdate, openDownloadPage } from '../store/desktop';
 import { getState, popout } from '../store/windowManager';
 import { fixtures, type Fixture } from '../store/model';
@@ -88,6 +89,11 @@ export function Overlays() {
       run: () => s.setSidebarCollapsed(!s.sidebarCollapsed),
     },
     { section: 'Actions', label: 'Apply gates to group', run: s.batch },
+    {
+      section: 'Actions',
+      label: 'Customize Sample Display Names…',
+      run: () => s.setDialog('sample-names'),
+    },
     { section: 'Actions', label: 'Export / Publish to Notion', run: () => s.setDialog('notion') },
     { section: 'Actions', label: 'Open AI Agent Hub & Diagnostics', run: () => s.setDialog('agent') },
     { section: 'Actions', label: 'Open Bio/Cyto console', run: () => s.setConsole(true) },
@@ -313,6 +319,14 @@ export function Overlays() {
             }}
           />
         </label>
+        <p className="smallText" style={{ margin: 0 }}>
+          100% local — unpublished <code>.fcs</code> files never leave your machine. Want real public datasets to
+          stress-test? Download any study from{' '}
+          <a href="https://flowrepository.org/" target="_blank" rel="noreferrer">
+            FlowRepository
+          </a>{' '}
+          and drop the files above.
+        </p>
         {pendingMeta && (
           <div className="warnBanner" role="note" data-testid="meta-demo-confirm">
             <p style={{ margin: '0 0 8px', color: 'inherit' }}>
@@ -379,8 +393,8 @@ export function Overlays() {
         {window.__TAURI__ && !popout && <DesktopActions />}
         <div className="demoSection">
           <div className="row spread">
-            <h3>Built-in Demo Datasets</h3>
-            <span className="smallText">Click any study to explore</span>
+            <h3>Optional Procedural Sandboxes</h3>
+            <span className="smallText">Synthesized in memory · 0 bundled .fcs files</span>
           </div>
           <div className="demoGrid">
             {(Object.entries(fixtures) as [Fixture, string][]).map(([key, title]) => (
@@ -541,7 +555,7 @@ export function Overlays() {
           <div className="guideCard guideCardWide">
             <strong>5. Offline Auto-Gate vs. Connect Your AI Subscription (MCP)</strong>
             <span>
-              <b>Auto-Gate</b> runs 100% offline local heuristics (no cloud LLM) suited to standard immune panels. To use your existing Claude, Codex, or Cursor subscription on any custom panel, open <b>AI Agents · Bridge</b> in the bottom-right footer to configure the built-in 25-tool MCP server and live canvas sync.
+              <b>Auto-Gate</b> runs 100% offline local heuristics (no cloud LLM) suited to standard immune panels. To use your existing Claude, Codex, or Cursor subscription on any custom panel, open <b>AI Agents · Bridge</b> in the bottom-right footer to configure the built-in 26-tool MCP server and live canvas sync.
             </span>
             <button
               type="button"
@@ -570,6 +584,9 @@ export function Overlays() {
         </div>
       </Modal>
     );
+  }
+  if (s.dialog === 'sample-names') {
+    return <SampleNamesModal close={close} />;
   }
   return null;
 }
@@ -687,7 +704,7 @@ export function AiConsoleDrawer() {
       {s.consoleOpen && (
         <div className="drawer">
           <div className="row wrap">
-            {['inspect', 'qc', 'analyze_study', 'diagnose_panel', 'compare_samples', 'notion_export', 'propose-gates', 'stats', 'dimred', 'help'].map((v) => (
+            {['inspect', 'qc', 'verify_reproducibility', 'analyze_study', 'diagnose_panel', 'compare_samples', 'notion_export', 'propose-gates', 'stats', 'dimred', 'help'].map((v) => (
               <button key={v} onClick={() => execute(v)}>
                 {v}
               </button>

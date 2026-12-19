@@ -366,7 +366,7 @@ describe('@flowcyto/cli E2E', () => {
       timeout: 10_000,
     });
     expect(verRes.status).toBe(0);
-    expect(JSON.parse(verRes.stdout).version).toBe('0.1.5');
+    expect(JSON.parse(verRes.stdout).version).toBe('0.1.12');
   });
 
   it('supports cell-cycle, proliferation, bead-assay, compensation-aware stats/apply-template, gate --propose --fmo/--unstained, and 7-arg Git diff driver', () => {
@@ -571,5 +571,17 @@ describe('@flowcyto/cli E2E', () => {
     expect(schemaJson.name).toBe('analyze_study');
     expect(schemaJson.inputSchema.type).toBe('object');
     expect(schemaJson.inputSchema.properties).toBeDefined();
+
+    const verifyRes = runFlowCyto(['verify', healthyPath, '--workspace', wsPath, '--repeats', '3', '--json']);
+    expect(verifyRes.status).toBe(0);
+    const verifyJson = JSON.parse(verifyRes.stdout);
+    expect(verifyJson.passed).toBe(true);
+    expect(verifyJson.results).toHaveLength(1);
+    expect(verifyJson.results[0].fileSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyJson.results[0].datasetSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyJson.results[0].recipeSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyJson.results[0].checks.deterministicRepeat.maxEventDrift).toBe(0);
+    expect(verifyJson.results[0].checks.workspaceJsonRoundtrip.maxEventDrift).toBe(0);
+    expect(verifyJson.results[0].checks.gatingMlRoundtrip.maxEventDrift).toBe(0);
   });
 });

@@ -41,6 +41,7 @@ const paths = {
   back: 'M19 12H5m0 0 6-6m-6 6 6 6',
   plus: 'M12 5v14M5 12h14',
   save: 'M5 3h11l3 3v15H5zM8 3v5h8V3M8 21v-7h8v7',
+  edit: 'M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5z',
   help: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-6h.01M9.5 9a2.5 2.5 0 0 1 4.7 1.1c-.2 1.1-1.4 1.5-2.2 2.2v.7',
 };
 export type IconName = keyof typeof paths;

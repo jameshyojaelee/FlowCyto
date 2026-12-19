@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { fixtures, type Fixture, type Sample } from '../store/model';
 import { MOD_KEY, useStudio, viewFor } from '../store/workspaceStore';
 import { Icon, num, pct } from './UI';
@@ -9,9 +9,39 @@ export function WorkspaceTree() {
   const s = useStudio(),
     { study, index, gates } = s;
   const [controls, setControls] = useState(false);
+  const [editingSampleIdx, setEditingSampleIdx] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState('');
+  const cancelRenameRef = useRef(false);
+  useEffect(() => {
+    setEditingSampleIdx(null);
+  }, [study.fixture, study.samples.length]);
   const group = study.samples.filter((x) => x.role === 'sample');
   const isLocal = study.fixture === 'local';
   const showControls = controls || group.length === 0;
+
+  const startRename = (sampleIndex: number, currentName: string) => {
+    cancelRenameRef.current = false;
+    setEditingSampleIdx(sampleIndex);
+    setDraftName(currentName);
+  };
+  const commitRename = (sampleIndex: number) => {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      setEditingSampleIdx(null);
+      return;
+    }
+    const target = study.samples[sampleIndex];
+    setEditingSampleIdx(null);
+    if (!target) return;
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      if (target.customName) s.renameSample(sampleIndex, '');
+      return;
+    }
+    if (trimmed !== target.name) {
+      s.renameSample(sampleIndex, trimmed);
+    }
+  };
   const rows = (id: string | null, level = 0): React.ReactNode =>
     gates
       .filter((g) => g.parentId === id)
@@ -126,19 +156,30 @@ export function WorkspaceTree() {
               <h3>Samples</h3>
               <span className="smallText">{study.samples.length}</span>
             </div>
-            <button
-              type="button"
-              className="flat addSampleBtn"
-              data-testid="add-samples-btn"
-              title={
-                isLocal
-                  ? 'Add .fcs / .lmd samples to this workspace'
-                  : 'Switch to your own files first — starts a fresh local project'
-              }
-              onClick={() => s.openImport(isLocal ? 'append' : 'replace')}
-            >
-              <Icon name="plus" size={12} /> Add
-            </button>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className="flat addSampleBtn"
+                data-testid="customize-sample-names-btn"
+                title="Customize how .fcs sample names display (File Name, FCS keywords, prefix trim, or custom labels)"
+                onClick={() => s.setDialog('sample-names')}
+              >
+                <Icon name="edit" size={11} /> Names
+              </button>
+              <button
+                type="button"
+                className="flat addSampleBtn"
+                data-testid="add-samples-btn"
+                title={
+                  isLocal
+                    ? 'Add .fcs / .lmd samples to this workspace'
+                    : 'Switch to your own files first — starts a fresh local project'
+                }
+                onClick={() => s.openImport(isLocal ? 'append' : 'replace')}
+              >
+                <Icon name="plus" size={12} /> Add
+              </button>
+            </div>
           </div>
           {['sample', 'control'].map((kind) => {
             const control = kind === 'control',
@@ -162,62 +203,132 @@ export function WorkspaceTree() {
                     (a, i) =>
                       control === (a.role !== 'sample') && (
                         <div className="sampleRowWrap" key={i}>
-                          <button
-                            title={a.raw.sampleName + ' · QC ' + (a.qc.passed ? 'PASS' : 'WARN')}
-                            data-testid={'sample-' + i}
-                            aria-current={index === i ? 'true' : undefined}
-                            className={'sample ' + (index === i ? 'active' : '')}
-                            onClick={() => s.change(study, i)}
-                            onDoubleClick={() => s.openPlot('root', undefined, i)}
-                          >
-                            <span
-                              role="img"
-                              className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
-                              aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate">{a.name}</div>
-                              <div className="smallText">
-                                <span>{a.role === 'sample' ? a.data.modality : a.role.replace('_', ' ')}</span>{' '}
-                                · {num(a.data.eventCount)}
-                              </div>
+                          {editingSampleIdx === i ? (
+                            <div className={'sample sampleEditing ' + (index === i ? 'active' : '')}>
+                              <span
+                                role="img"
+                                className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
+                                aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
+                              />
+                              <input
+                                autoFocus
+                                type="text"
+                                className="sampleRenameInput"
+                                data-testid={'rename-sample-input-' + i}
+                                aria-label={'Rename sample ' + a.name}
+                                value={draftName}
+                                placeholder={a.fileName ?? a.raw.sampleName}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onChange={(e) => setDraftName(e.target.value)}
+                                onBlur={() => commitRename(i)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitRename(i);
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    cancelRenameRef.current = true;
+                                    setEditingSampleIdx(null);
+                                  }
+                                }}
+                              />
                             </div>
-                          </button>
-                          {isLocal && (
-                            <div className="sampleRowActions">
+                          ) : (
+                            <>
                               <button
-                                type="button"
-                                className="flat sampleRoleBtn"
-                                aria-label={'Change role for ' + a.name}
-                                title={
-                                  'Role: ' +
-                                  a.role.replace('_', ' ') +
-                                  ' · Click to cycle (Sample / FMO / Unstained / Single stain)'
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const nextRole =
-                                    ROLE_CYCLE[(ROLE_CYCLE.indexOf(a.role) + 1) % ROLE_CYCLE.length];
-                                  s.setSampleRole(i, nextRole);
+                                title={[
+                                  a.name,
+                                  a.fileName && a.fileName !== a.name ? `File: ${a.fileName}` : null,
+                                  a.raw.sampleName !== a.name && a.raw.sampleName !== a.fileName
+                                    ? `$FIL: ${a.raw.sampleName}`
+                                    : null,
+                                  'QC ' + (a.qc.passed ? 'PASS' : 'WARN'),
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                                data-testid={'sample-' + i}
+                                aria-current={index === i ? 'true' : undefined}
+                                className={'sample ' + (index === i ? 'active' : '')}
+                                onClick={() => s.change(study, i)}
+                                onDoubleClick={() => s.openPlot('root', undefined, i)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'F2') {
+                                    e.preventDefault();
+                                    startRename(i, a.name);
+                                  }
                                 }}
                               >
-                                {a.role === 'sample' ? 'S' : a.role === 'fmo' ? 'F' : a.role === 'unstained' ? 'U' : 'C'}
+                                <span
+                                  role="img"
+                                  className={'qcDot ' + (a.qc.passed ? 'good' : 'warn')}
+                                  aria-label={a.qc.passed ? 'QC PASS' : 'QC WARN'}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate">{a.name}</div>
+                                  <div className="smallText">
+                                    <span>{a.role === 'sample' ? a.data.modality : a.role.replace('_', ' ')}</span>{' '}
+                                    · {num(a.data.eventCount)}
+                                  </div>
+                                </div>
                               </button>
-                              {study.samples.length > 1 && (
+                              <div className="sampleRowActions">
                                 <button
                                   type="button"
-                                  className="flat sampleRemoveBtn"
-                                  aria-label={'Remove ' + a.name}
-                                  title={'Remove ' + a.name}
+                                  className="flat sampleRenameBtn"
+                                  data-testid={'rename-sample-' + i}
+                                  aria-label={'Rename ' + a.name}
+                                  title="Rename sample display label (F2)"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    s.removeSample(i);
+                                    startRename(i, a.name);
                                   }}
                                 >
-                                  <Icon name="close" size={11} />
+                                  <Icon name="edit" size={11} />
                                 </button>
-                              )}
-                            </div>
+                                {isLocal && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="flat sampleRoleBtn"
+                                      aria-label={'Change role for ' + a.name}
+                                      title={
+                                        'Role: ' +
+                                        a.role.replace('_', ' ') +
+                                        ' · Click to cycle (Sample / FMO / Unstained / Single stain)'
+                                      }
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const nextRole =
+                                          ROLE_CYCLE[(ROLE_CYCLE.indexOf(a.role) + 1) % ROLE_CYCLE.length];
+                                        s.setSampleRole(i, nextRole);
+                                      }}
+                                    >
+                                      {a.role === 'sample'
+                                        ? 'S'
+                                        : a.role === 'fmo'
+                                          ? 'F'
+                                          : a.role === 'unstained'
+                                            ? 'U'
+                                            : 'C'}
+                                    </button>
+                                    {study.samples.length > 1 && (
+                                      <button
+                                        type="button"
+                                        className="flat sampleRemoveBtn"
+                                        aria-label={'Remove ' + a.name}
+                                        title={'Remove ' + a.name}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          s.removeSample(i);
+                                        }}
+                                      >
+                                        <Icon name="close" size={11} />
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </>
                           )}
                         </div>
                       ),

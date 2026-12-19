@@ -15,6 +15,21 @@ import { isGateDragging } from './plots/GateOverlay';
 import { Channel, HelpTip, Icon, num, pct } from './UI';
 import type { Sample, View } from '../workers/engine';
 
+function fmoControlTokens(ctrl: Sample): string[] {
+  const sources = [ctrl.fileName, ctrl.name, ctrl.raw.sampleName].filter((v): v is string => !!v?.trim());
+  return Array.from(
+    new Set(
+      sources.flatMap((src) =>
+        src
+          .replace(/\.(fcs|lmd)$/i, '')
+          .split(/[-_/\s]+/)
+          .map((t) => t.toLowerCase())
+          .filter((t) => t.length >= 2 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/.test(t)),
+      ),
+    ),
+  );
+}
+
 function matchFmoControl(
   fmoSamples: Sample[],
   data: Sample['data'],
@@ -35,11 +50,7 @@ function matchFmoControl(
       .map((t) => t.toLowerCase())
       .filter((t) => t.length >= 2);
     for (const ctrl of fmoSamples) {
-      const fmoTokens = ctrl.raw.sampleName
-        .replace(/\.(fcs|lmd)$/i, '')
-        .split(/[-_/\s]+/)
-        .map((t) => t.toLowerCase())
-        .filter((t) => t.length >= 2 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/.test(t));
+      const fmoTokens = fmoControlTokens(ctrl);
       if (fmoTokens.some((ft) => chTokens.some((ct) => ct === ft || ct.startsWith(ft + '-')))) {
         const displayLabel = (ch.stain?.trim() || ch.name) + ' FMO';
         return { ctrl, axis, channel: ch.name, label: displayLabel };
@@ -50,11 +61,7 @@ function matchFmoControl(
 }
 function firstFmoChannel(fmoSamples: Sample[], data: Sample['data']): string | undefined {
   for (const ctrl of fmoSamples) {
-    const fmoTokens = ctrl.raw.sampleName
-      .replace(/\.(fcs|lmd)$/i, '')
-      .split(/[-_/\s]+/)
-      .map((t) => t.toLowerCase())
-      .filter((t) => t.length >= 2 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/.test(t));
+    const fmoTokens = fmoControlTokens(ctrl);
     for (const ch of data.channels) {
       const chTokens = [ch.name, ch.name.replace(/-[AWH]$/i, ''), ch.stain?.trim() ?? '']
         .map((t) => t.toLowerCase())
@@ -292,6 +299,33 @@ function Breadcrumbs() {
 
 function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }) {
   const s = useStudio();
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const cancelHeaderRenameRef = useRef(false);
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [s.index, s.study.fixture]);
+  const startHeaderRename = () => {
+    cancelHeaderRenameRef.current = false;
+    setTitleDraft(s.sample.name);
+    setEditingTitle(true);
+  };
+  const commitHeaderRename = () => {
+    if (cancelHeaderRenameRef.current) {
+      cancelHeaderRenameRef.current = false;
+      setEditingTitle(false);
+      return;
+    }
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      if (s.sample.customName) s.renameSample(s.index, '');
+      return;
+    }
+    if (trimmed !== s.sample.name) {
+      s.renameSample(s.index, trimmed);
+    }
+  };
   if (popout)
     return (
       <>
@@ -312,8 +346,51 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
   return (
     <div className="row spread pageTitle">
       <div className="min-w-0">
-        <div className="row" style={{ gap: 8, minWidth: 0 }}>
-          <h1 className="truncate">{s.sample.name}</h1>
+        <div className="row" style={{ gap: 6, minWidth: 0 }}>
+          {editingTitle ? (
+            <input
+              autoFocus
+              type="text"
+              className="headerRenameInput"
+              data-testid="header-rename-sample-input"
+              aria-label="Rename active sample"
+              value={titleDraft}
+              placeholder={s.sample.fileName ?? s.sample.raw.sampleName}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={commitHeaderRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitHeaderRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelHeaderRenameRef.current = true;
+                  setEditingTitle(false);
+                }
+              }}
+            />
+          ) : (
+            <>
+              <h1
+                className="truncate"
+                title="Double-click to rename this sample"
+                onDoubleClick={startHeaderRename}
+              >
+                {s.sample.name}
+              </h1>
+              <button
+                type="button"
+                className="flat headerRenameBtn"
+                data-testid="header-rename-sample-btn"
+                aria-label="Rename active sample"
+                title="Rename this sample (or click Names in sidebar for FCS keyword templates)"
+                onClick={startHeaderRename}
+              >
+                <Icon name="edit" size={12} />
+              </button>
+            </>
+          )}
           <span className={'badge ' + (s.study.fixture === 'local' ? 'badgeLocal' : '')}>
             {s.study.fixture === 'local' ? 'Local' : 'Demo · simulated'}
           </span>

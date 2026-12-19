@@ -170,11 +170,13 @@ export function StatsAndAssaysView() {
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
   );
-  const bioSampleNames = study.samples.filter((x) => x.role === 'sample').map((x) => x.name);
+  const bioSampleIds = study.samples
+    .filter((x) => x.role === 'sample')
+    .map((x) => x.eventKey ?? x.raw.sampleName);
   const handoffId = stableHandoffId(
     study.workspace.id,
     study.fixture,
-    bioSampleNames.length ? bioSampleNames : [data.sampleName],
+    bioSampleIds.length ? bioSampleIds : [s.sample.eventKey ?? s.sample.raw.sampleName],
   );
   const [hasSyncedSigCurve, setHasSyncedSigCurve] = useState(() => syncedHandoffIds.has(handoffId));
   const alreadySynced = hasSyncedSigCurve || syncedHandoffIds.has(handoffId);
@@ -228,13 +230,13 @@ export function StatsAndAssaysView() {
     });
   const exports = {
     'Tidy CSV': async () => {
-      await save('populations.csv', await run('csv', data, rows, activeChannel), 'text/csv');
+      await save('populations.csv', await run('csv', data, rows, activeChannel, s.sample.name), 'text/csv');
     },
     'GraphPad Prism': async () => {
       await save(
         'populations.pzfx',
         c.exportPrismPzfx([
-          { groupName: 'Samples', samples: [{ sampleName: data.sampleName, stats: rows }] },
+          { groupName: 'Samples', samples: [{ sampleName: s.sample.name, stats: rows }] },
         ]),
         'application/xml',
       );
@@ -246,7 +248,7 @@ export function StatsAndAssaysView() {
       await save(
         'flowCore.R',
         c.exportRFlowCoreScript(data, {
-          fcsFileName: s.sample.raw.sampleName.replace(/[^a-zA-Z0-9_. -]/g, '_'),
+          fcsFileName: (s.sample.fileName ?? s.sample.raw.sampleName).replace(/[^a-zA-Z0-9_. -]/g, '_'),
         }),
         'text/plain',
       );

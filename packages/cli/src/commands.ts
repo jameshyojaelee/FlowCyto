@@ -50,6 +50,7 @@ import {
   serializeWorkspaceJson,
   unmixSpectral,
   validateNotionId,
+  verifyGatingReproducibility,
   writeAcs,
   writeFcs,
   writeGatingMl,
@@ -86,7 +87,8 @@ export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_QC_FAIL = 3;
-const CLI_VERSION = '0.1.5';
+export const EXIT_VERIFY_FAIL = 4;
+const CLI_VERSION = '0.1.12';
 
 export class CliError extends Error {
   readonly exitCode: number;
@@ -163,6 +165,7 @@ const VALUE_FLAGS = new Set([
   'token-env',
   'embed-url',
   'notes',
+  'repeats',
 ]);
 
 function resolveCliWsEndpoint(flags: Record<string, string | boolean>): {
@@ -1107,6 +1110,7 @@ Commands:
   convert <input>               Convert to fcs31|csv|anndata|r-script|wsp|gatingml|acs
   migrate <input>               Migrate FlowJo .wsp / Gating-ML / matrices to .flowcyto.json
   diff <a.fcs|a.ws> <b.fcs|b.ws> Semantic header/gate diff
+  verify <files...>             Audit deterministic gating reproducibility (SHA-256 + 0-event drift check, exit 4 on fail)
   mcp                           Launch FlowCyto MCP server (STDIO or --http --port 47832)
   git-init [dir]                Configure .gitattributes & .git/config diff drivers
   init-agent [dir]              Generate SKILL.md and AGENTS.md for cytometry AI agents
@@ -2702,6 +2706,103 @@ export async function runCli(argv: string[]): Promise<number> {
       return EXIT_OK;
     }
 
+    case 'verify': {
+      if (positionals.length === 0) {
+        throw new CliError(
+          'Usage: flowcyto verify <files...> --workspace <study.flowcyto.json> [--repeats 2] [--exclude-qc] [--raw] [--json]',
+          EXIT_USAGE,
+        );
+      }
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const rawFlag = Boolean(flags.raw);
+      const excludeQc = Boolean(flags['exclude-qc']);
+      const repeats = numFlag(flags, 'repeats', 2) ?? 2;
+      if (!Number.isInteger(repeats) || repeats < 2 || repeats > 10) {
+        throw new CliError('--repeats must be an integer between 2 and 10', EXIT_USAGE);
+      }
+      const files = positionals.flatMap(listFcsFiles);
+      if (files.length === 0) {
+        throw new CliError('No FCS/LMD files found for verify', EXIT_USAGE);
+      }
+      const results = files.map((fp) => {
+        const fileBytes = new Uint8Array(fs.readFileSync(fp));
+        const rawDs = loadDatasetFile(fp);
+        const wsComp = ws.compensationMatrices.at(-1);
+        const wsUnmix = ws.unmixingModels.at(-1);
+        let ds: FcsDataset = rawDs;
+        let activeComp: CompensationMatrix | undefined;
+        let activeUnmix = wsUnmix;
+        if (!rawFlag && !isDatasetAlreadyCompensated(rawDs)) {
+          if (wsUnmix && rawDs.modality === 'spectral') {
+            ds = unmixSpectral(rawDs, wsUnmix).dataset;
+          } else if (wsComp && rawDs.modality === 'conventional' && canApplyCompMatrix(rawDs, wsComp)) {
+            ds = applyCompensation(rawDs, wsComp);
+            activeComp = wsComp;
+          } else if (!parsed.workspacePath && rawDs.spillover && rawDs.modality === 'conventional') {
+            activeComp = buildCompensationMatrix(
+              rawDs.spillover,
+              `embedded_${rawDs.sampleName}`,
+              `${rawDs.sampleName} Embedded`,
+            );
+            ds = applyCompensation(rawDs, activeComp);
+          }
+        } else if (!rawFlag && isDatasetAlreadyCompensated(rawDs)) {
+          activeComp = wsComp;
+        }
+        if (rawFlag) activeUnmix = undefined;
+        const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
+        return {
+          file: path.basename(fp),
+          compensated: !rawFlag && ds !== rawDs,
+          ...verifyGatingReproducibility({
+            dataset: ds,
+            rawDataset: rawDs,
+            gates: ws.gates,
+            transforms: ws.transforms,
+            compensation: activeComp,
+            unmixing: activeUnmix,
+            workspace: ws,
+            fileBytes,
+            sampleName: path.basename(fp),
+            repeats,
+            rootMask,
+          }),
+        };
+      });
+      const passed = results.every((r) => r.passed);
+      const human = results
+        .map((r) => {
+          const lines = [
+            `[${r.passed ? 'PASS' : 'FAIL'}] ${r.sampleName} (${r.eventCount} events, ${r.gateCount} gates)`,
+            `  fileSha256:    ${r.fileSha256 ?? 'n/a'}`,
+            `  datasetSha256: ${r.datasetSha256}`,
+            `  recipeSha256:  ${r.recipeSha256}`,
+            `  repeat (${r.repeats}x):  ${r.checks.deterministicRepeat.passed ? 'PASS' : 'FAIL'} · ${r.checks.deterministicRepeat.detail}`,
+            `  workspaceJSON: ${r.checks.workspaceJsonRoundtrip.passed ? 'PASS' : 'FAIL'} · ${r.checks.workspaceJsonRoundtrip.detail}`,
+            `  gatingML 2.0:  ${r.checks.gatingMlRoundtrip.passed ? 'PASS' : 'FAIL'} · ${r.checks.gatingMlRoundtrip.detail}`,
+          ];
+          if (r.populations.length > 0) {
+            lines.push('  populations:');
+            for (const p of r.populations) {
+              lines.push(`    - ${p.gateName} (${p.gateId}): ${p.count} (${p.pctParent.toFixed(2)}% parent, ${p.pctTotal.toFixed(2)}% total)`);
+            }
+          }
+          return lines.join('\n');
+        })
+        .join('\n\n');
+      emitOutput(
+        parsed,
+        {
+          passed,
+          workspace: parsed.workspacePath ? path.basename(parsed.workspacePath) : null,
+          sampleCount: results.length,
+          results,
+        },
+        human,
+      );
+      return passed ? EXIT_OK : EXIT_VERIFY_FAIL;
+    }
+
     case 'schema': {
       const targetTool = positionals[0];
       const describeZod = (z: any): Record<string, unknown> => {
@@ -2834,6 +2935,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'apply-template': 'apply_template',
         'cell-cycle': 'cell_cycle',
         'bead-assay': 'bead_assay',
+        verify: 'verify_reproducibility',
       };
       if (targetTool) {
         const resolvedName = allSchemas[targetTool]
@@ -2874,6 +2976,7 @@ export async function runCli(argv: string[]): Promise<number> {
           'convert',
           'migrate',
           'diff',
+          'verify',
           'mcp',
           'git-init',
           'init-agent',

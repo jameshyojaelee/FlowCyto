@@ -704,8 +704,8 @@ function parseSingleFcsDataset(
       : undefined;
 
   const sampleName =
-    getKeywordCI(keywords, '$FIL') ??
-    getKeywordCI(keywords, '$SMNO') ??
+    getKeywordCI(keywords, '$FIL')?.trim() ||
+    getKeywordCI(keywords, '$SMNO')?.trim() ||
     'Untitled.fcs';
 
   const modality = detectModality(keywords, channels);

@@ -5,9 +5,11 @@ import {
   type Derived,
   type Layout,
   type Sample,
+  type SampleNameConfig,
   type Study,
   type View,
 } from '../store/model';
+import { parseSampleNameConfig, resolveSampleName } from '../store/sampleNaming';
 
 // A membership index only has meaning in the original event order. Include
 // all raw Float32 bits to distinguish files sharing a sample name and count.
@@ -82,6 +84,8 @@ export function studioState(ws: c.FlowCytoWorkspace) {
     derived: Derived[][];
     views: Record<string, View>;
     layout?: Layout;
+    sampleNaming?: SampleNameConfig;
+    customSampleNames?: (string | null)[];
   };
   if (!ws.samples[state.index] || (state.fixture !== 'local' && !Object.hasOwn(fixtures, state.fixture)))
     throw Error('Invalid Studio sample selection');
@@ -94,6 +98,7 @@ export function restoreStudio(
   saved: NonNullable<ReturnType<typeof studioState>>,
 ): Study {
   const { index, gateId, exclude, views, layout, disabledComp } = saved;
+  const sampleNaming = parseSampleNameConfig(saved.sampleNaming);
   const remaining = new Set(study.samples);
   const samples = ws.samples.map((ref) => {
     const key = saved.eventKeys?.[Number(ref.id)];
@@ -105,6 +110,9 @@ export function restoreStudio(
     remaining.delete(sample);
     const next = attach(sample, saved.derived?.[Number(ref.id)] ?? []);
     if (ref.role) next.role = ref.role;
+    const savedCustom = saved.customSampleNames?.[Number(ref.id)];
+    next.customName = typeof savedCustom === 'string' && savedCustom.trim() ? savedCustom.trim() : undefined;
+    next.name = resolveSampleName(next, sampleNaming, study.fixture === 'local');
     const rawGates = ref.id === String(index) ? ws.gates : (saved.sampleGates?.[ref.id] ?? []);
     next.gates = rawGates.map((g) => c.GateNodeSchema.parse(g));
     c.evaluateGateDag(next.data, next.gates);
@@ -125,6 +133,7 @@ export function restoreStudio(
     ...study,
     workspace: ws,
     samples,
+    sampleNaming,
     layout,
     views: Object.fromEntries(Object.entries(views ?? {}).map(([k, v]) => [k, parseView(v)])),
     restored: { index, gateId, exclude: !!exclude, disabledComp },

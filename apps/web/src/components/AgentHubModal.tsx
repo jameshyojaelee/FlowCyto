@@ -276,7 +276,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           </div>
 
           <div className="row spread wrap" style={{ marginTop: 4 }}>
-            <strong>Step 2 · Link FlowCyto&apos;s 25-tool MCP server</strong>
+            <strong>Step 2 · Link FlowCyto&apos;s 26-tool MCP server</strong>
             <button
               type="button"
               className="primary"
@@ -372,7 +372,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           <div className="agentCard">
             <strong>Option 2 · 1-Click Live AI Control (Desktop App)</strong>
             <span className="smallText">
-              The free FlowCyto Desktop app bundles the 25-tool MCP server and links directly to Claude Desktop,
+              The free FlowCyto Desktop app bundles the 26-tool MCP server and links directly to Claude Desktop,
               ChatGPT, Codex, Cursor, and Gemini in 2 clicks — with live plot sync and vision PNGs.
             </span>
             <a className="aiDownloadLink" href="./download/" target="_blank" rel="noreferrer">
@@ -516,7 +516,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
         <summary>Advanced: CLI, HTTP MCP &amp; Bridge Details</summary>
         <div className="agentCard" style={{ marginTop: 8 }}>
           <span className="smallText">
-            WS Bridge: <code>ws://127.0.0.1:47831</code> · HTTP MCP: <code>http://127.0.0.1:47832/mcp</code> · 25
+            WS Bridge: <code>ws://127.0.0.1:47831</code> · HTTP MCP: <code>http://127.0.0.1:47832/mcp</code> · 26
             MCP tools + Vision PNG
           </span>
           <code>flowcyto install-agent --target all</code>

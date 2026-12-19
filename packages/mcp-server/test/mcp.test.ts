@@ -221,7 +221,7 @@ describe('@flowcyto/mcp-server', () => {
     expect(init.result.serverInfo.name).toBe('flowcyto-mcp');
 
     const toolsList = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    expect(toolsList.result.tools).toHaveLength(25);
+    expect(toolsList.result.tools).toHaveLength(26);
     const toolNames = toolsList.result.tools.map((t: any) => t.name);
     expect(toolNames).toContain('list_files');
     expect(toolNames).toContain('load_folder');
@@ -232,6 +232,7 @@ describe('@flowcyto/mcp-server', () => {
     expect(toolNames).toContain('diagnose_panel');
     expect(toolNames).toContain('notion_export');
     expect(toolNames).toContain('notion_publish');
+    expect(toolNames).toContain('verify_reproducibility');
     expect(toolsList.result.tools.every((t: any) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean')).toBe(true);
 
     const inspectRes = await sendRpc({
@@ -241,6 +242,32 @@ describe('@flowcyto/mcp-server', () => {
       params: { name: 'inspect', arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs' } },
     });
     expect(inspectRes.result.structuredContent.eventCount).toBe(1500);
+
+    const applyRes = await sendRpc({
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'tools/call',
+      params: {
+        name: 'apply_template',
+        arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', templateId: 'pbmc-10color-standard' },
+      },
+    });
+    expect(applyRes.result.structuredContent.appliedGates).toBeGreaterThan(0);
+
+    const verifyRes = await sendRpc({
+      jsonrpc: '2.0',
+      id: 32,
+      method: 'tools/call',
+      params: {
+        name: 'verify_reproducibility',
+        arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', repeats: 3 },
+      },
+    });
+    expect(verifyRes.result.structuredContent.passed).toBe(true);
+    expect(verifyRes.result.structuredContent.checks.deterministicRepeat.maxEventDrift).toBe(0);
+    expect(verifyRes.result.structuredContent.checks.workspaceJsonRoundtrip.maxEventDrift).toBe(0);
+    expect(verifyRes.result.structuredContent.checks.gatingMlRoundtrip.maxEventDrift).toBe(0);
+    expect(verifyRes.result.structuredContent.recipeSha256).toMatch(/^[0-9a-f]{64}$/);
 
     const resList = await sendRpc({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
     expect(resList.result.resources).toHaveLength(7);
@@ -350,7 +377,7 @@ describe('@flowcyto/mcp-server', () => {
     // Health endpoint
     const health = await fetch(`${baseUrl}/health`);
     expect(health.status).toBe(200);
-    expect((await health.json()).tools).toBe(25);
+    expect((await health.json()).tools).toBe(26);
 
     // Reject missing/wrong Bearer token -> 401
     const unauth = await fetch(`${baseUrl}/mcp`, {

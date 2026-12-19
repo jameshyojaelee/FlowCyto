@@ -11,8 +11,17 @@ import type {
   SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
 
-import { fixtures, snapshot, type View, type Study, type Sample, type Fixture } from '../store/model';
-export type { View, Study, Sample, Fixture } from '../store/model';
+import {
+  fixtures,
+  snapshot,
+  type View,
+  type Study,
+  type Sample,
+  type SampleNameConfig,
+  type Fixture,
+} from '../store/model';
+import { resolveSampleName } from '../store/sampleNaming';
+export type { View, Study, Sample, SampleNameConfig, Fixture } from '../store/model';
 export const label = (s: string, isLocal = false) => {
   const base = s
     .split(/[\\/]/)
@@ -28,34 +37,52 @@ function extractFmoTokens(sampleName: string): string[] {
     .map((t) => t.trim())
     .filter((t) => t.length > 0 && !/^(fmo|ctrl|control|donor\d*|sample\d*|tube\d*)$/i.test(t));
 }
-function classifyRole(ds: Data): Sample['role'] {
-  const name = ds.sampleName;
-  if (/(?:^|[\s._-])unstained(?:$|[\s._-])/i.test(name)) return 'unstained';
-  if (/(?:^|[\s._-])fmo(?:$|[\s._-])/i.test(name)) return 'fmo';
-  if (
-    (ds.keywords.$SRC && /^Single Stain Control/i.test(ds.keywords.$SRC)) ||
-    /^Spectral_Ref_/i.test(name) ||
-    /^Compensation[\s_-]+Controls?/i.test(name) ||
-    /^Reference[\s_-]+Group/i.test(name) ||
-    (/^Comp_/i.test(name) && !/^Comp_(?:Group|Cohort|Patient|Donor|Sample)/i.test(name))
-  ) {
+function classifyRole(ds: Data, fileName?: string): Sample['role'] {
+  const candidates = [fileName, ds.sampleName].filter((v): v is string => !!v?.trim());
+  for (const name of candidates) {
+    if (/(?:^|[\s._-])unstained(?:$|[\s._-])/i.test(name)) return 'unstained';
+    if (/(?:^|[\s._-])fmo(?:$|[\s._-])/i.test(name)) return 'fmo';
+    if (
+      /^Spectral_Ref_/i.test(name) ||
+      /^Compensation[\s_-]+Controls?/i.test(name) ||
+      /^Reference[\s_-]+Group/i.test(name) ||
+      (/^Comp_/i.test(name) && !/^Comp_(?:Group|Cohort|Patient|Donor|Sample)/i.test(name))
+    ) {
+      return 'single_stain';
+    }
+  }
+  if (ds.keywords.$SRC && /^Single Stain Control/i.test(ds.keywords.$SRC)) {
     return 'single_stain';
   }
   return 'sample';
 }
-export function controls(raw: Data[]) {
+export function controls(raw: Data[], fileNames?: Map<Data, string>) {
   const singleStains: Record<string, Data> = {};
-  const unstained = raw.find((x) => /(?:^|[\s._-])unstained(?:$|[\s._-])/i.test(x.sampleName));
+  const unstained = raw.find((x) => {
+    const alt = fileNames?.get(x);
+    return (
+      /(?:^|[\s._-])unstained(?:$|[\s._-])/i.test(x.sampleName) ||
+      (!!alt && /(?:^|[\s._-])unstained(?:$|[\s._-])/i.test(alt))
+    );
+  });
   for (const ds of raw) {
-    const name =
-      ds.keywords.$SRC?.match(/^Single Stain Control (.+)/i)?.[1] ??
-      ds.sampleName.match(/_Ref_(.+?)\.(?:fcs|lmd)$/i)?.[1] ??
-      ds.sampleName.match(/^Compensation[\s_-]+Controls?[\s_-]+(.+?)(?:[\s_-]+Stained[\s_-]+Control)?(?:_\d+)?\.(?:fcs|lmd)$/i)?.[1] ??
-      ds.sampleName.match(/^Reference[\s_-]+Group[\s_-]+(.+?)\.(?:fcs|lmd)$/i)?.[1] ??
-      (/^Comp_(?!Group|Cohort|Patient|Donor|Sample)/i.test(ds.sampleName)
-        ? ds.sampleName.match(/^Comp_(.+?)\.(?:fcs|lmd)$/i)?.[1]
-        : undefined);
-    if (name) singleStains[name.trim()] = ds;
+    const names = [fileNames?.get(ds), ds.sampleName].filter((v): v is string => !!v);
+    let matched: string | undefined = ds.keywords.$SRC?.match(/^Single Stain Control (.+)/i)?.[1];
+    if (!matched) {
+      for (const s of names) {
+        matched =
+          s.match(/_Ref_(.+?)\.(?:fcs|lmd)$/i)?.[1] ??
+          s.match(
+            /^Compensation[\s_-]+Controls?[\s_-]+(.+?)(?:[\s_-]+Stained[\s_-]+Control)?(?:_\d+)?\.(?:fcs|lmd)$/i,
+          )?.[1] ??
+          s.match(/^Reference[\s_-]+Group[\s_-]+(.+?)\.(?:fcs|lmd)$/i)?.[1] ??
+          (/^Comp_(?!Group|Cohort|Patient|Donor|Sample)/i.test(s)
+            ? s.match(/^Comp_(.+?)\.(?:fcs|lmd)$/i)?.[1]
+            : undefined);
+        if (matched) break;
+      }
+    }
+    if (matched) singleStains[matched.trim()] = ds;
   }
   return { singleStains, unstained };
 }
@@ -74,9 +101,21 @@ function filterDatasetByMask(ds: Data, mask?: Uint8Array): Data {
   });
   return { ...ds, eventCount: kept, columns };
 }
-function spectral(raw: Data[], method: 'ols' | 'wls' | 'nnls', af: boolean) {
+function studyFileNames(samples: readonly Sample[]): Map<Data, string> {
+  const map = new Map<Data, string>();
+  for (const s of samples) {
+    if (s.fileName) map.set(s.raw, s.fileName);
+  }
+  return map;
+}
+function spectral(
+  raw: Data[],
+  method: 'ols' | 'wls' | 'nnls',
+  af: boolean,
+  fileNames?: Map<Data, string>,
+) {
   return c.extractSpectralSignatures({
-    ...controls(raw),
+    ...controls(raw, fileNames),
     detectors: raw[0].channels.filter((x) => !x.isScatterOrTime).map((x) => x.name),
     method,
     includeAutofluorescence: af,
@@ -89,13 +128,16 @@ function calculate(
   model?: SpectralUnmixingModel,
   workspace = c.createEmptyWorkspace(fixture === 'local' ? 'Local Workspace' : fixtures[fixture]),
   skipStarter = false,
+  fileNames?: Map<Data, string>,
+  sampleNaming?: SampleNameConfig,
 ) {
-  const study: Study = { fixture, comp, model, samples: [], workspace };
+  const study: Study = { fixture, comp, model, samples: [], workspace, sampleNaming };
   let starter: Gate[] = [];
   study.samples = raw.map((ds, i) => {
     const unmix = model ? c.unmixSpectral(ds, model) : undefined;
     const data = unmix?.dataset ?? (comp ? c.applyCompensation(ds, comp) : ds);
-    const role = classifyRole(ds);
+    const fileName = fileNames?.get(ds);
+    const role = classifyRole(ds, fileName);
     if (!i && !skipStarter && fixture !== 'local' && !workspace.gates.length) {
       starter = c.proposeGatingStrategy(data).map((p) => p.gate);
       if (fixture === 'pbmc') {
@@ -121,10 +163,11 @@ function calculate(
     return {
       raw: ds,
       data,
+      fileName,
       eventKey: fixture === 'local' ? eventKey(ds) : undefined,
       residual: unmix?.meanRmsResidual,
       role,
-      name: label(ds.sampleName, fixture === 'local'),
+      name: resolveSampleName({ raw: ds, fileName }, sampleNaming, fixture === 'local'),
       qc: c.runTimeSeriesQc(data),
       gates,
     };
@@ -158,19 +201,22 @@ function correct(
     | { af: boolean; solver: 'ols' | 'wls' | 'nnls' },
 ) {
   const raw = study.samples.map((s) => s.raw);
+  const oldFileNames = studyFileNames(study.samples);
   let comp = study.comp,
     model = study.model;
   if (action === 'raw') comp = undefined;
   else if (action === 'auto') {
-    if (model) model = spectral(raw, model.method, model.includeAutofluorescence);
-    else comp = c.computeSpilloverFromControls({ ...controls(raw), channels: comp?.channels });
-  } else if ('af' in action) model = spectral(raw, action.solver, action.af);
+    if (model) model = spectral(raw, model.method, model.includeAutofluorescence, oldFileNames);
+    else comp = c.computeSpilloverFromControls({ ...controls(raw, oldFileNames), channels: comp?.channels });
+  } else if ('af' in action) model = spectral(raw, action.solver, action.af, oldFileNames);
   else if ('signatures' in action)
     model = { ...action, conditionNumber: c.matrixConditionNumber(action.signatures) };
   else comp = c.buildCompensationMatrix({ channels: action.channels, matrix: action.spillover });
   if (comp)
     comp.ssm = c.computeSpilloverSpreadingMatrix(
-      Object.keys(controls(raw).singleStains).length ? controls(raw).singleStains : raw[0],
+      Object.keys(controls(raw, oldFileNames).singleStains).length
+        ? controls(raw, oldFileNames).singleStains
+        : raw[0],
       comp,
     );
   const next = calculate(
@@ -183,17 +229,33 @@ function correct(
       gates: [],
     },
     true,
+    oldFileNames,
+    study.sampleNaming,
   );
   next.samples.forEach((s, i) => {
     const old = study.samples[i];
     const rebuilt = attach(
-      { ...s, gates: old.gates, eventKey: old.eventKey ?? s.eventKey, role: old.role, name: old.name },
+      {
+        ...s,
+        gates: old.gates,
+        eventKey: old.eventKey ?? s.eventKey,
+        role: old.role,
+        fileName: old.fileName,
+        customName: old.customName,
+        name: old.name,
+      },
       old.derived,
     );
     c.evaluateGateDag(rebuilt.data, rebuilt.gates);
     next.samples[i] = rebuilt;
   });
-  return { ...next, workspace: study.workspace, layout: study.layout, views: study.views };
+  return {
+    ...next,
+    sampleNaming: study.sampleNaming,
+    workspace: study.workspace,
+    layout: study.layout,
+    views: study.views,
+  };
 }
 type Upload = { name: string; bytes: Uint8Array };
 const SUPPORTED_EXT = /\.(fcs|lmd|acs|wsp|xit|xitm|xitc|xml|csv|tsv|mtx|json|flowcyto)$/i;
@@ -214,6 +276,7 @@ function migrate(
   mode: 'replace' | 'append' = 'replace',
 ) {
   const raw: Data[] = [];
+  const fileNames = new Map<Data, string>();
   const warnings: string[] = [];
   const failedFiles: Array<{ name: string; reason: string }> = [];
   let workspace: c.FlowCytoWorkspace | undefined;
@@ -229,26 +292,30 @@ function migrate(
       if (/\.fcs$/i.test(baseName)) {
         const parsed = c.parseFcs(bytes);
         const list = [parsed, ...(parsed.extraDatasets ?? [])].map((ds) => ensureSampleName(ds, baseName));
-        for (const ds of list) {
+        const stem = baseName.replace(/\.fcs$/i, '');
+        list.forEach((ds, idx) => {
           if (!ds.eventCount || !ds.channels.length) {
             failedFiles.push({ name: baseName, reason: '0 events or no channels' });
           } else {
+            fileNames.set(ds, list.length === 1 ? baseName : `${stem} #${idx + 1}.fcs`);
             raw.push(ds);
           }
-        }
+        });
       } else if (/\.lmd$/i.test(baseName)) {
         const archive = c.parseLmd(bytes);
         const list = [
           archive.primary,
           ...archive.datasets.filter((_, i) => i !== archive.primaryIndex),
         ].map((ds) => ensureSampleName(ds, baseName));
-        for (const ds of list) {
+        const stem = baseName.replace(/\.lmd$/i, '');
+        list.forEach((ds, idx) => {
           if (!ds.eventCount || !ds.channels.length) {
             failedFiles.push({ name: baseName, reason: '0 events or no channels' });
           } else {
+            fileNames.set(ds, idx === 0 ? baseName : `${stem} (${ds.version}).lmd`);
             raw.push(ds);
           }
-        }
+        });
       } else if (/\.acs$/i.test(baseName)) {
         const archive = c.parseAcs(bytes);
         const acsFcsSet = new Set(c.listAcsFcsKeys(archive));
@@ -343,10 +410,22 @@ function migrate(
           `To reopen "${workspaceFileName || 'this local workspace'}", select the .flowcyto.json file together with its original .fcs files.`,
         );
       }
+      const existingFileNames = new Map<Data, string>();
+      for (const s of study.samples) {
+        if (s.fileName) existingFileNames.set(s.raw, s.fileName);
+      }
       const base =
         !raw.length && saved.fixture !== 'local'
           ? fixture(saved.fixture, { comp, model })
-          : calculate(raw.length ? raw : study.samples.map((s) => s.raw), 'local', comp, model);
+          : calculate(
+              raw.length ? raw : study.samples.map((s) => s.raw),
+              'local',
+              comp,
+              model,
+              undefined,
+              false,
+              raw.length ? fileNames : existingFileNames,
+            );
       return { study: restoreStudio(base, workspace, saved), warnings, current: saved.index };
     }
     workspace.gates = workspace.gates.map((g) =>
@@ -399,10 +478,19 @@ function migrate(
     const baseSamples = study.samples;
     let loaded: Study;
     try {
-      loaded = calculate(raw, 'local', comp, model, {
-        ...study.workspace,
-        gates: [],
-      });
+      loaded = calculate(
+        raw,
+        'local',
+        comp,
+        model,
+        {
+          ...study.workspace,
+          gates: [],
+        },
+        false,
+        fileNames,
+        study.sampleNaming,
+      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (comp || model) {
@@ -411,10 +499,19 @@ function migrate(
         );
       }
       warnings.push('Added as raw events (panel channels differ from existing samples).');
-      loaded = calculate(raw, 'local', undefined, undefined, {
-        ...study.workspace,
-        gates: [],
-      });
+      loaded = calculate(
+        raw,
+        'local',
+        undefined,
+        undefined,
+        {
+          ...study.workspace,
+          gates: [],
+        },
+        false,
+        fileNames,
+        study.sampleNaming,
+      );
     }
     const appended = loaded.samples.map((s) => {
       if (!activeGates.length) return s;
@@ -448,6 +545,8 @@ function migrate(
     workspace?.compensationMatrices[0],
     workspace?.unmixingModels[0],
     workspace,
+    false,
+    fileNames,
   );
   if (!loaded.comp && raw.some((x) => x.spillover))
     warnings.push('Raw events. Review embedded spillover in Compensation.');
@@ -663,8 +762,9 @@ function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) 
   }
   return { rows, cycle, proliferation, beads };
 }
-function findFmoTargetChannel(ds: Data, fmo: Data): string | undefined {
-  const tokens = extractFmoTokens(fmo.sampleName);
+function findFmoTargetChannel(ds: Data, fmo: Data, extraLabels?: readonly string[]): string | undefined {
+  const candidates = [...(extraLabels ?? []), fmo.sampleName].filter(Boolean);
+  const tokens = Array.from(new Set(candidates.flatMap((name) => extractFmoTokens(name))));
   for (const token of tokens) {
     const idx = c.resolveChannelIndex(ds, token);
     if (idx >= 0) return ds.channels[idx].name;
@@ -677,13 +777,19 @@ function findFmoTargetChannel(ds: Data, fmo: Data): string | undefined {
   }
   return undefined;
 }
-function propose(ds: Data, fmo?: Data, rootMask?: Uint8Array, unstained?: Data) {
+function propose(
+  ds: Data,
+  fmo?: Data,
+  rootMask?: Uint8Array,
+  unstained?: Data,
+  fmoLabels?: readonly string[],
+) {
   const proposals = c.proposeGatingStrategy(ds, {
     rootMask,
     unstainedDataset: unstained,
   });
   const allGates = proposals.map((p) => p.gate);
-  const fmoChannel = fmo ? (findFmoTargetChannel(ds, fmo) ?? 'BV605-A') : undefined;
+  const fmoChannel = fmo ? (findFmoTargetChannel(ds, fmo, fmoLabels) ?? 'BV605-A') : undefined;
   const gate = fmoChannel
     ? (allGates.find((g) => g.type === 'quadrant' && g.region === 'Q2' && (g.yChannel === fmoChannel || g.xChannel === fmoChannel)) ??
       allGates.find((g) => g.type !== 'boolean' && (g.xChannel === fmoChannel || ('yChannel' in g && g.yChannel === fmoChannel))))
@@ -735,7 +841,7 @@ function repl(study: Study, index: number, cmd: string, exclude = false) {
       evaluation: evaluate(data, gates, rootMask),
     });
     const format = input.format ?? 'json',
-      sampleName = data.sampleName;
+      sampleName = sample.name;
     const text =
       format === 'prism'
         ? c.exportPrismPzfx([{ groupName: 'Samples', samples: [{ sampleName, stats }] }])
@@ -745,8 +851,10 @@ function repl(study: Study, index: number, cmd: string, exclude = false) {
     return { format, sampleName, stats, text };
   }
   const raw = key === 'unmix' || key === 'compensate';
-  const datasets = new Map(study.samples.map((s, i) => [String(i), raw ? s.raw : s.data]));
-  const controlsMap = controls(study.samples.map((s) => s.raw));
+  const datasets = new Map(
+    study.samples.map((s, i) => [String(i), raw ? s.raw : { ...s.data, sampleName: s.name }]),
+  );
+  const controlsMap = controls(study.samples.map((s) => s.raw), studyFileNames(study.samples));
   const id = (data?: Data) => {
     const idx = study.samples.findIndex((s) => s.raw === data);
     return idx >= 0 ? String(idx) : undefined;
@@ -809,17 +917,24 @@ function compare(
 function diagnose(study: Study, index: number) {
   const sample = study.samples[index];
   const rawList = study.samples.map((s) => s.raw);
+  const fileNameMap = studyFileNames(study.samples);
+  const controlRefs = controls(rawList, fileNameMap);
   const fmoChannels = study.samples
     .filter((s) => s.role === 'fmo')
-    .flatMap((s) => extractFmoTokens(s.raw.sampleName));
-  return c.diagnosePanel(sample.data, {
-    controls: controls(rawList).singleStains,
-    unstained: controls(rawList).unstained,
+    .flatMap((s) =>
+      [s.fileName, s.name, s.raw.sampleName]
+        .filter((v): v is string => !!v)
+        .flatMap((label) => extractFmoTokens(label)),
+    );
+  const result = c.diagnosePanel(sample.data, {
+    controls: controlRefs.singleStains,
+    unstained: controlRefs.unstained,
     fmoChannels,
     comp: study.comp,
     model: study.model,
     transforms: study.workspace.transforms,
   });
+  return { ...result, sampleName: sample.name };
 }
 function notionReport(
   study: Study,
@@ -863,15 +978,15 @@ function notionReport(
       const treatIdx = bioIndices.slice(mid);
       const cmp = compare(study, index, baseIdx, treatIdx, exclude);
       comparison = {
-        baselineNames: baseIdx.map((i) => study.samples[i].data.sampleName),
-        treatmentNames: treatIdx.map((i) => study.samples[i].data.sampleName),
+        baselineNames: baseIdx.map((i) => study.samples[i].name),
+        treatmentNames: treatIdx.map((i) => study.samples[i].name),
         topShifts: cmp.topShifts.slice(0, 10),
         findings: cmp.findings,
       };
     }
   }
 
-  const title = options.title?.trim() || `${ws.name || ds.sampleName} · FlowCyto Report`;
+  const title = options.title?.trim() || `${ws.name || sample.name} · FlowCyto Report`;
   const hasAppliedComp = !!study.comp && ds !== sample.raw;
   const correctionSummary = study.model
     ? `${study.model.method.toUpperCase()} spectral unmixing`
@@ -883,7 +998,7 @@ function notionReport(
 
   const reportInput: c.NotionReportInput = {
     title,
-    sampleName: ds.sampleName,
+    sampleName: sample.name,
     modality: ds.modality,
     instrument: ds.keywords.$CYT,
     eventCount: exclude ? sample.qc.goodEvents : ds.eventCount,
@@ -976,7 +1091,7 @@ export const jobs = {
     c.applyGateTemplate(ds, d.BUILTIN_GATING_TEMPLATES.find((t) => t.id === id)!).gates,
   ssm: (study: Study, comp: CompensationMatrix) => {
     const raw = study.samples.map((s) => s.raw),
-      refs = controls(raw).singleStains;
+      refs = controls(raw, studyFileNames(study.samples)).singleStains;
     return c.computeSpilloverSpreadingMatrix(Object.keys(refs).length ? refs : raw[0], comp);
   },
   validate: (ds: Data, gates: Gate[]) => {

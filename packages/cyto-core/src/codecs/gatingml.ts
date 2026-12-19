@@ -613,6 +613,20 @@ function wrapInvertedIfNeeded(
 
 const IDENTITY_LINEAR: TransformSpec = { type: 'linear', min: 0, max: 1 };
 
+function deterministicFallbackGateId(node: XmlNode): string {
+  const serialize = (n: XmlNode): string =>
+    `<${n.localName}${Object.entries(n.attrs)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => ` ${k}=${v}`)
+      .join('')}>${n.text ?? ''}${n.children.map(serialize).join('')}</${n.localName}>`;
+  const raw = serialize(node);
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+  }
+  return `gate_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 export function parseGatingMlGateNode(
   node: XmlNode,
   overrideId?: string,
@@ -622,7 +636,7 @@ export function parseGatingMlGateNode(
   overrideInverted?: boolean,
 ): GateNode[] {
   const local = node.localName;
-  const rawId = overrideId ?? getAttr(node, 'id') ?? `gate_${Math.random().toString(36).slice(2, 8)}`;
+  const rawId = overrideId ?? getAttr(node, 'id') ?? deterministicFallbackGateId(node);
   const parentId =
     overrideParentId !== undefined
       ? overrideParentId

@@ -8,6 +8,7 @@ export * from './stats.js';
 export * from './assays.js';
 export * from './dimred.js';
 export * from './agentic.js';
+export * from './verify.js';
 export * from './tools.js';
 
 export * from './codecs/xml.js';

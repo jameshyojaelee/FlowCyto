@@ -10,13 +10,19 @@ const escape = (v: string | number) => {
   return '"' + s.replaceAll('"', '""') + '"';
 };
 
-export function csv(data: c.FcsDataset, rows: (c.PopulationStats & { stain: number })[], channel: string) {
+export function csv(
+  data: c.FcsDataset,
+  rows: (c.PopulationStats & { stain: number })[],
+  channel: string,
+  sampleLabel?: string,
+) {
   const header = 'Sample,GateID,Population,ParentID,Count,PctParent,PctTotal';
+  const name = sampleLabel?.trim() || data.sampleName;
 
   const lines = rows.map((r) => {
     const m = r.channels[channel];
     return [
-      data.sampleName,
+      name,
       r.gateId,
       r.gateName,
       r.parentId ?? 'root',
@@ -76,7 +82,7 @@ export function groupStats(samples: Sample[], channel: string, exclude: boolean)
   const meta = new Map<string, { name: string; parentId: string | null }>();
   const group = samples
     .filter((s) => s.role === 'sample')
-    .map(({ data, gates, qc }) => {
+    .map(({ name, data, gates, qc }) => {
       const rootMask = exclude ? qc.mask : undefined;
       const stats = c.computePopulationStats(data, gates, { rootMask, channels: [channel] });
       const values = new Map<string, number[]>();
@@ -86,7 +92,7 @@ export function groupStats(samples: Sample[], channel: string, exclude: boolean)
         }
         values.set(row.gateId, [row.parentCount ? row.pctParent : NaN, row.channels[channel]?.mean ?? NaN]);
       }
-      return { name: data.sampleName, values };
+      return { name: name || data.sampleName, values };
     });
 
   const ids = Array.from(meta.keys());

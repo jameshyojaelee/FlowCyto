@@ -26,6 +26,7 @@ import {
   serializeWorkspaceJson,
   TOOL_SCHEMAS,
   validateNotionId,
+  verifyGatingReproducibility,
   type ColormapName,
   type CompensationMatrix,
   type CytoToolContext,
@@ -526,6 +527,15 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       notes: { type: 'string' },
     },
   },
+  verify_reproducibility: {
+    type: 'object',
+    properties: {
+      sampleId: { type: 'string' },
+      filePath: { type: 'string' },
+      repeats: { type: 'integer', minimum: 2, maximum: 10 },
+      excludeQc: { type: 'boolean' },
+    },
+  },
 };
 
 const TOOL_ANNOTATIONS: Record<
@@ -558,6 +568,7 @@ const TOOL_ANNOTATIONS: Record<
   compare_samples: { title: 'Compare Cohort Samples', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   diagnose_panel: { title: 'Audit Panel Health', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   notion_export: { title: 'Export Notion Report Payload', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  verify_reproducibility: { title: 'Verify Gating Reproducibility', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   list_files: { title: 'List Workspace Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   load_folder: { title: 'Load FCS Folder', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   load_workspace: { title: 'Load Workspace JSON', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -2282,6 +2293,35 @@ export class FlowCytoMcpEngine {
                   );
                 }
               }
+            } else if (toolName === 'verify_reproducibility') {
+              const parsedVerify = TOOL_SCHEMAS.verify_reproducibility.parse(args);
+              const { key, dataset: rawDs } = this.resolveDatasetEntry(parsedVerify.sampleId);
+              const { dataset, compensated, compMatrix } = this.getEvaluatedDataset(rawDs);
+              const relPath = this.samplePaths.get(key);
+              let fileBytes: Uint8Array | undefined;
+              if (relPath) {
+                try {
+                  const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relPath);
+                  if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+                    fileBytes = new Uint8Array(fs.readFileSync(safePath));
+                  }
+                } catch {
+                  fileBytes = undefined;
+                }
+              }
+              const rootMask = parsedVerify.excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
+              rawResult = verifyGatingReproducibility({
+                dataset,
+                rawDataset: rawDs,
+                gates: this.context.workspace.gates,
+                transforms: this.context.workspace.transforms,
+                compensation: compensated && compMatrix ? compMatrix : this.context.workspace.compensationMatrices.at(-1),
+                unmixing: this.context.workspace.unmixingModels.at(-1),
+                workspace: this.context.workspace,
+                fileBytes,
+                repeats: parsedVerify.repeats,
+                rootMask,
+              });
             } else if (toolName === 'diagnose_panel') {
               const evalCtx = this.buildCompensatedContext();
               const { dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);

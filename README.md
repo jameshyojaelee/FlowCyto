@@ -24,17 +24,19 @@
 
 ---
 
-## Workbench in Action
+## Workflow & Reproducibility Walkthrough
 
 <div align="center">
-  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Launch Reel — Multi-Gate Drill-Down, UMAP/FlowSOM Explorer, Light/Dark Themes, AI Agent Hub, and Notion ELN" width="100%" />
+  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Workflow & Reproducibility Walkthrough — Local Numeric-$FIL Import, Custom Sample Names, Deterministic Logicle Gating, and 0-Event-Drift CLI/MCP Verification" width="100%" />
+  <br/>
+  <sub><strong>43 s Walkthrough</strong> — Dropping numeric-<code>$FIL</code> local <code>.fcs</code> files → customizing sample names → applying compensation &amp; deterministic gates → live <code>flowcyto verify</code> &amp; <code>flowcyto-mcp</code> 0-event-drift audit (GUI = CLI = MCP)</sub>
 </div>
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="assets/screenshot-light.png" alt="FlowCyto Light Mode" width="100%" /><br/>
-      <sub><strong>Light Mode (Default)</strong> — Native scientific paper canvas, FlowJo-style pop-out windows, vector SVG &amp; PDF 1.4 export</sub>
+      <sub><strong>Light Mode (Default)</strong> — Native scientific paper canvas, FlowJo-style pop-out windows, custom sample naming, vector SVG &amp; PDF 1.4 export</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshot-dark.png" alt="FlowCyto Dark Graphite" width="100%" /><br/>
@@ -42,6 +44,15 @@
     </td>
   </tr>
 </table>
+
+---
+
+## Local-First Privacy & Deterministic Gating
+
+- **Unpublished `.fcs` files never leave your machine:** Desktop, Web Studio, CLI, and `flowcyto-mcp` execute 100% locally with zero telemetry and zero cloud uploads — built for regulated and pre-publication labs.
+- **Zero bundled `.fcs` binaries in releases:** Drop your own `.fcs`/`.lmd`/`.acs`/`.wsp`/`.xit` files or test with any public cohort from [FlowRepository](https://flowrepository.org/). The optional UI demo sandboxes are synthesized in memory from ~24 KB of procedural TypeScript code (`flowcyto-mcp --no-fixtures` starts completely blank).
+- **Customizable sample display names:** Cytometers that write numeric `$FIL` IDs (e.g. `99887766.fcs`) auto-resolve to readable disk filenames or FCS metadata (`TUBE NAME`, `SPECIMEN NAME`, `GROUPNAME`, `$SMNO`, `@SAMPLEID1`, `WELL ID`), with bulk keyword templates, prefix/suffix trimming, and inline sidebar/header rename.
+- **Verifiable 0-event-drift gating across GUI, CLI, and MCP:** Run `flowcyto verify` (or MCP `verify_reproducibility`) on any `.fcs` + `.flowcyto.json` to audit raw `fileSha256`, `datasetSha256`, canonical `recipeSha256`, repeated independent runs, `.flowcyto.json` roundtrips, and Gating-ML 2.0 XML roundtrips.
 
 ---
 
@@ -115,6 +126,9 @@ flowcyto apply-template *.fcs --template pbmc-10color-standard --out ./batch_res
 flowcyto stats *.fcs --workspace study.flowcyto.json --format prism > summary.pzfx
 flowcyto migrate legacy.wsp --out study.flowcyto.json
 
+# Deterministic gating reproducibility audit (SHA-256 input/recipe digests + 0-event drift across repeats, JSON & Gating-ML 2.0; exit code 4 on drift)
+flowcyto verify *.fcs --workspace study.flowcyto.json --repeats 3 --json
+
 # Git semantic diff driver for .fcs and .flowcyto.json
 flowcyto git-init .
 ```
@@ -129,10 +143,11 @@ flowcyto init-agent .
 # Writes absolute Node + resolved @flowcyto/mcp-server paths and --workspace-root (with .bak backups)
 flowcyto install-agent --target all --workspace-root ~/CytometryStudies
 
-# Run MCP server (25 tools with annotations, 512x512 vision PNG plots, 7 resources, 5 prompts)
-flowcyto-mcp --workspace-root ~/CytometryStudies
+# Run MCP server (26 tools w/ annotations & verify_reproducibility, 512x512 vision PNG plots, 7 resources, 5 prompts)
+# Pass --no-fixtures to start with an empty session for regulated/local-only folders
+flowcyto-mcp --workspace-root ~/CytometryStudies --no-fixtures
 export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"
-flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN" --workspace-root ~/CytometryStudies
+flowcyto-mcp --http --port 47832 --token "$FLOWCYTO_MCP_TOKEN" --workspace-root ~/CytometryStudies --no-fixtures
 ```
 
 When the **Desktop App** or **local Web Studio** (`npm run dev:web` at `http://localhost:5173`) is open, CLI (`--sync`) and MCP mutations stream live updates (`workspace:update`, `gate:propose`, `qc:highlight`, `plot:focus`, `sample:load`) over the origin-hardened localhost WebSocket bridge at `ws://127.0.0.1:47831`. *(Note: the hosted HTTPS GitHub Pages Web Studio cannot connect to `ws://127.0.0.1:47831` due to browser mixed-content security rules and localhost-only Origin allowlisting.)*
@@ -144,10 +159,10 @@ When the **Desktop App** or **local Web Studio** (`npm run dev:web` at `http://l
 ```text
 FlowCyto/
 ├── packages/
-│   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, synthetic FCS fixtures
-│   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs (inc. Notion ELN), agentic diagnostics/cohort analysis, 20-tool Zod registry
-│   ├── mcp-server/       # STDIO + Streamable HTTP (JSON POST/DELETE) MCP server (25 tools w/ annotations & 512x512 vision PNGs, 7 resources, 5 prompts) & :47831 WS bridge
-│   └── cli/              # Full-parity headless `flowcyto` CLI (analyze, compare, diagnose, notion, schema, 9-target install-agent)
+│   ├── cyto-data/        # Fluorophore spectra, instrument presets, marker ontologies, template packs, procedural in-memory sandboxes (0 bundled .fcs files)
+│   ├── cyto-core/        # Zero-DOM pure-TS columnar Float32Array engine, codecs (inc. Notion ELN), deterministic verify engine, 21-tool Zod registry
+│   ├── mcp-server/       # STDIO + Streamable HTTP (JSON POST/DELETE) MCP server (26 tools w/ annotations & 512x512 vision PNGs, 7 resources, 5 prompts) & :47831 WS bridge
+│   └── cli/              # Full-parity headless `flowcyto` CLI (verify, analyze, compare, diagnose, notion, schema, 9-target install-agent)
 ├── apps/
 │   ├── web/              # React 19 + Tailwind v4 Cytometry Studio (Web Workers, 2D Canvas, Dark/Light themes, REPL, Cmd+K)
 │   └── desktop/          # Thin Tauri v2 native desktop shell (`org.flowcyto.desktop`, Rust vault, WS bridge, native file associations)

@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/cyto-core",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "Pure TypeScript zero-DOM columnar cytometry scientific engine: FCS/LMD/ACS/WSP/Gating-ML codecs, Logicle/Arcsinh transforms, compensation & OLS/NNLS spectral unmixing, PeacoQC, gating DAG, assays, PCA/UMAP/FlowSOM, 2D binning, and unified tool registry",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@flowcyto/cyto-data": "0.1.11",
+    "@flowcyto/cyto-data": "0.1.12",
     "zod": "^3.24.2"
   },
   "files": ["dist", "LICENSE", "README.md"]

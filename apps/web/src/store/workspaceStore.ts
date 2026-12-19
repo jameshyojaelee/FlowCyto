@@ -13,7 +13,8 @@ import {
 } from './windowManager';
 import { watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
-import { snapshot, studioKey, viewKey, type Layout } from './model';
+import { snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
+import { applySampleNaming, resolveSampleName } from './sampleNaming';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
 import { save, writeToFileHandle, type FileSystemFileHandleLike } from '../components/UI';
 import { run, useResult } from './compute';
@@ -205,7 +206,7 @@ function pruneUnreferencedClusters(sample: Study['samples'][number], keepTrees: 
 }
 type Trees = c.GateNode[][];
 type Proposal = ReturnType<typeof jobs.propose>;
-type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | null;
+type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | 'sample-names' | null;
 type Focus = { index: number; gateId: string; view: View; drilled?: boolean };
 function windowFocus(study: Study): Focus {
   const requested = Number(query.get('sample'));
@@ -531,6 +532,45 @@ export function useWorkspace() {
     update({ study: { ...study, samples }, dirty: true });
     notify(`Marked ${study.samples[sampleIndex].name} as ${role.replace('_', ' ')}`);
   };
+  const renameSample = (sampleIndex: number, customName: string) => {
+    const current = study.samples[sampleIndex];
+    if (!current) return;
+    const trimmed = customName.trim();
+    const nextCustom = trimmed.length > 0 ? trimmed : undefined;
+    const nextName = resolveSampleName(
+      { ...current, customName: nextCustom },
+      study.sampleNaming,
+      study.fixture === 'local',
+    );
+    if (nextCustom === current.customName && nextName === current.name) return;
+    const samples = study.samples.map((item, i) =>
+      i === sampleIndex ? { ...item, customName: nextCustom, name: nextName } : item,
+    );
+    update({ study: { ...study, samples }, dirty: true });
+    notify(nextCustom ? `Renamed sample to ${nextName}` : `Reset sample name to ${nextName}`);
+  };
+  const setSampleNaming = (
+    config: SampleNameConfig,
+    overrides?: Record<number, string | undefined>,
+  ) => {
+    const isLocal = study.fixture === 'local';
+    const baseSamples = overrides
+      ? study.samples.map((item, i) => {
+          if (!Object.hasOwn(overrides, i)) return item;
+          const v = overrides[i]?.trim();
+          return { ...item, customName: v ? v : undefined };
+        })
+      : study.samples;
+    const samples = applySampleNaming(baseSamples, config, isLocal);
+    update({ study: { ...study, sampleNaming: config, samples }, dirty: true });
+  };
+  const resetSampleNames = () => {
+    const isLocal = study.fixture === 'local';
+    const cleared = study.samples.map((item) => ({ ...item, customName: undefined }));
+    const samples = applySampleNaming(cleared, { mode: 'auto' }, isLocal);
+    update({ study: { ...study, sampleNaming: { mode: 'auto' }, samples }, dirty: true });
+    notify('Reset sample display names to default');
+  };
   const removeSample = (sampleIndex: number) => {
     if (study.samples.length <= 1 || !study.samples[sampleIndex]) return;
     const removedName = study.samples[sampleIndex].name;
@@ -775,12 +815,17 @@ export function useWorkspace() {
     task(async () => {
       const origin = study;
       const originIndex = activeIndexRef.current;
+      const fmoSample = origin.samples.find((x) => x.role === 'fmo');
+      const fmoLabels = fmoSample
+        ? ([fmoSample.fileName, fmoSample.name, fmoSample.raw.sampleName].filter(Boolean) as string[])
+        : undefined;
       const response = await run(
         'propose',
         data,
-        origin.samples.find((x) => x.role === 'fmo')?.data,
+        fmoSample?.data,
         root,
         origin.samples.find((x) => x.role === 'unstained')?.data,
+        fmoLabels,
       );
       if (getState().study !== origin || activeIndexRef.current !== originIndex) return;
       setProposal(response);
@@ -909,7 +954,12 @@ export function useWorkspace() {
     const path = String(p.samplePath ?? '');
     const name = String(p.sampleName ?? path.split(/[\\/]/).at(-1) ?? '');
     const target = name
-      ? study.samples.findIndex((a) => [a.raw.sampleName, a.data.sampleName, a.name].includes(name))
+      ? (() => {
+          const exact = study.samples.findIndex((a) =>
+            [a.raw.sampleName, a.data.sampleName, a.fileName].includes(name),
+          );
+          return exact >= 0 ? exact : study.samples.findIndex((a) => a.name === name);
+        })()
       : study.samples.length > 0
         ? Math.min(index, study.samples.length - 1)
         : -1;
@@ -1256,6 +1306,9 @@ export function useWorkspace() {
       : null,
     removeSample,
     setSampleRole,
+    renameSample,
+    setSampleNaming,
+    resetSampleNames,
     importMode,
     setImportMode,
     openImport,

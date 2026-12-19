@@ -1019,3 +1019,101 @@ test('Send to SigCurve live BroadcastChannel sync and URL-hash raw-deflate hando
   );
   expect(urlsAfter).toHaveLength(1);
 });
+
+test('numeric $FIL FCS files auto-resolve cleanly and support keyword display rules + inline rename', async ({
+  page,
+}) => {
+  const { parseFcs, writeFcs } = await import('@flowcyto/cyto-core');
+  const baseBytes = Object.values(generatePbmcStarterBundle(160).files)[0];
+  const parsed = parseFcs(baseBytes);
+  const makeNumericFcs = (kw: Record<string, string>, shift: number) =>
+    Buffer.from(
+      writeFcs({
+        ...parsed,
+        columns: parsed.columns.map((col, idx) => {
+          const out = new Float32Array(col.length);
+          for (let i = 0; i < col.length; i++) out[i] = col[i] + shift * (idx + 1);
+          return out;
+        }),
+        keywords: { ...parsed.keywords, ...kw },
+      }),
+    );
+
+  const fcsRenamedOnDisk = makeNumericFcs(
+    { $FIL: '99887766.fcs', 'SPECIMEN NAME': 'CohortA', 'TUBE NAME': 'Veh_Tube1', 'WELL ID': 'A01' },
+    1,
+  );
+  const fcsNumericDisk = makeNumericFcs(
+    { $FIL: '142857001.fcs', 'SPECIMEN NAME': 'CohortA', 'TUBE NAME': 'Drug_Tube2', 'WELL ID': 'A02' },
+    2,
+  );
+
+  const id = (key: string) => page.getByTestId(key);
+  await id('import-migrate').click();
+  await id('migration-modal').getByTestId('file-input').setInputFiles([
+    { name: 'WT_Control.fcs', mimeType: 'application/octet-stream', buffer: fcsRenamedOnDisk },
+    { name: '142857001.fcs', mimeType: 'application/octet-stream', buffer: fcsNumericDisk },
+  ]);
+
+  // Smart Auto immediately shows human-readable disk filename + FCS Tube/Specimen instead of raw numbers
+  await expect(id('sample-0')).toContainText('WT_Control');
+  await expect(id('sample-1')).toContainText('CohortA · Drug_Tube2');
+
+  // Customize via Sample Display Names modal using Well + Tube template and check duplicate warning + reset
+  await id('customize-sample-names-btn').click();
+  await expect(id('sample-names-preview-table')).toBeVisible();
+  await id('sample-name-mode').selectOption('template');
+  await id('sample-name-template').fill('{SPECIMEN NAME}');
+  await expect(id('sample-names-dup-warn')).toBeVisible();
+  await id('sample-name-template').fill('{WELL ID} · {TUBE NAME}');
+  await expect(id('sample-names-dup-warn')).toHaveCount(0);
+  await expect(id('sample-preview-0')).toContainText('A01 · Veh_Tube1');
+  await expect(id('sample-preview-1')).toContainText('A02 · Drug_Tube2');
+  await id('sample-override-1').fill('Drug 10uM Donor 1');
+  await expect(id('sample-preview-1')).toContainText('Drug 10uM Donor 1');
+  await id('sample-names-apply').click();
+
+  await expect(id('sample-0')).toContainText('A01 · Veh_Tube1');
+  await expect(id('sample-1')).toContainText('Drug 10uM Donor 1');
+
+  // Inline rename directly in sidebar via real hover (no force: true)
+  await id('sample-0').hover();
+  await id('rename-sample-0').click();
+  await id('rename-sample-input-0').fill('Vehicle Donor 1');
+  await id('rename-sample-input-0').press('Enter');
+  await expect(id('sample-0')).toContainText('Vehicle Donor 1');
+
+  // Canvas header inline rename + Escape cancel guard + pop-out live sync
+  const [graph] = await Promise.all([page.waitForEvent('popup'), id('popout-primary').click()]);
+  await expect(graph.getByLabel('Sample')).toContainText('Vehicle Donor 1');
+
+  await id('header-rename-sample-btn').click();
+  await id('header-rename-sample-input').fill('Cancelled Name');
+  await id('header-rename-sample-input').press('Escape');
+  await expect(page.locator('.pageTitle h1')).toHaveText('Vehicle Donor 1');
+
+  await id('header-rename-sample-btn').click();
+  await id('header-rename-sample-input').fill('Vehicle Donor 1 Live');
+  await id('header-rename-sample-input').press('Enter');
+  await expect(page.locator('.pageTitle h1')).toHaveText('Vehicle Donor 1 Live');
+  await expect(graph.getByLabel('Sample')).toContainText('Vehicle Donor 1 Live');
+  await graph.close();
+
+  // Verify Reset defaults clears saved template and overrides cleanly
+  await id('customize-sample-names-btn').click();
+  await id('sample-names-reset').click();
+  await expect(id('sample-preview-0')).toContainText('WT_Control');
+  await expect(id('sample-preview-1')).toContainText('CohortA · Drug_Tube2');
+  await id('sample-names-apply').click();
+  await expect(id('sample-0')).toContainText('WT_Control');
+  await expect(id('sample-1')).toContainText('CohortA · Drug_Tube2');
+
+  // Re-apply custom names and verify propagation to Stats & Assays Batch Group Table
+  await id('header-rename-sample-btn').click();
+  await id('header-rename-sample-input').fill('Vehicle Donor 1');
+  await id('header-rename-sample-input').press('Enter');
+  await id('tab-stats').click();
+  await page.getByRole('button', { name: 'Batch Group Table' }).click();
+  await expect(id('batch-table')).toContainText('Vehicle Donor 1');
+  await expect(id('batch-table')).toContainText('CohortA · Drug_Tube2');
+});
