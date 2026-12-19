@@ -2388,30 +2388,112 @@ input[type='number'],
 }
 .aiHero {
   display: grid;
-  gap: 5px;
+  gap: 8px;
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--panel);
 }
+.aiConnectedStrip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--success) 35%, var(--line));
+  background: color-mix(in srgb, var(--success) 8%, var(--elev));
+}
+.aiHowGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.aiHowItem {
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--elev);
+  font-size: 11.5px;
+}
+.aiActivityList {
+  display: grid;
+  gap: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.aiCliInput {
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+.aiCliOutput {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 11.5px/1.45 var(--font-mono);
+  color: var(--ink);
+  max-height: 220px;
+  overflow: auto;
+}
 .aiAppGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
   gap: 6px;
 }
 .aiAppBtn {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
+  align-items: stretch;
+  gap: 2px;
   padding: 6px 9px;
   min-height: 0;
   text-align: left;
+}
+.aiAppHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
 }
 .aiAppBtn small {
   font-size: 10.5px;
   color: var(--mute);
   font-weight: 400;
+}
+.aiAppBtn.linked {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--line));
+}
+.aiAppBtn.needsRepair {
+  border-color: var(--warning-line);
+}
+.aiLinkedBadge,
+.aiRepairBadge {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.aiLinkedBadge {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+.aiRepairBadge {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
 }
 .aiAppBtn.active {
   border-color: var(--ink);

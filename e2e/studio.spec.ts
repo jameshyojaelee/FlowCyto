@@ -655,7 +655,30 @@ test('bridge routes a sample, plot, gate, proposal and nested QC payload to the 
     send = (type, payload) => ws.send(JSON.stringify({ type, payload }));
   });
   await page.reload();
-  await expect(id('repl-drawer')).toContainText('Bridge connected');
+  await expect(id('repl-drawer')).toContainText('Bridge ready');
+  // Never show a fake green dot when only the local WS bridge is listening (0 external MCP clients)
+  await expect(id('header-connect-ai')).toContainText('Connect AI');
+  await expect(id('header-ai-live-dot')).toHaveCount(0);
+  // Live agent_presence connected event surfaces real client name + green dot
+  send!('agent_presence', {
+    clientId: 'claude-ai-999',
+    clientName: 'claude-ai',
+    displayName: 'Claude Desktop',
+    state: 'connected',
+    timestamp: new Date().toISOString(),
+  });
+  await expect(id('header-connect-ai')).toContainText('Claude Desktop');
+  await expect(id('header-ai-live-dot')).toBeVisible();
+  await expect(id('repl-drawer')).toContainText('Claude Desktop (MCP)');
+  send!('agent_presence', {
+    clientId: 'claude-ai-999',
+    clientName: 'claude-ai',
+    displayName: 'Claude Desktop',
+    state: 'disconnected',
+    timestamp: new Date().toISOString(),
+  });
+  await expect(id('header-connect-ai')).toContainText('Connect AI');
+  await expect(id('header-ai-live-dot')).toHaveCount(0);
   const sampleName = 'PBMC_Stimulated_Donor1.fcs';
   send!('sample:load', { sampleName, samplePath: 'stim.fcs' });
   send!('plot:focus', { sampleName, xChannel: 'PE-A', yChannel: 'APC-A' });
@@ -691,6 +714,8 @@ test('native file startup and Finder events, vault round trip and installer prev
   await page.addInitScript((bytes) => {
     let saved: unknown;
     let cancelNextSave = true;
+    let strictOffline = false;
+    const configuredAgents = new Set<string>(['claude-desktop', 'gemini-cli']);
     const calls: string[] = [];
     const saveCalls: Array<{ command: string; args: Record<string, unknown> }> = [];
     Object.assign(window, {
@@ -706,7 +731,54 @@ test('native file startup and Finder events, vault round trip and installer prev
             if (command === 'vault_list_fcs') return [{ relativePath: 'sample.fcs' }];
             if (command === 'vault_write_workspace') saved = args.workspace;
             if (command === 'vault_read_workspace') return saved;
-            if (command === 'install_agent_configs') return [{ configPath: '/preview' }];
+            if (command === 'detect_local_ai_clis') {
+              return [
+                { id: 'claude', label: 'Claude Code CLI', available: true, path: '/opt/homebrew/bin/claude' },
+                { id: 'codex', label: 'Codex CLI', available: false, path: null },
+                { id: 'gemini', label: 'Gemini CLI', available: true, path: '/opt/homebrew/bin/gemini' },
+              ];
+            }
+            if (command === 'get_strict_offline_mode') return strictOffline;
+            if (command === 'set_strict_offline_mode') {
+              strictOffline = Boolean(args?.enabled);
+              return strictOffline;
+            }
+            if (command === 'run_local_cli_prompt') {
+              if (strictOffline) throw new Error('Strict Offline Mode blocks cloud-backed local AI CLIs.');
+              return {
+                ok: true,
+                cliId: String(args?.cliId ?? 'claude'),
+                stdout: `Mock ${String(args?.cliId ?? 'claude')} answer for FlowCyto`,
+                stderr: '',
+                exitCode: 0,
+              };
+            }
+            if (command === 'get_agent_statuses') {
+              return [
+                'claude-code',
+                'claude-desktop',
+                'codex',
+                'antigravity',
+                'chatgpt',
+                'cursor',
+                'windsurf',
+                'gemini-cli',
+                'vscode',
+              ].map((target) => ({
+                target,
+                configured: configuredAgents.has(target),
+                configPath: `/mock/${target}.json`,
+                command: configuredAgents.has(target) ? '/opt/homebrew/bin/node' : null,
+                mcpScriptValid: configuredAgents.has(target),
+              }));
+            }
+            if (command === 'ws_bridge_status') return { running: true, connectedClients: 1 };
+            if (command === 'install_agent_configs') {
+              if (!args?.dryRun && Array.isArray(args?.targets)) {
+                for (const t of args.targets) configuredAgents.add(String(t));
+              }
+              return [{ configPath: '/preview' }];
+            }
             if (command === 'get_platform_info') return { os: 'macos', nodeAvailable: true, nodePath: '/opt/homebrew/bin/node' };
             if (command === 'check_latest_release') return 'v9.9.9';
             if (command === 'open_download_page') return null;
@@ -752,11 +824,33 @@ test('native file startup and Finder events, vault round trip and installer prev
   ).toBe(true);
   await id('header-connect-ai').click();
   await expect(id('desktop-ai-wizard')).toBeVisible();
+  // Already-configured apps show persistent ✓ Linked badges and clear "already linked" status without asking to restart again
+  await expect(id('wizard-connected-apps')).toContainText('Claude Desktop · Gemini CLI');
+  await expect(id('wizard-linked-summary')).toContainText('2 of 9 linked');
+  await expect(id('ai-linked-claude-desktop')).toBeVisible();
+  await expect(id('ai-linked-gemini-cli')).toBeVisible();
+  await expect(id('wizard-already-linked')).toContainText('Claude Desktop is already linked');
+  await expect(id('wizard-preview-connect')).toHaveText('Re-apply Claude Desktop Config');
+  await id('ai-app-gemini-cli').click();
+  await expect(id('wizard-already-linked')).toContainText('gemini mcp list');
+  // Unconfigured app shows Connect button -> links -> flips tile to ✓ Linked
   await id('ai-app-cursor').click();
+  await expect(id('wizard-preview-connect')).toHaveText('Connect Cursor');
   await id('wizard-preview-connect').click();
   await expect(id('wizard-connect-preview')).toBeVisible();
   await id('wizard-confirm-connect').click();
   await expect(id('wizard-connect-done')).toContainText('Connected to Cursor!');
+  await expect(id('ai-linked-cursor')).toBeVisible();
+  await expect(id('wizard-linked-summary')).toContainText('3 of 9 linked');
+  await expect(id('wizard-connected-apps')).toContainText('Cursor');
+  // Direct in-app Local CLI chat works inside FlowCyto and respects Strict Offline Mode
+  await expect(id('desktop-local-cli-chat')).toBeVisible();
+  await id('local-cli-prompt-input').fill('Review my gates');
+  await id('local-cli-send').click();
+  await expect(id('local-cli-reply')).toContainText('Mock claude answer for FlowCyto');
+  await id('strict-offline-toggle').check();
+  await expect(id('strict-offline-notice')).toBeVisible();
+  await id('strict-offline-toggle').uncheck();
   await page.keyboard.press('Escape');
   await expect(page.getByLabel('X channel')).toHaveValue('FSC-A');
   await expect(page.getByLabel('Y channel')).toHaveValue('SSC-A');

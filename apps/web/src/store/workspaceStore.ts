@@ -336,6 +336,31 @@ export function useWorkspace() {
   const [tool, setTool] = useState<Drawing>('select');
   const [proposal, setProposal] = useState<Proposal>(),
     [connected, setConnected] = useState(false);
+  const [connectedAgents, setConnectedAgents] = useState<
+    Array<{
+      clientId: string;
+      clientName: string;
+      displayName: string;
+      clientVersion?: string;
+      timestamp: string;
+    }>
+  >([]);
+  const [agentActivity, setAgentActivity] = useState<
+    Array<{
+      tool: string;
+      summary: string;
+      timestamp: string;
+      sampleName?: string;
+      clientName?: string;
+      clientDisplayName?: string;
+    }>
+  >([]);
+  const activeAgentLabel =
+    connectedAgents.length === 0
+      ? null
+      : connectedAgents.length === 1
+        ? connectedAgents[0].displayName
+        : `${connectedAgents[0].displayName} +${connectedAgents.length - 1}`;
   const [highlight, setHighlight] = useState<number>(),
     [consoleOpen, setConsole] = useState(false),
     [hoveredGateId, setHoveredGateId] = useState<string | null>(null),
@@ -987,6 +1012,49 @@ export function useWorkspace() {
   }, []);
 
   async function remote(type: string, p: Record<string, unknown>) {
+    if (type === 'agent_presence') {
+      const clientId = String(p.clientId ?? '').trim();
+      const clientName = String(p.clientName ?? 'mcp-client').trim() || 'mcp-client';
+      const displayName = String(p.displayName ?? clientName).trim() || 'MCP Client';
+      const clientVersion = typeof p.clientVersion === 'string' ? p.clientVersion : undefined;
+      const state = p.state === 'disconnected' ? 'disconnected' : 'connected';
+      const timestamp = typeof p.timestamp === 'string' ? p.timestamp : new Date().toISOString();
+      const idKey = clientId || clientName.toLowerCase();
+      setConnectedAgents((prev) => {
+        const rest = prev.filter((a) => a.clientId !== idKey);
+        if (state === 'disconnected') return rest;
+        return [...rest, { clientId: idKey, clientName, displayName, clientVersion, timestamp }];
+      });
+      return;
+    }
+    if (type === 'agent_activity') {
+      const entry = {
+        tool: String(p.tool ?? 'mcp'),
+        summary: String(p.summary ?? p.tool ?? 'MCP activity'),
+        timestamp: typeof p.timestamp === 'string' ? p.timestamp : new Date().toISOString(),
+        sampleName: typeof p.sampleName === 'string' ? p.sampleName : undefined,
+        clientName: typeof p.clientName === 'string' ? p.clientName : undefined,
+        clientDisplayName: typeof p.clientDisplayName === 'string' ? p.clientDisplayName : undefined,
+      };
+      setAgentActivity((prev) => [entry, ...prev].slice(0, 20));
+      if (entry.clientDisplayName) {
+        const fallbackId = (entry.clientName ?? entry.clientDisplayName).toLowerCase();
+        setConnectedAgents((prev) =>
+          prev.some((a) => a.displayName === entry.clientDisplayName || a.clientId === fallbackId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  clientId: fallbackId,
+                  clientName: entry.clientName ?? fallbackId,
+                  displayName: entry.clientDisplayName!,
+                  timestamp: entry.timestamp,
+                },
+              ],
+        );
+      }
+      return;
+    }
     if (
       ![
         'sample:load',
@@ -1166,9 +1234,13 @@ export function useWorkspace() {
             notify(e instanceof Error ? e.message : String(e), 'error');
           }
         };
-        ws.onerror = () => setConnected(false);
+        ws.onerror = () => {
+          setConnected(false);
+          setConnectedAgents([]);
+        };
         ws.onclose = () => {
           setConnected(false);
+          setConnectedAgents([]);
           if (!disposed) t = window.setTimeout(connect, 10000);
         };
       } catch {
@@ -1440,6 +1512,9 @@ export function useWorkspace() {
     upload,
     importFiles,
     connected,
+    connectedAgents,
+    activeAgentLabel,
+    agentActivity,
     highlight,
     setHighlight,
     consoleOpen,

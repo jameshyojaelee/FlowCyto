@@ -63,6 +63,9 @@ import {
   verifyBearerToken,
 } from './security.js';
 import {
+  formatMcpClientDisplayName,
+  type AgentActivityPayload,
+  type AgentPresencePayload,
   type WsBridgeBroadcaster,
   type WsBridgeEventType,
 } from './ws-bridge.js';
@@ -1098,6 +1101,12 @@ export class FlowCytoMcpEngine {
     FcsDataset,
     { modelKey: string; dataset: FcsDataset }
   >();
+  private connectedClient: {
+    clientId: string;
+    clientName: string;
+    displayName: string;
+    clientVersion?: string;
+  } | null = null;
 
   constructor(options: McpServerOptions = {}) {
     this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
@@ -1685,9 +1694,54 @@ export class FlowCytoMcpEngine {
     };
   }
 
-  private emitWs(type: WsBridgeEventType, payload: unknown): void {
+  private emitWs(type: WsBridgeEventType, payload: unknown, timestamp?: string): void {
     if (!this.wsBridge) return;
-    this.wsBridge.broadcast({ type, payload });
+    this.wsBridge.broadcast({
+      type,
+      ...(timestamp ? { timestamp } : {}),
+      payload,
+    });
+  }
+
+  /**
+   * Broadcast a disconnect presence event for the active MCP client (e.g. on STDIO EOF or HTTP DELETE).
+   */
+  disconnectClient(): void {
+    const prev = this.connectedClient;
+    if (!prev) return;
+    this.connectedClient = null;
+    const timestamp = new Date().toISOString();
+    const payload: AgentPresencePayload = {
+      clientId: prev.clientId,
+      clientName: prev.clientName,
+      displayName: prev.displayName,
+      ...(prev.clientVersion ? { clientVersion: prev.clientVersion } : {}),
+      state: 'disconnected',
+      timestamp,
+    };
+    this.emitWs('agent_presence', payload, timestamp);
+  }
+
+  private emitAgentActivity(
+    tool: string,
+    summary: string,
+    extra: { sampleName?: string; gateCount?: number } = {},
+  ): void {
+    const timestamp = new Date().toISOString();
+    const payload: AgentActivityPayload = {
+      tool,
+      summary,
+      timestamp,
+      ...(this.connectedClient
+        ? {
+            clientName: this.connectedClient.clientName,
+            clientDisplayName: this.connectedClient.displayName,
+          }
+        : {}),
+      ...(extra.sampleName ? { sampleName: extra.sampleName } : {}),
+      ...(extra.gateCount !== undefined ? { gateCount: extra.gateCount } : {}),
+    };
+    this.emitWs('agent_activity', payload, timestamp);
   }
 
   private resolveDatasetEntry(sampleIdArg?: unknown): { key: string; dataset: FcsDataset } {
@@ -2136,6 +2190,40 @@ export class FlowCytoMcpEngine {
           const clientVer =
             typeof rpc.params?.protocolVersion === 'string' ? rpc.params.protocolVersion : '';
           const negotiatedVersion = clientVer === '2025-06-18' ? '2025-06-18' : '2025-03-26';
+          const rawClientInfo =
+            rpc.params &&
+            typeof rpc.params.clientInfo === 'object' &&
+            rpc.params.clientInfo !== null
+              ? (rpc.params.clientInfo as Record<string, unknown>)
+              : null;
+          const rawName =
+            rawClientInfo && typeof rawClientInfo.name === 'string' && rawClientInfo.name.trim()
+              ? rawClientInfo.name.trim().slice(0, 80)
+              : 'mcp-client';
+          const rawVersion =
+            rawClientInfo &&
+            typeof rawClientInfo.version === 'string' &&
+            rawClientInfo.version.trim()
+              ? rawClientInfo.version.trim().slice(0, 40)
+              : undefined;
+          const displayName = formatMcpClientDisplayName(rawName);
+          const clientId = `${rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 40)}-${process.pid}`;
+          this.connectedClient = {
+            clientId,
+            clientName: rawName,
+            displayName,
+            ...(rawVersion ? { clientVersion: rawVersion } : {}),
+          };
+          const timestamp = new Date().toISOString();
+          const presence: AgentPresencePayload = {
+            clientId,
+            clientName: rawName,
+            displayName,
+            ...(rawVersion ? { clientVersion: rawVersion } : {}),
+            state: 'connected',
+            timestamp,
+          };
+          this.emitWs('agent_presence', presence, timestamp);
           return {
             jsonrpc: '2.0',
             id,
@@ -2891,6 +2979,15 @@ export class FlowCytoMcpEngine {
               });
             }
 
+            this.emitAgentActivity(
+              toolName,
+              sampleMeta.sampleName ? `${toolName} on ${sampleMeta.sampleName}` : `Ran ${toolName}`,
+              {
+                sampleName: sampleMeta.sampleName,
+                gateCount: this.context.workspace.gates.length,
+              },
+            );
+
             return {
               jsonrpc: '2.0',
               id,
@@ -3130,6 +3227,8 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
   rl.on('close', () => {
     void queue.finally(async () => {
       try {
+        engine.disconnectClient();
+        await options.wsBridge?.flush?.();
         await options.wsBridge?.stop?.();
       } catch {
         // ignore shutdown error

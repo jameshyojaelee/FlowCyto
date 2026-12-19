@@ -347,12 +347,16 @@ function Studio() {
                     type="button"
                     className="headerAiBtn"
                     data-testid="header-connect-ai"
-                    title="Connect Claude, ChatGPT, Codex, Cursor, or Gemini — no API key needed"
+                    title={
+                      s.activeAgentLabel
+                        ? `Connected: ${s.activeAgentLabel} (MCP) — type prompts there to update FlowCyto live`
+                        : 'Connect Claude, ChatGPT, Codex, Cursor, or Gemini — no API key needed'
+                    }
                     onClick={() => s.setDialog('agent')}
                   >
                     <Icon name="ai" size={14} />
-                    <span>Connect AI</span>
-                    {s.connected && <span className="aiLiveDot" aria-hidden />}
+                    <span>{s.activeAgentLabel ?? 'Connect AI'}</span>
+                    {s.activeAgentLabel && <span className="aiLiveDot" data-testid="header-ai-live-dot" aria-hidden />}
                   </button>
                   <button
                     type="button"

@@ -693,11 +693,19 @@ export function AiConsoleDrawer() {
             type="button"
             className="bridge flat"
             data-testid="agent-hub-btn"
-            title="Open AI Agent Hub & Diagnostics · ws://127.0.0.1:47831"
+            title={
+              s.activeAgentLabel
+                ? `Connected: ${s.activeAgentLabel} (MCP) · ws://127.0.0.1:47831`
+                : 'Open AI Agent Hub & Diagnostics · ws://127.0.0.1:47831'
+            }
             onClick={() => s.setDialog('agent')}
           >
-            <i className={s.connected ? 'online' : ''} />
-            AI Agents · Bridge {s.connected ? 'connected' : 'offline'}
+            <i className={s.activeAgentLabel ? 'online' : ''} />
+            {s.activeAgentLabel
+              ? `AI · ${s.activeAgentLabel} (MCP)`
+              : s.connected
+                ? 'AI Bridge ready (:47831)'
+                : 'AI Bridge standby'}
           </button>
         </div>
       </div>

@@ -4,7 +4,9 @@ pub mod vault;
 pub mod ws_bridge;
 
 use accel::{bin_2d_parallel_with_options, summarize_fcs31_file, Bin2DResult, FcsSummary};
-use agent_installer::{install_targets_with_context, AgentTarget, InstallReport};
+use agent_installer::{
+    inspect_agent_statuses, install_targets_with_context, AgentStatus, AgentTarget, InstallReport,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -676,6 +678,7 @@ pub struct DesktopState {
     pending_opened_files: Mutex<Vec<PathBuf>>,
     opened_files_drained: AtomicBool,
     saved_workspace_paths: Mutex<Vec<PathBuf>>,
+    strict_offline: AtomicBool,
 }
 
 impl Default for DesktopState {
@@ -688,6 +691,7 @@ impl Default for DesktopState {
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
             saved_workspace_paths: Mutex::new(Vec::new()),
+            strict_offline: AtomicBool::new(false),
         }
     }
 }
@@ -703,7 +707,17 @@ impl DesktopState {
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
             saved_workspace_paths: Mutex::new(Vec::new()),
+            strict_offline: AtomicBool::new(false),
         })
+    }
+
+    pub fn is_strict_offline(&self) -> bool {
+        self.strict_offline.load(Ordering::SeqCst)
+    }
+
+    pub fn set_strict_offline(&self, enabled: bool) -> bool {
+        self.strict_offline.store(enabled, Ordering::SeqCst);
+        enabled
     }
 
     pub fn get_vault_root(&self) -> Result<String, String> {
@@ -1084,6 +1098,205 @@ pub fn register_startup_file_args(state: &DesktopState, args: &[String]) -> Vec<
     opened
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAiCliInfo {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCliPromptResult {
+    pub ok: bool,
+    pub cli_id: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+}
+
+const MAX_LOCAL_CLI_PROMPT_BYTES: usize = 128 * 1024;
+const LOCAL_CLI_TIMEOUT_SECS: u64 = 90;
+
+fn resolve_local_cli_binary(bin_name: &str) -> Option<PathBuf> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_os) = std::env::var_os("PATH") {
+        candidate_dirs.extend(std::env::split_paths(&path_os));
+    }
+    #[cfg(unix)]
+    {
+        candidate_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        candidate_dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidate_dirs.push(h.join(".local/bin"));
+            candidate_dirs.push(h.join(".npm-global/bin"));
+            candidate_dirs.push(h.join(".volta/bin"));
+            candidate_dirs.push(h.join("bin"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            candidate_dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidate_dirs.push(PathBuf::from(local_app).join("Programs"));
+        }
+    }
+
+    let names: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{bin_name}.exe"),
+            format!("{bin_name}.cmd"),
+            bin_name.to_string(),
+        ]
+    } else {
+        vec![bin_name.to_string()]
+    };
+
+    for dir in candidate_dirs {
+        for name in &names {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_local_ai_clis_list() -> Vec<LocalAiCliInfo> {
+    let specs: [(&str, &str); 3] = [
+        ("claude", "Claude Code CLI"),
+        ("codex", "Codex CLI"),
+        ("gemini", "Gemini CLI"),
+    ];
+    specs
+        .into_iter()
+        .map(|(id, label)| {
+            let found = resolve_local_cli_binary(id);
+            LocalAiCliInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                available: found.is_some(),
+                path: found.map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy())),
+            }
+        })
+        .collect()
+}
+
+pub fn validate_local_cli_request(
+    state: &DesktopState,
+    cli_id: &str,
+    prompt: &str,
+) -> Result<(&'static str, Vec<&'static str>), String> {
+    if state.is_strict_offline() {
+        return Err(
+            "Strict Offline Mode blocks cloud-backed local AI CLIs. Use Offline Auto-Gate / Bio/Cyto Console or disable Strict Offline Mode."
+                .to_string(),
+        );
+    }
+    if prompt.trim().is_empty() {
+        return Err("Prompt cannot be empty.".to_string());
+    }
+    if prompt.len() > MAX_LOCAL_CLI_PROMPT_BYTES {
+        return Err(format!(
+            "Prompt exceeds {} KB local CLI limit.",
+            MAX_LOCAL_CLI_PROMPT_BYTES / 1024
+        ));
+    }
+    match cli_id {
+        "claude" => Ok(("claude", vec!["-p", "--output-format", "text"])),
+        "codex" => Ok(("codex", vec!["exec", "-"])),
+        "gemini" => Ok(("gemini", vec!["-p", ""])),
+        other => Err(format!(
+            "Unsupported local AI CLI '{other}'. Allowed: claude, codex, gemini."
+        )),
+    }
+}
+
+pub async fn execute_local_cli_prompt(
+    state: &DesktopState,
+    cli_id: String,
+    prompt: String,
+) -> Result<LocalCliPromptResult, String> {
+    let (bin_name, args) = validate_local_cli_request(state, &cli_id, &prompt)?;
+    let bin_path = resolve_local_cli_binary(bin_name).ok_or_else(|| {
+        format!(
+            "Local CLI '{bin_name}' was not found in PATH. Install it or paste a starter prompt into Claude Desktop."
+        )
+    })?;
+
+    let cli_id_owned = cli_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new(&bin_path)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to launch {bin_name}: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes());
+            let _ = stdin.flush();
+        }
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = stdout_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = stderr_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if start.elapsed() >= Duration::from_secs(LOCAL_CLI_TIMEOUT_SECS) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "Local CLI '{bin_name}' timed out after {LOCAL_CLI_TIMEOUT_SECS}s."
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(e) => return Err(format!("Failed waiting for {bin_name}: {e}")),
+            }
+        };
+
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        Ok(LocalCliPromptResult {
+            ok: status.success(),
+            cli_id: cli_id_owned,
+            stdout,
+            stderr,
+            exit_code: status.code(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Local CLI task failed: {e}"))?
+}
+
 pub mod commands {
     use super::*;
 
@@ -1246,6 +1459,52 @@ pub mod commands {
         }
         install_targets_with_context(&targets, resource_dir, workspace_root, dry_run.unwrap_or(false))
             .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn get_agent_statuses(
+        window: tauri::WebviewWindow,
+    ) -> Result<Vec<AgentStatus>, String> {
+        require_main_window(&window)?;
+        inspect_agent_statuses().map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn detect_local_ai_clis(
+        window: tauri::WebviewWindow,
+    ) -> Result<Vec<LocalAiCliInfo>, String> {
+        require_main_window(&window)?;
+        Ok(detect_local_ai_clis_list())
+    }
+
+    #[tauri::command]
+    pub fn get_strict_offline_mode(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<bool, String> {
+        require_main_window(&window)?;
+        Ok(state.is_strict_offline())
+    }
+
+    #[tauri::command]
+    pub fn set_strict_offline_mode(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        require_main_window(&window)?;
+        Ok(state.set_strict_offline(enabled))
+    }
+
+    #[tauri::command]
+    pub async fn run_local_cli_prompt(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+        cli_id: String,
+        prompt: String,
+    ) -> Result<LocalCliPromptResult, String> {
+        require_main_window(&window)?;
+        execute_local_cli_prompt(&state, cli_id, prompt).await
     }
 
     #[tauri::command]
@@ -1855,6 +2114,11 @@ pub fn run() {
                 commands::vault_read_fcs,
                 commands::accel_parse_fcs_summary,
                 commands::accel_bin_2d,
+                commands::get_agent_statuses,
+                commands::detect_local_ai_clis,
+                commands::get_strict_offline_mode,
+                commands::set_strict_offline_mode,
+                commands::run_local_cli_prompt,
                 commands::install_agent_configs,
                 commands::ws_bridge_status,
                 commands::get_opened_files,
@@ -2240,6 +2504,7 @@ mod tests {
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
             saved_workspace_paths: Mutex::new(Vec::new()),
+            strict_offline: AtomicBool::new(false),
         };
         assert!(raw_etc_state.open_pinned_vault(false).is_err());
         assert!(raw_etc_state.open_pinned_vault(true).is_err());
@@ -2253,6 +2518,7 @@ mod tests {
             pending_opened_files: Mutex::new(Vec::new()),
             opened_files_drained: AtomicBool::new(false),
             saved_workspace_paths: Mutex::new(Vec::new()),
+            strict_offline: AtomicBool::new(false),
         };
         assert!(raw_root_state.open_pinned_vault(false).is_err());
         assert!(raw_root_state.open_pinned_vault(true).is_err());
@@ -2543,5 +2809,46 @@ mod tests {
             assert!(!push_sigcurve_handoff_ws(&url, "wrong_token", &parsed, &hid).await.unwrap());
             server.await.unwrap();
         });
+    }
+
+    #[test]
+    fn local_cli_request_enforces_allowlist_size_cap_and_strict_offline_mode() {
+        let state = DesktopState::default();
+
+        // Allowlist matches exact zero-shell argument vectors
+        assert_eq!(
+            validate_local_cli_request(&state, "claude", "Summarize gates").unwrap(),
+            ("claude", vec!["-p", "--output-format", "text"])
+        );
+        assert_eq!(
+            validate_local_cli_request(&state, "codex", "Summarize gates").unwrap(),
+            ("codex", vec!["exec", "-"])
+        );
+        assert_eq!(
+            validate_local_cli_request(&state, "gemini", "Summarize gates").unwrap(),
+            ("gemini", vec!["-p", ""])
+        );
+
+        // Unknown / shell CLI rejected
+        assert!(validate_local_cli_request(&state, "sh", "id").is_err());
+        assert!(validate_local_cli_request(&state, "bash", "id").is_err());
+
+        // Empty or >128 KB prompt rejected
+        assert!(validate_local_cli_request(&state, "claude", "   ").is_err());
+        let oversized = "a".repeat(MAX_LOCAL_CLI_PROMPT_BYTES + 1);
+        assert!(validate_local_cli_request(&state, "claude", &oversized).is_err());
+
+        // Strict Offline Mode hard-blocks all local cloud CLIs
+        state.set_strict_offline(true);
+        assert!(state.is_strict_offline());
+        let offline_err = validate_local_cli_request(&state, "claude", "Summarize gates").unwrap_err();
+        assert!(offline_err.contains("Strict Offline Mode"));
+        state.set_strict_offline(false);
+        assert!(validate_local_cli_request(&state, "claude", "Summarize gates").is_ok());
+
+        // Detection always returns the 3 allowlisted specs
+        let detected = detect_local_ai_clis_list();
+        let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude", "codex", "gemini"]);
     }
 }

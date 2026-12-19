@@ -15,9 +15,59 @@ export type WsBridgeEventType =
   | 'plot:focus'
   | 'qc:highlight'
   | 'sample:load'
+  | 'agent_activity'
+  | 'agent_presence'
   | 'ping'
   | 'ack'
   | 'error';
+
+export interface AgentPresencePayload {
+  clientId: string;
+  clientName: string;
+  displayName: string;
+  clientVersion?: string;
+  state: 'connected' | 'disconnected';
+  timestamp: string;
+}
+
+export interface AgentActivityPayload {
+  tool: string;
+  summary: string;
+  timestamp: string;
+  sampleName?: string;
+  gateCount?: number;
+  clientName?: string;
+  clientDisplayName?: string;
+}
+
+const KNOWN_MCP_CLIENT_LABELS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/claude[-_\s]?desktop|claude[-_\s]?ai/i, 'Claude Desktop'],
+  [/claude[-_\s]?code/i, 'Claude Code'],
+  [/cursor/i, 'Cursor'],
+  [/windsurf|codeium/i, 'Windsurf'],
+  [/antigravity|agy/i, 'Antigravity'],
+  [/codex/i, 'Codex CLI'],
+  [/gemini[-_\s]?cli|^gemini$/i, 'Gemini CLI'],
+  [/cline/i, 'Cline'],
+  [/continue/i, 'Continue'],
+  [/vscode|visual[-_\s]?studio[-_\s]?code/i, 'VS Code'],
+  [/chatgpt|openai/i, 'ChatGPT'],
+];
+
+/**
+ * Convert an MCP `initialize.params.clientInfo.name` identifier into a clean user-facing label.
+ */
+export function formatMcpClientDisplayName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return 'MCP Client';
+  for (const [pattern, label] of KNOWN_MCP_CLIENT_LABELS) {
+    if (pattern.test(trimmed)) return label;
+  }
+  return trimmed
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b[a-z]/g, (ch) => ch.toUpperCase())
+    .slice(0, 48);
+}
 
 export interface WsBridgeMessage {
   type: WsBridgeEventType;

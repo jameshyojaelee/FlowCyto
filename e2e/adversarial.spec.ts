@@ -255,7 +255,7 @@ test('bridge gate:remove on a non-active sample preserves Undo history', async (
     send = (type, payload) => ws.send(JSON.stringify({ type, payload }));
   });
   await page.reload();
-  await expect(page.getByTestId('repl-drawer')).toContainText('Bridge connected');
+  await expect(page.getByTestId('repl-drawer')).toContainText('Bridge ready');
   await expect(page.getByTestId('sample-0')).toHaveClass(/active/);
 
   // Remove a leaf gate on Sample 1 while Sample 0 is active

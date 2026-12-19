@@ -83,6 +83,17 @@ pub struct InstallReport {
     pub args: Vec<String>,
 }
 
+/// On-disk configuration status for a single AI client target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub target: AgentTarget,
+    pub configured: bool,
+    pub config_path: String,
+    pub command: Option<String>,
+    pub mcp_script_valid: bool,
+}
+
 /// Resolved command & arguments written into AI agent MCP configuration files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpLauncherConfig {
@@ -944,6 +955,185 @@ fn install_target_inner(
     })
 }
 
+fn validate_mcp_entry_paths(command: Option<&str>, args: &[String]) -> bool {
+    let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let cmd_path = Path::new(cmd);
+    if cmd_path.is_absolute() && !cmd_path.is_file() {
+        return false;
+    }
+    if let Some(first_arg) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let arg_path = Path::new(first_arg);
+        if arg_path.is_absolute() && !arg_path.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
+fn inspect_target_status(
+    target: AgentTarget,
+    base_dir: Option<&Path>,
+) -> Result<AgentStatus, InstallerError> {
+    let (root_dir, path) = target.resolve_root_and_path(base_dir)?;
+    let config_path = clean_path_string(&path);
+
+    if ensure_no_symlink_subdirs(&root_dir, &path).is_err() {
+        return Ok(AgentStatus {
+            target,
+            configured: false,
+            config_path,
+            command: None,
+            mcp_script_valid: false,
+        });
+    }
+
+    let existed = match check_target_not_symlink(&path) {
+        Ok(flag) => flag,
+        Err(_) => {
+            return Ok(AgentStatus {
+                target,
+                configured: false,
+                config_path,
+                command: None,
+                mcp_script_valid: false,
+            });
+        }
+    };
+
+    if !existed {
+        return Ok(AgentStatus {
+            target,
+            configured: false,
+            config_path,
+            command: None,
+            mcp_script_valid: false,
+        });
+    }
+
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Ok(AgentStatus {
+            target,
+            configured: false,
+            config_path,
+            command: None,
+            mcp_script_valid: false,
+        });
+    };
+
+    match (target, target.format()) {
+        (AgentTarget::Vscode, _) => {
+            let entry = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("servers")?.get("flowcyto").cloned());
+            let cmd = entry
+                .as_ref()
+                .and_then(|e| e.get("command")?.as_str())
+                .map(|s| s.to_string());
+            let args: Vec<String> = entry
+                .as_ref()
+                .and_then(|e| e.get("args")?.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let configured = cmd.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let mcp_script_valid = configured && validate_mcp_entry_paths(cmd.as_deref(), &args);
+            Ok(AgentStatus {
+                target,
+                configured,
+                config_path,
+                command: cmd,
+                mcp_script_valid,
+            })
+        }
+        (_, ConfigFormat::Json) => {
+            let entry = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("mcpServers")?.get("flowcyto").cloned());
+            let cmd = entry
+                .as_ref()
+                .and_then(|e| e.get("command")?.as_str())
+                .map(|s| s.to_string());
+            let args: Vec<String> = entry
+                .as_ref()
+                .and_then(|e| e.get("args")?.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let configured = cmd.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let mcp_script_valid = configured && validate_mcp_entry_paths(cmd.as_deref(), &args);
+            Ok(AgentStatus {
+                target,
+                configured,
+                config_path,
+                command: cmd,
+                mcp_script_valid,
+            })
+        }
+        (_, ConfigFormat::Toml) => {
+            let doc = raw.parse::<DocumentMut>().ok();
+            let entry = doc
+                .as_ref()
+                .and_then(|d| d.get("mcp_servers")?.as_table()?.get("flowcyto")?.as_table());
+            let cmd = entry
+                .and_then(|t| t.get("command")?.as_str())
+                .map(|s| s.to_string());
+            let args: Vec<String> = entry
+                .and_then(|t| t.get("args")?.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let configured = cmd.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let mcp_script_valid = configured && validate_mcp_entry_paths(cmd.as_deref(), &args);
+            Ok(AgentStatus {
+                target,
+                configured,
+                config_path,
+                command: cmd,
+                mcp_script_valid,
+            })
+        }
+        (_, ConfigFormat::Markdown) => {
+            let configured = raw.contains(MD_START_MARKER) && raw.contains(MD_END_MARKER);
+            Ok(AgentStatus {
+                target,
+                configured,
+                config_path,
+                command: None,
+                mcp_script_valid: configured,
+            })
+        }
+    }
+}
+
+/// Inspects on-disk configuration status for every supported AI client target without mutating files.
+pub fn inspect_agent_statuses() -> Result<Vec<AgentStatus>, InstallerError> {
+    let mut out = Vec::with_capacity(AgentTarget::all().len());
+    for target in AgentTarget::all() {
+        out.push(inspect_target_status(target, None)?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub fn inspect_agent_statuses_in_dir(base_dir: &Path) -> Result<Vec<AgentStatus>, InstallerError> {
+    let mut out = Vec::with_capacity(AgentTarget::all().len());
+    for target in AgentTarget::all() {
+        out.push(inspect_target_status(target, Some(base_dir))?);
+    }
+    Ok(out)
+}
+
 fn install_targets_inner(
     targets: &[AgentTarget],
     base_dir: Option<&Path>,
@@ -1404,5 +1594,56 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert_ne!(actual_bak, trap_bak);
         assert!(!dangling_bak_target.exists());
         assert_eq!(fs::read_to_string(&actual_bak).unwrap(), r#"{"original": true}"#);
+    }
+
+    #[test]
+    fn inspects_agent_statuses_across_json_vscode_toml_markdown_and_broken_paths() {
+        let dir = tempdir().unwrap();
+        let res_dir = tempdir().unwrap();
+        let nested_res = res_dir.path().join("resources");
+        fs::create_dir_all(&nested_res).unwrap();
+        let mcp_bundle = nested_res.join(BUNDLED_MCP_FILENAME);
+        fs::write(&mcp_bundle, "// bundled mcp").unwrap();
+
+        let before = inspect_agent_statuses_in_dir(dir.path()).unwrap();
+        assert_eq!(before.len(), AgentTarget::all().len());
+        assert!(before.iter().all(|s| !s.configured && !s.mcp_script_valid));
+
+        install_targets_in_dir_with_context(
+            &[
+                AgentTarget::GeminiCli,
+                AgentTarget::ClaudeDesktop,
+                AgentTarget::Vscode,
+                AgentTarget::Codex,
+                AgentTarget::Chatgpt,
+            ],
+            dir.path(),
+            Some(res_dir.path()),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let after = inspect_agent_statuses_in_dir(dir.path()).unwrap();
+        for target in [
+            AgentTarget::GeminiCli,
+            AgentTarget::ClaudeDesktop,
+            AgentTarget::Vscode,
+            AgentTarget::Codex,
+            AgentTarget::Chatgpt,
+        ] {
+            let st = after.iter().find(|s| s.target == target).unwrap();
+            assert!(st.configured, "{target:?} should be configured");
+            assert!(st.mcp_script_valid, "{target:?} script path should be valid");
+        }
+        let cursor = after.iter().find(|s| s.target == AgentTarget::Cursor).unwrap();
+        assert!(!cursor.configured);
+
+        // Removing the bundled script flags mcp_script_valid=false while keeping configured=true
+        fs::remove_file(&mcp_bundle).unwrap();
+        let broken = inspect_agent_statuses_in_dir(dir.path()).unwrap();
+        let gemini = broken.iter().find(|s| s.target == AgentTarget::GeminiCli).unwrap();
+        assert!(gemini.configured);
+        assert!(!gemini.mcp_script_valid);
     }
 }

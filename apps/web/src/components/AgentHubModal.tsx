@@ -20,17 +20,45 @@ type InstallReport = {
   created?: boolean;
 };
 
+type AgentStatus = {
+  target: string;
+  configured: boolean;
+  configPath: string;
+  command?: string | null;
+  mcpScriptValid: boolean;
+};
+
+type BridgeStatus = {
+  running?: boolean;
+  connectedClients?: number;
+};
+
+type LocalAiCliInfo = {
+  id: string;
+  label: string;
+  available: boolean;
+  path?: string | null;
+};
+
+type LocalCliPromptResult = {
+  ok: boolean;
+  cliId: string;
+  stdout: string;
+  stderr: string;
+  exitCode?: number | null;
+};
+
 const AI_APPS = [
-  { id: 'claude-desktop', label: 'Claude Desktop', hint: 'Claude Pro / Max' },
-  { id: 'claude-code', label: 'Claude Code', hint: 'Terminal & IDE' },
-  { id: 'chatgpt', label: 'ChatGPT', hint: 'Plus / Pro desktop' },
-  { id: 'codex', label: 'Codex', hint: 'OpenAI Codex CLI/App' },
-  { id: 'cursor', label: 'Cursor', hint: 'AI code editor' },
-  { id: 'gemini-cli', label: 'Gemini CLI', hint: 'Google AI plan' },
-  { id: 'windsurf', label: 'Windsurf', hint: 'Codeium editor' },
-  { id: 'vscode', label: 'VS Code', hint: 'Copilot / MCP' },
-  { id: 'antigravity', label: 'Antigravity', hint: 'Google DeepMind' },
-  { id: 'all', label: 'All 9 Apps', hint: 'Configure every client' },
+  { id: 'claude-desktop', label: 'Claude Desktop', hint: 'Claude Pro / Max', cliCheck: null },
+  { id: 'claude-code', label: 'Claude Code', hint: 'Terminal & IDE', cliCheck: 'claude mcp list' },
+  { id: 'chatgpt', label: 'ChatGPT', hint: 'Plus / Pro desktop', cliCheck: null },
+  { id: 'codex', label: 'Codex', hint: 'OpenAI Codex CLI/App', cliCheck: null },
+  { id: 'cursor', label: 'Cursor', hint: 'AI code editor', cliCheck: null },
+  { id: 'gemini-cli', label: 'Gemini CLI', hint: 'Google AI plan', cliCheck: 'gemini mcp list' },
+  { id: 'windsurf', label: 'Windsurf', hint: 'Codeium editor', cliCheck: null },
+  { id: 'vscode', label: 'VS Code', hint: 'Copilot / MCP', cliCheck: null },
+  { id: 'antigravity', label: 'Antigravity', hint: 'Google DeepMind', cliCheck: null },
+  { id: 'all', label: 'All 9 Apps', hint: 'Configure every client', cliCheck: null },
 ] as const;
 
 const ALL_TARGET_IDS = AI_APPS.filter((a) => a.id !== 'all').map((a) => a.id);
@@ -45,9 +73,31 @@ export function AgentHubModal({ close }: { close: () => void }) {
   // Desktop 2-step AI subscription connect state
   const [selectedApp, setSelectedApp] = useState<string>('claude-desktop');
   const [platformInfo, setPlatformInfo] = useState<PlatformCheck | null>(null);
+  const [agentStatuses, setAgentStatuses] = useState<Record<string, AgentStatus>>({});
   const [previewReports, setPreviewReports] = useState<InstallReport[] | null>(null);
   const [connectedAppLabel, setConnectedAppLabel] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string>('');
+
+  // Desktop direct in-app Local CLI chat state
+  const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
+  const [selectedCli, setSelectedCli] = useState<string>('claude');
+  const [strictOffline, setStrictOffline] = useState<boolean>(false);
+  const [cliPrompt, setCliPrompt] = useState<string>('');
+  const [includeContext, setIncludeContext] = useState<boolean>(true);
+  const [cliRunning, setCliRunning] = useState<boolean>(false);
+  const [cliReply, setCliReply] = useState<string>('');
+  const [cliError, setCliError] = useState<string>('');
+
+  async function refreshAgentStatuses() {
+    try {
+      const list = await invoke<AgentStatus[]>('get_agent_statuses');
+      if (Array.isArray(list)) {
+        setAgentStatuses(Object.fromEntries(list.map((item) => [item.target, item])));
+      }
+    } catch {
+      // Ignore on web or older desktop mocks
+    }
+  }
 
   useEffect(() => {
     if (!isDesktop) return;
@@ -56,10 +106,75 @@ export function AgentHubModal({ close }: { close: () => void }) {
         if (info) setPlatformInfo(info);
       })
       .catch(() => {});
+    void invoke<BridgeStatus>('ws_bridge_status').catch(() => {});
+    void invoke<LocalAiCliInfo[]>('detect_local_ai_clis')
+      .then((list) => {
+        if (Array.isArray(list)) {
+          setLocalClis(list);
+          const firstAvail = list.find((item) => item.available);
+          if (firstAvail) setSelectedCli(firstAvail.id);
+        }
+      })
+      .catch(() => {});
+    void invoke<boolean>('get_strict_offline_mode')
+      .then((flag) => {
+        if (typeof flag === 'boolean') setStrictOffline(flag);
+      })
+      .catch(() => {});
+    void refreshAgentStatuses();
   }, [isDesktop]);
+
+  async function toggleStrictOffline(next: boolean) {
+    setStrictOffline(next);
+    try {
+      await invoke<boolean>('set_strict_offline_mode', { enabled: next });
+    } catch {
+      // ignore on older mock
+    }
+  }
+
+  async function submitLocalCliPrompt() {
+    const trimmed = cliPrompt.trim();
+    if (!trimmed || cliRunning) return;
+    setCliError('');
+    setCliReply('');
+    setCliRunning(true);
+    try {
+      const fullPrompt = includeContext
+        ? `${trimmed}\n\nCurrent FlowCyto sample context (metadata & counts only, no raw FCS uploaded):\n\`\`\`json\n${JSON.stringify(buildContextSnapshot(), null, 2)}\n\`\`\``
+        : trimmed;
+      const res = await invoke<LocalCliPromptResult>('run_local_cli_prompt', {
+        cliId: selectedCli,
+        prompt: fullPrompt,
+      });
+      if (!res) {
+        setCliError('Local CLI returned no response.');
+      } else if (!res.ok) {
+        setCliError(res.stderr?.trim() || `CLI exited with code ${res.exitCode ?? 'unknown'}.`);
+        if (res.stdout?.trim()) setCliReply(res.stdout.trim());
+      } else {
+        setCliReply(res.stdout?.trim() || '(Empty response)');
+      }
+    } catch (e) {
+      setCliError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCliRunning(false);
+    }
+  }
 
   const selectedMeta = AI_APPS.find((a) => a.id === selectedApp) ?? AI_APPS[0];
   const resolvedTargets = selectedApp === 'all' ? ALL_TARGET_IDS : [selectedApp];
+  const linkedApps = AI_APPS.filter(
+    (app) => app.id !== 'all' && agentStatuses[app.id]?.configured && agentStatuses[app.id]?.mcpScriptValid,
+  );
+  const linkedCount = linkedApps.length;
+  const selectedStatus = selectedApp === 'all' ? null : (agentStatuses[selectedApp] ?? null);
+  const selectedLinked =
+    selectedApp === 'all'
+      ? linkedCount === ALL_TARGET_IDS.length
+      : Boolean(selectedStatus?.configured && selectedStatus?.mcpScriptValid);
+  const selectedNeedsRepair =
+    selectedApp !== 'all' && Boolean(selectedStatus?.configured && !selectedStatus?.mcpScriptValid);
 
   const bioIndices = useMemo(
     () =>
@@ -112,9 +227,14 @@ export function AgentHubModal({ close }: { close: () => void }) {
         targets: resolvedTargets,
         dryRun: false,
       });
+      await refreshAgentStatuses();
       setPreviewReports(null);
       setConnectedAppLabel(selectedMeta.label);
-      s.notify(`Connected FlowCyto to ${selectedMeta.label} — restart it to activate`);
+      s.notify(
+        selectedApp === 'all'
+          ? 'Linked FlowCyto to all 9 AI apps — quit & reopen your AI app once to load tools'
+          : `Linked FlowCyto to ${selectedMeta.label} — quit & reopen ${selectedMeta.label} once (not FlowCyto)`,
+      );
     } catch (e) {
       setConnectError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -214,38 +334,211 @@ export function AgentHubModal({ close }: { close: () => void }) {
     },
   ];
 
+  const bridgeLabel = s.activeAgentLabel
+    ? `Connected: ${s.activeAgentLabel} (MCP)`
+    : s.connected
+      ? 'Bridge Ready (:47831) · Waiting for AI'
+      : 'Bridge Standby';
+  const bridgeTitle = s.activeAgentLabel
+    ? `Connected to ${s.activeAgentLabel} via MCP on ws://127.0.0.1:47831 — prompts typed there update FlowCyto live`
+    : s.connected
+      ? 'Local WebSocket bridge (:47831) is listening — open Claude Desktop, Cursor, or another linked MCP app to sync plots live'
+      : 'Local WebSocket canvas bridge (ws://127.0.0.1:47831) is not active';
+  const availableLocalClis = localClis.filter((c) => c.available);
+  const activeCliInfo = localClis.find((c) => c.id === selectedCli);
+
   return (
     <Modal id="agent-hub-modal" title="Connect Your AI Subscription" close={close}>
       <div className="aiHero">
         <div className="row spread wrap">
-          <strong>Use Claude, ChatGPT, Codex, Cursor, or Gemini — no API keys needed</strong>
-          <span className="bridge" style={{ marginLeft: 0 }}>
-            <i className={s.connected ? 'online' : ''} />
-            Live canvas {s.connected ? 'connected' : 'standby'}
+          <strong>How AI works with FlowCyto (no API keys needed)</strong>
+          <span
+            className="bridge"
+            style={{ marginLeft: 0 }}
+            title={bridgeTitle}
+            data-testid="agent-hub-bridge-badge"
+          >
+            <i className={s.activeAgentLabel ? 'online' : ''} />
+            {bridgeLabel}
           </span>
         </div>
-        <p className="smallText" style={{ margin: 0 }}>
-          FlowCyto never asks for your AI password or API key. It links directly to the AI app you already pay for
-          so your assistant can inspect plots, run QC, propose gates, and draft reports locally on your data.
-        </p>
+        {s.activeAgentLabel ? (
+          <div className="aiConnectedStrip" data-testid="wizard-live-agent">
+            <span className="nodePill ok">● Live MCP</span>
+            <span className="smallText" style={{ color: 'var(--ink)' }}>
+              <strong>Connected: {s.activeAgentLabel} (MCP)</strong> — Type prompts in{' '}
+              <strong>{s.activeAgentLabel}</strong>; changes appear live in FlowCyto (<code>⌘Z</code> to undo).
+            </span>
+          </div>
+        ) : (
+          isDesktop &&
+          linkedApps.length > 0 && (
+            <div className="aiConnectedStrip" data-testid="wizard-connected-apps">
+              <span className="nodePill ok">✓ Configured</span>
+              <span className="smallText" style={{ color: 'var(--ink)' }}>
+                <strong>{linkedApps.map((a) => a.label).join(' · ')}</strong>
+              </span>
+            </div>
+          )
+        )}
+        <div className="aiHowGrid">
+          <div className="aiHowItem">
+            <strong>1. Chat in Claude Desktop / Cursor / Gemini (MCP)</strong>
+            <span className="smallText">
+              Open your linked AI app side-by-side and type prompts there — it calls FlowCyto&apos;s 26 local MCP
+              tools and updates plots &amp; gates live here (<code>⌘Z</code> to undo).
+            </span>
+          </div>
+          <div className="aiHowItem">
+            <strong>2. Or chat &amp; automate directly inside FlowCyto</strong>
+            <span className="smallText">
+              {isDesktop
+                ? 'Prompt your installed Local CLI (Claude Code, Codex, or Gemini CLI) directly below without switching windows, or use Offline Auto-Gate & Bio/Cyto Console.'
+                : 'Use Auto-Gate, Panel Diagnostics, Compare Cohorts below, or the built-in Bio/Cyto Console — no external AI app needed.'}
+            </span>
+          </div>
+        </div>
+        {s.agentActivity.length > 0 && (
+          <div className="aiActivityList" data-testid="agent-activity-feed">
+            <small className="muted">Recent live MCP activity:</small>
+            {s.agentActivity.slice(0, 4).map((ev, idx) => (
+              <div key={idx} className="row spread smallText">
+                <span>
+                  <strong>{ev.clientDisplayName ?? 'MCP'}</strong> · <code>{ev.tool}</code> — {ev.summary}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
+
+      {isDesktop && (
+        <section className="agentCard" data-testid="desktop-local-cli-chat">
+          <div className="row spread wrap">
+            <strong>Chat Directly Inside FlowCyto (Local CLI)</strong>
+            <label className="smallText row" style={{ gap: 5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                data-testid="strict-offline-toggle"
+                checked={strictOffline}
+                onChange={(e) => void toggleStrictOffline(e.target.checked)}
+              />
+              Strict Offline Mode
+            </label>
+          </div>
+          <div className="row wrap" style={{ gap: 6 }}>
+            {localClis.map((cli) => (
+              <button
+                key={cli.id}
+                type="button"
+                data-testid={'local-cli-' + cli.id}
+                disabled={!cli.available}
+                className={selectedCli === cli.id && cli.available ? 'active' : ''}
+                title={cli.available ? `Detected at ${cli.path}` : `${cli.label} not found in PATH`}
+                onClick={() => setSelectedCli(cli.id)}
+              >
+                {cli.available ? '✓ ' : ''}
+                {cli.label}
+              </button>
+            ))}
+            {localClis.length > 0 && availableLocalClis.length === 0 && (
+              <span className="smallText">
+                No local CLI (<code>claude</code>, <code>codex</code>, <code>gemini</code>) found in PATH — use
+                Claude Desktop via MCP below or the built-in Bio/Cyto Console.
+              </span>
+            )}
+          </div>
+          {strictOffline ? (
+            <div className="warnBanner" role="status" data-testid="strict-offline-notice">
+              <strong>Strict Offline Mode enabled:</strong> cloud-backed local AI CLIs are blocked. Use{' '}
+              <strong>Offline Auto-Gate</strong>, <strong>Panel Diagnostics</strong>, or the built-in{' '}
+              <strong>Bio/Cyto Console</strong>.
+            </div>
+          ) : (
+            availableLocalClis.length > 0 && (
+              <>
+                <textarea
+                  className="aiCliInput"
+                  rows={2}
+                  data-testid="local-cli-prompt-input"
+                  placeholder={`Ask ${activeCliInfo?.label ?? 'Local CLI'} about "${s.sample.name}" (e.g., review my gating strategy or suggest FMO checks)...`}
+                  value={cliPrompt}
+                  onChange={(e) => setCliPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      void submitLocalCliPrompt();
+                    }
+                  }}
+                />
+                <div className="row spread wrap">
+                  <label className="smallText row" style={{ gap: 5, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={includeContext}
+                      onChange={(e) => setIncludeContext(e.target.checked)}
+                    />
+                    Include current sample metadata &amp; gate counts (no raw FCS)
+                  </label>
+                  <button
+                    type="button"
+                    className="primary"
+                    data-testid="local-cli-send"
+                    disabled={cliRunning || !cliPrompt.trim() || !activeCliInfo?.available}
+                    onClick={() => void submitLocalCliPrompt()}
+                  >
+                    {cliRunning ? `Asking ${activeCliInfo?.label ?? 'CLI'}...` : `Ask ${activeCliInfo?.label ?? 'CLI'}`}
+                  </button>
+                </div>
+                {cliError && (
+                  <p className="warn smallText" data-testid="local-cli-error" style={{ margin: 0 }}>
+                    {cliError}
+                  </p>
+                )}
+                {cliReply && (
+                  <div className="diagBox" data-testid="local-cli-reply">
+                    <div className="row spread">
+                      <strong>{activeCliInfo?.label ?? selectedCli} response</strong>
+                      <button
+                        type="button"
+                        className="flat"
+                        onClick={() => void copyText(cliReply, 'Copied AI response')}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                    <pre className="aiCliOutput">{cliReply}</pre>
+                  </div>
+                )}
+              </>
+            )
+          )}
+        </section>
+      )}
 
       {isDesktop ? (
         <section className="agentCard" data-testid="desktop-ai-wizard">
           <div className="row spread wrap">
             <strong>Step 1 · Choose your AI app</strong>
-            {platformInfo && (
-              <span
-                className={'nodePill ' + (platformInfo.nodeAvailable ? 'ok' : 'missing')}
-                title={
-                  platformInfo.nodeAvailable
-                    ? `Node.js detected at ${platformInfo.nodePath}`
-                    : 'Node.js is needed for Claude/Cursor/Codex to launch FlowCyto MCP'
-                }
-              >
-                {platformInfo.nodeAvailable ? '✓ Node.js ready' : 'Node.js required (nodejs.org)'}
-              </span>
-            )}
+            <div className="row wrap" style={{ gap: 6 }}>
+              {linkedCount > 0 && (
+                <span className="nodePill ok" data-testid="wizard-linked-summary">
+                  ✓ {linkedCount} of {ALL_TARGET_IDS.length} linked
+                </span>
+              )}
+              {platformInfo && (
+                <span
+                  className={'nodePill ' + (platformInfo.nodeAvailable ? 'ok' : 'missing')}
+                  title={
+                    platformInfo.nodeAvailable
+                      ? `Node.js detected at ${platformInfo.nodePath}`
+                      : 'Node.js is needed for Claude/Cursor/Codex to launch FlowCyto MCP'
+                  }
+                >
+                  {platformInfo.nodeAvailable ? '✓ Node.js ready' : 'Node.js required (nodejs.org)'}
+                </span>
+              )}
+            </div>
           </div>
           {platformInfo && !platformInfo.nodeAvailable && (
             <div className="warnBanner" role="note">
@@ -254,41 +547,98 @@ export function AgentHubModal({ close }: { close: () => void }) {
             </div>
           )}
           <div className="aiAppGrid" role="radiogroup" aria-label="Choose AI app">
-            {AI_APPS.map((app) => (
-              <button
-                key={app.id}
-                type="button"
-                role="radio"
-                aria-checked={selectedApp === app.id}
-                data-testid={'ai-app-' + app.id}
-                className={'aiAppBtn ' + (selectedApp === app.id ? 'active' : '')}
-                onClick={() => {
-                  setSelectedApp(app.id);
-                  setPreviewReports(null);
-                  setConnectedAppLabel(null);
-                  setConnectError('');
-                }}
-              >
-                <span>{app.label}</span>
-                <small>{app.hint}</small>
-              </button>
-            ))}
+            {AI_APPS.map((app) => {
+              const st = app.id === 'all' ? null : agentStatuses[app.id];
+              const isLinked =
+                app.id === 'all'
+                  ? linkedCount === ALL_TARGET_IDS.length
+                  : Boolean(st?.configured && st?.mcpScriptValid);
+              const needsRepair = app.id !== 'all' && Boolean(st?.configured && !st?.mcpScriptValid);
+              return (
+                <button
+                  key={app.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedApp === app.id}
+                  data-testid={'ai-app-' + app.id}
+                  className={
+                    'aiAppBtn ' +
+                    (selectedApp === app.id ? 'active ' : '') +
+                    (isLinked ? 'linked' : needsRepair ? 'needsRepair' : '')
+                  }
+                  onClick={() => {
+                    setSelectedApp(app.id);
+                    setPreviewReports(null);
+                    setConnectedAppLabel(null);
+                    setConnectError('');
+                  }}
+                >
+                  <span className="aiAppHead">
+                    <span>{app.label}</span>
+                    {isLinked && (
+                      <em className="aiLinkedBadge" data-testid={'ai-linked-' + app.id}>
+                        ✓ Linked
+                      </em>
+                    )}
+                    {needsRepair && (
+                      <em className="aiRepairBadge" data-testid={'ai-repair-' + app.id}>
+                        ! Re-link
+                      </em>
+                    )}
+                  </span>
+                  <small>
+                    {app.id === 'all' && linkedCount > 0 ? `${linkedCount}/9 linked` : app.hint}
+                  </small>
+                </button>
+              );
+            })}
           </div>
 
           <div className="row spread wrap" style={{ marginTop: 4 }}>
             <strong>Step 2 · Link FlowCyto&apos;s 26-tool MCP server</strong>
             <button
               type="button"
-              className="primary"
+              className={selectedLinked ? '' : 'primary'}
               data-testid="wizard-preview-connect"
               disabled={busy}
               onClick={() => void previewConnect()}
             >
-              Connect {selectedMeta.label}
+              {selectedNeedsRepair
+                ? `Repair ${selectedMeta.label}`
+                : selectedLinked
+                  ? `Re-apply ${selectedMeta.label} Config`
+                  : `Connect ${selectedMeta.label}`}
             </button>
           </div>
 
           {connectError && <p className="warn smallText">{connectError}</p>}
+
+          {selectedNeedsRepair && !previewReports && !connectedAppLabel && (
+            <div className="warnBanner" role="status" data-testid="wizard-needs-repair">
+              <strong>{selectedMeta.label} config points to a moved FlowCyto path.</strong> Click{' '}
+              <strong>Repair {selectedMeta.label}</strong> above to update{' '}
+              <code>{selectedStatus?.configPath}</code>.
+            </div>
+          )}
+
+          {selectedLinked && !previewReports && !connectedAppLabel && (
+            <div className="infoBanner" role="status" data-testid="wizard-already-linked">
+              <strong>✓ {selectedMeta.label} is already linked to FlowCyto.</strong> No need to reconnect or
+              restart FlowCyto — just open <strong>{selectedMeta.label}</strong> (if it was already open before you
+              linked it, quit &amp; reopen <strong>{selectedMeta.label}</strong> once) and paste a prompt in Step 3.
+              {selectedStatus?.configPath && (
+                <div className="smallText" style={{ marginTop: 4 }}>
+                  Verified config: <code>{selectedStatus.configPath}</code>
+                  {selectedMeta.cliCheck && (
+                    <>
+                      {' '}
+                      · Terminal check: <code>{selectedMeta.cliCheck}</code>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {previewReports && (
             <div className="diagBox" data-testid="wizard-connect-preview">
@@ -326,14 +676,23 @@ export function AgentHubModal({ close }: { close: () => void }) {
 
           {connectedAppLabel && (
             <div className="infoBanner" role="status" data-testid="wizard-connect-done">
-              <strong>Connected to {connectedAppLabel}!</strong> Quit and reopen{' '}
-              <strong>{connectedAppLabel}</strong> once, then paste any starter prompt below.
+              <strong>Connected to {connectedAppLabel}!</strong> One-time step: quit and reopen{' '}
+              <strong>{connectedAppLabel}</strong> once <em>(you do not need to restart FlowCyto)</em>, then paste
+              any prompt below directly into <strong>{connectedAppLabel}</strong>.
+              {selectedMeta.cliCheck && (
+                <div className="smallText" style={{ marginTop: 4 }}>
+                  Verify anytime in terminal with <code>{selectedMeta.cliCheck}</code>.
+                </div>
+              )}
             </div>
           )}
 
           <div style={{ marginTop: 4 }}>
             <div className="smallText" style={{ marginBottom: 6 }}>
-              <strong>Step 3 · Copy a starter prompt</strong> (paste into your AI app after restarting it):
+              <strong>
+                Step 3 · Try it in {selectedApp === 'all' ? 'your AI app' : selectedMeta.label}
+              </strong>{' '}
+              (copy a prompt and paste it inside {selectedApp === 'all' ? 'your AI app' : selectedMeta.label}):
             </div>
             <div className="aiPromptGrid">
               {starterPrompts.map((p) => (
@@ -433,6 +792,17 @@ export function AgentHubModal({ close }: { close: () => void }) {
           <button type="button" data-testid="copy-agent-context" onClick={() => void copyContextSnapshot()}>
             <Icon name="console" size={14} />
             Copy AI Context Snapshot
+          </button>
+          <button
+            type="button"
+            data-testid="open-builtin-console"
+            onClick={() => {
+              s.setConsole(true);
+              close();
+            }}
+          >
+            <Icon name="console" size={14} />
+            Open Built-in Bio/Cyto Console
           </button>
         </div>
       </div>
