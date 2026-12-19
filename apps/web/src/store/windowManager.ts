@@ -13,6 +13,8 @@ declare global {
 }
 
 type Settings = {
+  // Replaced on open, retained across edits (including changes to the underlying data).
+  documentId: string;
   dirty: boolean;
   views?: Study['views'];
   layout?: Study['layout'];
@@ -41,7 +43,7 @@ type Snapshot = Settings &
 type WindowMessage = Snapshot | { request: string; to: string | null };
 const key = 'flowcyto:live-state-snapshot';
 // Some embedded webviews expose getRandomValues but not randomUUID.
-const uniqueId = () =>
+export const uniqueId = () =>
   Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join('-');
 const senderId = uniqueId();
 export const query = new URLSearchParams(globalThis.location?.search);
@@ -146,14 +148,17 @@ async function receive(payload: WindowMessage) {
       fn('Concurrent edit from another window superseded a simultaneous change.'),
     );
   }
+  const documentId = payload.documentId ?? payload.dataset;
   let base = state?.study;
   if (dataset !== payload.dataset) {
     if (!loading || loadingId !== payload.dataset) {
       loadingId = payload.dataset;
       loading = readStudy(payload);
     }
-    // Do not let an edit against the previous fixture overwrite an incoming dataset.
-    if (state && !state.syncing) render({ ...state, syncing: true });
+    // Retire the previous save destination before waiting for the incoming data.
+    if (state && (!state.syncing || state.documentId !== documentId)) {
+      render({ ...state, documentId, syncing: true });
+    }
     try {
       base = await loading;
     } catch (error) {
@@ -211,6 +216,7 @@ async function receive(payload: WindowMessage) {
       : { ...base, samples, sampleNaming };
   render({
     study: { ...study, views: payload.views, layout: payload.layout },
+    documentId,
     dirty: payload.dirty,
     theme,
     exclude,
@@ -353,6 +359,7 @@ export async function start() {
     const initialFixture =
       reqFix && validFixtures.includes(reqFix as Fixture) ? (reqFix as Fixture) : 'pbmc';
     update({
+      documentId: uniqueId(),
       dirty: false,
       study: await run('fixture', initialFixture),
       theme: query.get('theme') === 'dark' ? 'dark' : 'light',

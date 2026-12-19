@@ -4,6 +4,7 @@ import type { Fixture, Study, View, jobs } from '../workers/engine';
 import {
   getState,
   subscribe,
+  uniqueId,
   update,
   query,
   openWindow,
@@ -16,7 +17,7 @@ import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
 import { applySampleNaming, resolveSampleName } from './sampleNaming';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
-import { save, writeToFileHandle, type FileSystemFileHandleLike } from '../components/UI';
+import { save, writeToFileHandle, type SaveOutcome } from '../components/UI';
 import { run, useResult } from './compute';
 
 export const tabs = {
@@ -262,6 +263,7 @@ function pruneUnreferencedClusters(sample: Study['samples'][number], keepTrees: 
   };
 }
 type Trees = c.GateNode[][];
+type OpenedWorkspace = OpenedFile & { directory?: string };
 type Proposal = ReturnType<typeof jobs.propose>;
 type Dialog = 'palette' | 'migration' | 'ai' | 'notion' | 'agent' | 'guide' | 'sample-names' | null;
 type Focus = { index: number; gateId: string; view: View; drilled?: boolean };
@@ -310,19 +312,24 @@ export function useWorkspace() {
   const [tab, setTab] = useState<Tab>('canvas');
   const [dialog, setDialog] = useState<Dialog>(null),
     [importMode, setImportMode] = useState<'replace' | 'append'>('replace'),
-    [noticeState, setNoticeState] = useState<{ text: string; tone: NoticeTone } | null>(null),
+    [lastNotice, setLastNotice] = useState<{
+      text: string;
+      tone: NoticeTone;
+      documentId: string;
+    } | null>(null),
     [noticePaused, setNoticePaused] = useState(false),
     [busyCount, setBusyCount] = useState(0);
+  const noticeState = lastNotice?.documentId === shared.documentId ? lastNotice : null;
   const notice = noticeState?.text ?? '';
   const noticeTone: NoticeTone = noticeState?.tone ?? 'info';
   const notify = (msg: string, tone?: NoticeTone) => {
     if (!msg) {
-      setNoticeState(null);
+      setLastNotice(null);
       return;
     }
     const clean = msg.replace(/^Error:\s*/i, '').trim();
     const inferred: NoticeTone = tone ?? (/^Error:/i.test(msg) ? 'error' : 'info');
-    setNoticeState({ text: clean, tone: inferred });
+    setLastNotice({ text: clean, tone: inferred, documentId: getState().documentId });
   };
   const openImport = (mode: 'replace' | 'append' = 'replace') => {
     setImportMode(mode === 'append' && study.fixture === 'local' ? 'append' : 'replace');
@@ -376,6 +383,7 @@ export function useWorkspace() {
   const localStudyRef = useRef<Study | null>(null);
   if (previous !== shared) {
     setPrevious(shared);
+    if (shared.documentId !== previous.documentId) setNoticePaused(false);
     const old = previous.study.samples[index];
     if (
       !study.samples[index] ||
@@ -457,7 +465,7 @@ export function useWorkspace() {
   useEffect(() => {
     if (!noticeState || noticeState.tone === 'error' || noticePaused) return undefined;
     const ms = noticeState.tone === 'warn' ? 7500 : 3500;
-    const t = setTimeout(() => setNoticeState(null), ms);
+    const t = setTimeout(() => setLastNotice(null), ms);
     return () => clearTimeout(t);
   }, [noticeState, noticePaused]);
   const setView = (v: View, drag = false) => {
@@ -493,12 +501,21 @@ export function useWorkspace() {
     });
     setTool('select');
   }
-  function change(next: Study, i = 0, preserveView = false, markDirty = false) {
+  function change(
+    next: Study,
+    i = 0,
+    preserveView = false,
+    options?: { markDirty: boolean; mode: 'replace' | 'append'; file?: OpenedWorkspace },
+  ) {
     notify('');
     const switching = next === study;
     const restored = next.restored;
     if (!switching) {
-      update({
+      const markDirty = options?.markDirty ?? false;
+      const replacing = options?.mode !== 'append';
+      const documentId = replacing ? uniqueId() : shared.documentId;
+      const applied = update({
+        documentId,
         study: next,
         disabledComp: restored?.disabledComp,
         axes: undefined,
@@ -506,6 +523,8 @@ export function useWorkspace() {
         dirty: markDirty,
         exclude: restored?.exclude ?? (markDirty ? shared.exclude : false),
       });
+      if (!applied) return false;
+      if (replacing) rememberFile(options?.file ? { ...options.file, documentId } : null);
       setHistory({ past: [], future: [] });
     }
     const id = switching ? gateId : restored?.gateId;
@@ -529,27 +548,37 @@ export function useWorkspace() {
     });
     setTool('select');
     setHighlight(undefined);
+    return true;
   }
   const workspace = () => snapshot(study, index, exclude, gateId, view, disabledComp);
-  const [savedTarget, setSavedTarget] = useState<{
-    name: string;
-    path?: string;
-    directory?: string;
-    handle?: FileSystemFileHandleLike;
-  } | null>(null);
-  const savedTargetRef = useRef(savedTarget);
-  savedTargetRef.current = savedTarget;
+  // Save destinations stay in this window. Pop-outs only need the document ID.
+  const [savedFile, setSavedFile] = useState<
+    (Omit<SaveOutcome, 'status'> & { documentId: string }) | null
+  >(null);
+  const { documentId } = shared;
+  const savedFileRef = useRef(savedFile);
+  function rememberFile(file: typeof savedFile) {
+    // A second shortcut can arrive before React renders the new destination.
+    savedFileRef.current = file;
+    setSavedFile(file);
+  }
+  const forDocument = (file: typeof savedFile) => (file?.documentId === documentId ? file : null);
+  const savedTarget = forDocument(savedFile);
   const savingWorkspaceRef = useRef(false);
   const markSaved = () => {
     if (getState() === shared) update({ dirty: false });
   };
   const saveWorkspaceFile = async (saveAs = false) => {
-    if (savingWorkspaceRef.current) return;
+    if (getState() !== shared || shared.syncing || shared.syncError) return;
+    if (savingWorkspaceRef.current) {
+      notify('A save is still in progress. Try again in a moment.', 'warn');
+      return;
+    }
     savingWorkspaceRef.current = true;
-    const originState = getState();
+    const stillOpen = () => getState().documentId === documentId;
     try {
       const json = c.serializeWorkspaceJson(workspace());
-      const currentTarget = savedTargetRef.current;
+      const currentTarget = forDocument(savedFileRef.current);
       const defaultName =
         currentTarget?.name ??
         (study.fixture === 'local' ? 'workspace.flowcyto.json' : study.fixture + '.flowcyto.json');
@@ -561,50 +590,45 @@ export function useWorkspace() {
           : `Saved ${label}`;
       };
 
+      let outcome: SaveOutcome | undefined;
       if (!saveAs && currentTarget) {
-        if (typeof window !== 'undefined' && window.__TAURI__ && currentTarget.path) {
-          try {
+        try {
+          if (window.__TAURI__ && currentTarget.path) {
             const res = await saveWorkspaceToPath(currentTarget.path, json);
-            const nextTarget = {
+            outcome = {
+              status: 'saved',
               name: res.name || currentTarget.name,
               path: res.path,
               directory: res.directory ?? currentTarget.directory,
             };
-            setSavedTarget(nextTarget);
-            if (getState() === originState) update({ dirty: false });
-            notify(formatNotice(nextTarget.name, nextTarget.directory));
-            return;
-          } catch {
-            // File may have been moved/deleted or is no longer allowlisted; fall through to Save As dialog.
-          }
-        } else if (currentTarget.handle) {
-          try {
+          } else if (currentTarget.handle) {
             await writeToFileHandle(currentTarget.handle, json, 'application/json');
-            if (getState() === originState) update({ dirty: false });
-            notify(formatNotice(currentTarget.name));
-            return;
-          } catch {
-            // Handle permission expired or file moved; fall through to Save As picker.
+            outcome = { ...currentTarget, status: 'saved' };
           }
+        } catch {
+          // The destination may have moved or lost permission. Offer Save As if still open.
         }
       }
 
-      const outcome = await save(defaultName, json, 'application/json', {
+      if (!stillOpen()) return;
+      outcome ??= await save(defaultName, json, 'application/json', {
         initialDir: currentTarget?.directory,
         rememberWorkspace: true,
       });
-      if (outcome.status === 'cancelled') return;
+      if (!stillOpen() || outcome.status === 'cancelled') return;
       if (outcome.path || outcome.handle) {
-        setSavedTarget({
+        rememberFile({
+          documentId,
           name: outcome.name,
           path: outcome.path,
           directory: outcome.directory,
           handle: outcome.handle,
         });
       }
-      if (getState() === originState) update({ dirty: false });
+      markSaved();
       notify(formatNotice(outcome.name, outcome.directory));
     } catch (e) {
+      if (!stillOpen()) return;
       notify('Could not save workspace: ' + (e instanceof Error ? e.message : String(e)), 'error');
     } finally {
       savingWorkspaceRef.current = false;
@@ -728,7 +752,6 @@ export function useWorkspace() {
       const seq = ++loadSeq.current;
       const next = await run('fixture', name);
       if (seq !== loadSeq.current) return;
-      setSavedTarget(null);
       change(next);
     });
   const trees = () => study.samples.map((s) => s.gates);
@@ -952,7 +975,7 @@ export function useWorkspace() {
     input: Parameters<typeof jobs.migrate>[0],
     source?: c.MigrationSourceType,
     mode: 'replace' | 'append' = 'replace',
-    openedWorkspaceTarget?: { name: string; path: string; directory?: string },
+    openedWorkspaceTarget?: OpenedWorkspace,
   ) {
     const seq = ++loadSeq.current;
     const origin = study;
@@ -970,10 +993,15 @@ export function useWorkspace() {
       return;
     }
     const keepDirty = effectiveMode === 'append' || (isMetaOnly && !isFlowcytoSaved);
-    if (effectiveMode === 'replace') {
-      setSavedTarget(openedWorkspaceTarget ?? null);
+    const applied = change(res.study, res.current, false, {
+      markDirty: keepDirty,
+      mode: effectiveMode,
+      file: openedWorkspaceTarget,
+    });
+    if (!applied) {
+      notify('Workspace changed while importing. Please retry.', 'warn');
+      return;
     }
-    change(res.study, res.current, false, keepDirty);
     setDialog(null);
     setTab('canvas');
     const warnMsg = res.warnings.join(' · ');
