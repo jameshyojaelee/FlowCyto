@@ -9,23 +9,148 @@ import type {
   QuadrantRegion,
   RangeGateNode,
   RectangleGateNode,
+  SpilloverMatrixData,
   TransformSpec,
 } from '../types.js';
 import {
   escapeXml,
   findChild,
   findChildren,
+  findDescendants,
   getAttr,
   parseXml,
   type XmlNode,
 } from './xml.js';
 
+export interface GatingMlRatioTransform {
+  numerator: string;
+  denominator: string;
+  A: number;
+  B: number;
+  C: number;
+  boundMin?: number;
+  boundMax?: number;
+}
+
+export interface GatingMlSpilloverEntry {
+  id: string;
+  name: string;
+  spillover: SpilloverMatrixData;
+  fluorochromeToDetector?: Record<string, string>;
+}
+
 export interface GatingMlDocument {
   gates: GateNode[];
   transforms: Record<string, TransformSpec>;
+  spilloverMatrices?: GatingMlSpilloverEntry[];
+  ratioTransforms?: Record<string, GatingMlRatioTransform>;
 }
 
-const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Unmixed-)/i;
+const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Comp_|Unmixed-)/i;
+
+function normalizeParentId(parentId: string | null | undefined): string | null {
+  if (!parentId || parentId === 'root') return null;
+  return parentId;
+}
+
+function isTimeChannelName(name: string): boolean {
+  return /^(?:time|hdr-?t)$/i.test(name.trim());
+}
+
+/**
+ * Parse an ISAC Gating-ML 2.0 <transforms:spectrumMatrix> or FlowJo <transforms:spilloverMatrix> XML element.
+ */
+export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry | undefined {
+  const local = node.localName.toLowerCase();
+  if (local === 'spillovermatrix') {
+    const id = getAttr(node, 'id') ?? 'gml_comp';
+    const name = getAttr(node, 'name') ?? id;
+    const rows = findChildren(node, 'spillover');
+    if (rows.length === 0) return undefined;
+    const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
+    const colIndex = new Map(channels.map((c, i) => [c, i]));
+    const n = channels.length;
+    const matrix: number[][] = Array.from({ length: n }, (_, r) =>
+      Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
+    );
+    rows.forEach((rowNode, rIdx) => {
+      for (const coeff of findChildren(rowNode, 'coefficient')) {
+        const param = getAttr(coeff, 'parameter') ?? '';
+        const val = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
+        const cIdx = colIndex.get(param);
+        if (cIdx !== undefined && Number.isFinite(val)) {
+          matrix[rIdx][cIdx] = val;
+        }
+      }
+    });
+    return {
+      id,
+      name,
+      spillover: { channels, matrix, sourceKeyword: 'imported' },
+    };
+  }
+
+  if (local === 'spectrummatrix') {
+    const id = getAttr(node, 'id') ?? 'spectrum_comp';
+    const name = getAttr(node, 'name') ?? id;
+    const fluorNode = findChild(node, 'fluorochromes');
+    const detNode = findChild(node, 'detectors');
+    const extractNames = (container: XmlNode | undefined): string[] => {
+      if (!container) return [];
+      const names: string[] = [];
+      for (const ch of container.children) {
+        const l = ch.localName.toLowerCase();
+        if (l === 'fcs-dimension' || l === 'parameter' || l === 'new-dimension') {
+          const nm = (getAttr(ch, 'name') ?? '').trim();
+          if (nm) names.push(nm);
+        }
+      }
+      return names;
+    };
+    const fluorochromes = extractNames(fluorNode);
+    const detectors = extractNames(detNode);
+    const specRows = findChildren(node, 'spectrum');
+    if (specRows.length === 0) return undefined;
+
+    const matrix: number[][] = [];
+    for (const row of specRows) {
+      const coeffs = findChildren(row, 'coefficient');
+      const vals: number[] = [];
+      for (const c of coeffs) {
+        const v = Number.parseFloat(getAttr(c, 'value') ?? '0');
+        vals.push(Number.isFinite(v) ? v : 0);
+      }
+      if (vals.length > 0) matrix.push(vals);
+    }
+    const n = matrix.length;
+    if (n === 0) return undefined;
+    const channels =
+      detectors.length === n
+        ? detectors
+        : fluorochromes.length === n
+          ? fluorochromes
+          : detectors.length > 0
+            ? detectors
+            : fluorochromes;
+    if (channels.length === 0) return undefined;
+
+    const fluorochromeToDetector: Record<string, string> = Object.create(null);
+    if (fluorochromes.length === detectors.length && fluorochromes.length > 0) {
+      for (let i = 0; i < fluorochromes.length; i++) {
+        fluorochromeToDetector[fluorochromes[i]] = detectors[i];
+      }
+    }
+
+    return {
+      id,
+      name,
+      spillover: { channels, matrix, sourceKeyword: 'imported' },
+      ...(Object.keys(fluorochromeToDetector).length > 0 ? { fluorochromeToDetector } : {}),
+    };
+  }
+
+  return undefined;
+}
 
 function lookupChannelTransform(
   transforms: Record<string, TransformSpec> | undefined,
@@ -143,9 +268,17 @@ export function normalizeLogicleParams(
   if (!Number.isFinite(rawW)) {
     W = Math.min(0.5, maxW);
   } else if (rawW < 0) {
-    // FlowJo negative width-basis conversion: W = (M - log10(T / |width|)) / 2
-    const converted = (M - Math.log10(T / Math.abs(rawW))) / 2;
-    W = Math.max(0, Math.min(maxW, converted));
+    // FlowJo negative width-basis conversion:
+    // Standard formula: W = (M - log10(T / |width|)) / 2.
+    // Note: FlowJo v10 exports pos = log10(T) - 1 (e.g. 4.418539922 for T=262144) with width=-10 or -7.943282,
+    // where (M - log10(T/|width|))/2 <= 0; in that case use FlowJo/CytoML width_decades = log10(|width|)/2.
+    const absW = Math.abs(rawW);
+    const converted = (M - Math.log10(T / absW)) / 2;
+    if (converted <= 1e-4 && absW > 1) {
+      W = Math.max(0, Math.min(maxW, Math.log10(absW) / 2));
+    } else {
+      W = Math.max(0, Math.min(maxW, converted));
+    }
   } else {
     W = Math.max(0, Math.min(maxW, rawW));
   }
@@ -158,28 +291,35 @@ export function normalizeLogicleParams(
 
 function serializeTransformElement(id: string, spec: TransformSpec, indent = '  '): string {
   const eId = escapeXml(id);
+  const boundAttrs =
+    (spec.boundMin !== undefined && Number.isFinite(spec.boundMin)
+      ? ` transforms:boundMin="${spec.boundMin}"`
+      : '') +
+    (spec.boundMax !== undefined && Number.isFinite(spec.boundMax)
+      ? ` transforms:boundMax="${spec.boundMax}"`
+      : '');
   switch (spec.type) {
     case 'logicle':
-      return `${indent}<transforms:transformation transforms:id="${eId}">
+      return `${indent}<transforms:transformation transforms:id="${eId}"${boundAttrs}>
 ${indent}  <transforms:logicle transforms:T="${spec.T}" transforms:W="${spec.W}" transforms:M="${spec.M}" transforms:A="${spec.A}"/>
 ${indent}</transforms:transformation>`;
     case 'arcsinh': {
       const T = spec.max ?? 10000;
       const M = fasinhCofactorToM(T, spec.cofactor);
       const A = fasinhMinToA(spec.cofactor, spec.min);
-      return `${indent}<transforms:transformation transforms:id="${eId}">
+      return `${indent}<transforms:transformation transforms:id="${eId}"${boundAttrs}>
 ${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${A}"/>
 ${indent}</transforms:transformation>`;
     }
     case 'linear': {
       const rawA = -(spec.min ?? 0);
       const safeA = Object.is(rawA, -0) ? 0 : rawA;
-      return `${indent}<transforms:transformation transforms:id="${eId}">
+      return `${indent}<transforms:transformation transforms:id="${eId}"${boundAttrs}>
 ${indent}  <transforms:flin transforms:T="${spec.max ?? 262144}" transforms:A="${safeA}"/>
 ${indent}</transforms:transformation>`;
     }
     case 'log10':
-      return `${indent}<transforms:transformation transforms:id="${eId}">
+      return `${indent}<transforms:transformation transforms:id="${eId}"${boundAttrs}>
 ${indent}  <transforms:flog transforms:T="${Math.pow(10, spec.maxDecade ?? 5.5)}" transforms:M="${(spec.maxDecade ?? 5.5) - (spec.minDecade ?? 0)}"/>
 ${indent}</transforms:transformation>`;
   }
@@ -206,6 +346,27 @@ function linearScaleSpan(spec: TransformSpec): { min: number; span: number } | u
   return { min, span };
 }
 
+function isIdentityLinear(spec: TransformSpec | undefined): boolean {
+  return (
+    spec !== undefined &&
+    spec.type === 'linear' &&
+    (spec.min ?? 0) === 0 &&
+    (spec.max ?? 1) === 1 &&
+    spec.gain === undefined &&
+    spec.boundMin === undefined &&
+    spec.boundMax === undefined
+  );
+}
+
+function resolveTxRefId(
+  spec: TransformSpec | undefined,
+  fallbackId: string | undefined,
+  transformRefIds?: Map<string, string>,
+): string | undefined {
+  if (!spec || isIdentityLinear(spec)) return undefined;
+  return transformRefIds?.get(JSON.stringify(spec)) ?? fallbackId;
+}
+
 function convertGateForExport(
   gate: GateNode,
   options: SerializeGateOptions,
@@ -214,6 +375,7 @@ function convertGateForExport(
   isRaw: boolean;
   xTxRef?: string;
   yTxRef?: string;
+  flowjoFoci256?: { foci: Array<[number, number]>; edges: Array<[number, number]> };
 } {
   if (gate.type === 'boolean') {
     return { gate, isRaw: (gate.coordinateSpace ?? 'raw') === 'raw' };
@@ -228,8 +390,19 @@ function convertGateForExport(
     ? { id: gate.xChannel, spec: gate.xTransform }
     : lookupChannelTransform(transforms, gate.xChannel);
 
+  const isGmlMode = options.mode !== 'wsp';
+
   if (gate.type === 'range') {
     if (xFound) {
+      // Preserve display space + transformation-ref in Gating-ML 2.0 when gate has an explicit transform
+      // or is a Time channel (prevents $TIMESTEP loss on roundtrip!)
+      if (isGmlMode && (gate.xTransform || isTimeChannelName(gate.xChannel))) {
+        return {
+          gate,
+          isRaw: false,
+          xTxRef: resolveTxRefId(xFound.spec, xFound.id, options.transformRefIds),
+        };
+      }
       const lo = inverseFinite(gate.min, xFound.spec);
       const hi = inverseFinite(gate.max, xFound.spec);
       return {
@@ -255,8 +428,24 @@ function convertGateForExport(
 
   const xTx = xFound.spec;
   const yTx = yFound.spec;
+  const hasExplicitAxisTx = Boolean(gate.xTransform || gate.yTransform);
+  const hasNonlinearAxis = xTx.type !== 'linear' || yTx.type !== 'linear';
 
   if (gate.type === 'rectangle') {
+    if (
+      isGmlMode &&
+      (hasExplicitAxisTx ||
+        (gate.extraDimensions && gate.extraDimensions.length > 0) ||
+        isTimeChannelName(gate.xChannel) ||
+        isTimeChannelName(gate.yChannel))
+    ) {
+      return {
+        gate,
+        isRaw: false,
+        xTxRef: resolveTxRefId(xTx, xFound.id, options.transformRefIds),
+        yTxRef: resolveTxRefId(yTx, yFound.id, options.transformRefIds),
+      };
+    }
     const x1 = inverseFinite(gate.xMin, xTx);
     const x2 = inverseFinite(gate.xMax, xTx);
     const y1 = inverseFinite(gate.yMin, yTx);
@@ -275,6 +464,17 @@ function convertGateForExport(
   }
 
   if (gate.type === 'quadrant') {
+    if (
+      isGmlMode &&
+      (hasExplicitAxisTx || isTimeChannelName(gate.xChannel) || isTimeChannelName(gate.yChannel))
+    ) {
+      return {
+        gate,
+        isRaw: false,
+        xTxRef: resolveTxRefId(xTx, xFound.id, options.transformRefIds),
+        yTxRef: resolveTxRefId(yTx, yFound.id, options.transformRefIds),
+      };
+    }
     return {
       gate: {
         ...gate,
@@ -287,14 +487,25 @@ function convertGateForExport(
   }
 
   if (gate.type === 'polygon') {
+    // In Gating-ML 2.0, preserve display-space polygon coordinates with gating:transformation-ref
+    // whenever either axis is nonlinear or the gate carries explicit axis transforms.
+    if (isGmlMode && (hasNonlinearAxis || hasExplicitAxisTx)) {
+      return {
+        gate,
+        isRaw: false,
+        xTxRef: resolveTxRefId(xTx, xFound.id, options.transformRefIds),
+        yTxRef: resolveTxRefId(yTx, yFound.id, options.transformRefIds),
+      };
+    }
     const bothLinear = xTx.type === 'linear' && yTx.type === 'linear';
     const rawVerts: Array<[number, number]> = [];
-    if (bothLinear) {
+    if (bothLinear || options.mode === 'wsp') {
+      // FlowJo v10 parses nonlinear polygons back into display space using channel transforms,
+      // so exporting exact inverse-transformed vertices preserves 0-event roundtrip fidelity.
       for (const [vx, vy] of gate.vertices) {
         rawVerts.push([inverseTransformValue(vx, xTx), inverseTransformValue(vy, yTx)]);
       }
     } else {
-      // Subdivide polygon edges in display space so curved boundaries map faithfully into raw space
       const segs = 4;
       const nv = gate.vertices.length;
       for (let i = 0; i < nv; i++) {
@@ -320,9 +531,18 @@ function convertGateForExport(
   }
 
   // Ellipse gate
+  if (gate.ndEllipsoid) {
+    return {
+      gate,
+      isRaw: false,
+      xTxRef: resolveTxRefId(xTx, xFound.id, options.transformRefIds),
+      yTxRef: resolveTxRefId(yTx, yFound.id, options.transformRefIds),
+    };
+  }
+
   const linX = linearScaleSpan(xTx);
   const linY = linearScaleSpan(yTx);
-  if (linX && linY) {
+  if (linX && linY && !(isGmlMode && hasExplicitAxisTx)) {
     // Exact affine covariance transformation: C_raw = diag(sx, sy) * C_disp * diag(sx, sy)
     const [[c00, c01], [, c11]] = ellipseToCovariance(gate.rx, gate.ry, gate.angleRad);
     const sx = linX.span;
@@ -348,17 +568,40 @@ function convertGateForExport(
   }
 
   if (options.mode === 'wsp') {
-    // Nonlinearly scaled display ellipse -> sample boundary into a raw polygon for FlowJo fidelity
-    const nPts = 36;
-    const cos = Math.cos(gate.angleRad);
-    const sin = Math.sin(gate.angleRad);
+    // FlowJo v10 native 256-bin display-space EllipsoidGate (<foci>/<edge>) preserves analytical geometry with 0 drift
+    const a = Math.max(gate.rx, gate.ry);
+    const b = Math.min(gate.rx, gate.ry);
+    const ang = gate.rx >= gate.ry ? gate.angleRad : gate.angleRad + Math.PI / 2;
+    const focalC = Math.sqrt(Math.max(0, a * a - b * b));
+    const cos = Math.cos(ang);
+    const sin = Math.sin(ang);
+    const foci: Array<[number, number]> = [
+      [(gate.cx + focalC * cos) * 256, (gate.cy + focalC * sin) * 256],
+      [(gate.cx - focalC * cos) * 256, (gate.cy - focalC * sin) * 256],
+    ];
+    const edges: Array<[number, number]> = [
+      [(gate.cx + a * cos) * 256, (gate.cy + a * sin) * 256],
+      [(gate.cx - a * cos) * 256, (gate.cy - a * sin) * 256],
+      [(gate.cx - b * sin) * 256, (gate.cy + b * cos) * 256],
+      [(gate.cx + b * sin) * 256, (gate.cy - b * cos) * 256],
+    ];
+    const allIn256 = [...foci, ...edges].every(
+      ([px, py]) => px >= -64 && px <= 320 && py >= -64 && py <= 320,
+    );
+    if (allIn256) {
+      return { gate, isRaw: false, flowjoFoci256: { foci, edges } };
+    }
+    // Fallback when ellipse extends outside FlowJo's 256-bin window: dense polygon in raw coordinates
+    const nPts = 72;
+    const pCos = Math.cos(gate.angleRad);
+    const pSin = Math.sin(gate.angleRad);
     const vertices: Array<[number, number]> = [];
     for (let i = 0; i < nPts; i++) {
       const th = (2 * Math.PI * i) / nPts;
       const ux = gate.rx * Math.cos(th);
       const uy = gate.ry * Math.sin(th);
-      const dx = gate.cx + ux * cos - uy * sin;
-      const dy = gate.cy + ux * sin + uy * cos;
+      const dx = gate.cx + ux * pCos - uy * pSin;
+      const dy = gate.cy + ux * pSin + uy * pCos;
       vertices.push([inverseTransformValue(dx, xTx), inverseTransformValue(dy, yTx)]);
     }
     const polyGate: PolygonGateNode = {
@@ -377,11 +620,12 @@ function convertGateForExport(
   }
 
   // Gating-ML 2.0 nonlinear ellipse: reference transforms via standard gating:transformation-ref
-  const xKey = JSON.stringify(xTx);
-  const yKey = JSON.stringify(yTx);
-  const xRef = options.transformRefIds?.get(xKey) ?? xFound.id;
-  const yRef = options.transformRefIds?.get(yKey) ?? yFound.id;
-  return { gate, isRaw: false, xTxRef: xRef, yTxRef: yRef };
+  return {
+    gate,
+    isRaw: false,
+    xTxRef: resolveTxRefId(xTx, xFound.id, options.transformRefIds),
+    yTxRef: resolveTxRefId(yTx, yFound.id, options.transformRefIds),
+  };
 }
 
 export function serializeGatingMlGate(
@@ -389,19 +633,25 @@ export function serializeGatingMlGate(
   indent = '  ',
   options: SerializeGateOptions = {},
 ): string {
-  const { gate: outGate, isRaw, xTxRef, yTxRef } = convertGateForExport(gate, options);
+  const { gate: outGate, isRaw, xTxRef, yTxRef, flowjoFoci256 } = convertGateForExport(gate, options);
   const id = escapeXml(outGate.id);
-  const parentAttr = outGate.parentId ? ` gating:parent_id="${escapeXml(outGate.parentId)}"` : '';
-  const minAttr = (v: number): string => (Number.isFinite(v) ? ` gating:min="${v}"` : '');
-  const maxAttr = (v: number): string => (Number.isFinite(v) ? ` gating:max="${v}"` : '');
+  const normParent = normalizeParentId(outGate.parentId);
+  const parentAttr = normParent ? ` gating:parent_id="${escapeXml(normParent)}"` : '';
+  const minAttr = (v: number | undefined): string =>
+    v !== undefined && Number.isFinite(v) ? ` gating:min="${v}"` : '';
+  const maxAttr = (v: number | undefined): string =>
+    v !== undefined && Number.isFinite(v) ? ` gating:max="${v}"` : '';
   const xTxAttr = xTxRef ? ` gating:transformation-ref="${escapeXml(xTxRef)}"` : '';
   const yTxAttr = yTxRef ? ` gating:transformation-ref="${escapeXml(yTxRef)}"` : '';
+  const compAttr = outGate.compensationRef
+    ? ` gating:compensation-ref="${escapeXml(outGate.compensationRef)}"`
+    : '';
 
   const customParts: string[] = [`<flowcyto:name>${escapeXml(outGate.name)}</flowcyto:name>`];
   if (outGate.color) {
     customParts.push(`<flowcyto:color>${escapeXml(outGate.color)}</flowcyto:color>`);
   }
-  if (!isRaw && !xTxRef && !yTxRef && outGate.type !== 'boolean') {
+  if (!isRaw && !xTxRef && !yTxRef && !flowjoFoci256 && outGate.type !== 'boolean') {
     customParts.push('<flowcyto:coordinateSpace>display</flowcyto:coordinateSpace>');
   }
   const nameCustom = `${indent}  <data-type:custom_info>${customParts.join('')}</data-type:custom_info>`;
@@ -416,28 +666,90 @@ export function serializeGatingMlGate(
         .join('\n');
       return `${indent}<gating:PolygonGate gating:id="${id}"${parentAttr}>
 ${nameCustom}
-${indent}  <gating:dimension${xTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
-${indent}  <gating:dimension${yTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${xTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${yTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
 ${verts}
 ${indent}</gating:PolygonGate>`;
     }
-    case 'rectangle':
+    case 'rectangle': {
+      const extraDimXml = (outGate.extraDimensions ?? [])
+        .map((ed) => {
+          const eTxRef = resolveTxRefId(ed.transform, undefined, options.transformRefIds);
+          const eTxAttr = eTxRef ? ` gating:transformation-ref="${escapeXml(eTxRef)}"` : '';
+          return `\n${indent}  <gating:dimension${minAttr(ed.min)}${maxAttr(ed.max)}${eTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(ed.channel)}"/></gating:dimension>`;
+        })
+        .join('');
       return `${indent}<gating:RectangleGate gating:id="${id}"${parentAttr}>
 ${nameCustom}
-${indent}  <gating:dimension${minAttr(outGate.xMin)}${maxAttr(outGate.xMax)}${xTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
-${indent}  <gating:dimension${minAttr(outGate.yMin)}${maxAttr(outGate.yMax)}${yTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(outGate.xMin)}${maxAttr(outGate.xMax)}${xTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(outGate.yMin)}${maxAttr(outGate.yMax)}${yTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>${extraDimXml}
 ${indent}</gating:RectangleGate>`;
+    }
     case 'range':
       return `${indent}<gating:RectangleGate gating:id="${id}"${parentAttr}>
 ${nameCustom}
-${indent}  <gating:dimension${minAttr(outGate.min)}${maxAttr(outGate.max)}${xTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${minAttr(outGate.min)}${maxAttr(outGate.max)}${xTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
 ${indent}</gating:RectangleGate>`;
     case 'ellipse': {
+      if (flowjoFoci256) {
+        const fociXml = flowjoFoci256.foci
+          .map(
+            ([x, y]) =>
+              `${indent}    <gating:vertex><gating:coordinate data-type:value="${x}"/><gating:coordinate data-type:value="${y}"/></gating:vertex>`,
+          )
+          .join('\n');
+        const edgeXml = flowjoFoci256.edges
+          .map(
+            ([x, y]) =>
+              `${indent}    <gating:vertex><gating:coordinate data-type:value="${x}"/><gating:coordinate data-type:value="${y}"/></gating:vertex>`,
+          )
+          .join('\n');
+        return `${indent}<gating:EllipsoidGate gating:id="${id}"${parentAttr}>
+${nameCustom}
+${indent}  <gating:dimension${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
+${indent}  <gating:foci>
+${fociXml}
+${indent}  </gating:foci>
+${indent}  <gating:edge>
+${edgeXml}
+${indent}  </gating:edge>
+${indent}</gating:EllipsoidGate>`;
+      }
+      if (outGate.ndEllipsoid && outGate.ndEllipsoid.channels.length >= 3) {
+        const nd = outGate.ndEllipsoid;
+        const dimXml = nd.channels
+          .map((ch, idx) => {
+            const tx = nd.transforms?.[idx];
+            const txRef = resolveTxRefId(tx, undefined, options.transformRefIds);
+            const txAttr = txRef ? ` gating:transformation-ref="${escapeXml(txRef)}"` : '';
+            return `${indent}  <gating:dimension${txAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(ch)}"/></gating:dimension>`;
+          })
+          .join('\n');
+        const meanXml = nd.mean
+          .map((v) => `<gating:coordinate data-type:value="${v}"/>`)
+          .join('');
+        const covXml = nd.covariance
+          .map(
+            (row) =>
+              `${indent}    <gating:row>${row.map((v) => `<gating:entry data-type:value="${v}"/>`).join('')}</gating:row>`,
+          )
+          .join('\n');
+        return `${indent}<gating:EllipsoidGate gating:id="${id}"${parentAttr}>
+${nameCustom}
+${dimXml}
+${indent}  <gating:mean>${meanXml}</gating:mean>
+${indent}  <gating:covarianceMatrix>
+${covXml}
+${indent}  </gating:covarianceMatrix>
+${indent}  <gating:distanceSquare data-type:value="${nd.distanceSquare}"/>
+${indent}</gating:EllipsoidGate>`;
+      }
       const [[c00, c01], [c10, c11]] = ellipseToCovariance(outGate.rx, outGate.ry, outGate.angleRad);
       return `${indent}<gating:EllipsoidGate gating:id="${id}"${parentAttr}>
 ${nameCustom}
-${indent}  <gating:dimension${xTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
-${indent}  <gating:dimension${yTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${xTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/></gating:dimension>
+${indent}  <gating:dimension${yTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/></gating:dimension>
 ${indent}  <gating:mean><gating:coordinate data-type:value="${outGate.cx}"/><gating:coordinate data-type:value="${outGate.cy}"/></gating:mean>
 ${indent}  <gating:covarianceMatrix>
 ${indent}    <gating:row><gating:entry data-type:value="${c00}"/><gating:entry data-type:value="${c01}"/></gating:row>
@@ -455,8 +767,8 @@ ${indent}</gating:EllipsoidGate>`;
       const yPos = outGate.region === 'Q1' || outGate.region === 'Q2' ? outGate.cy + yStep : outGate.cy - yStep;
       return `${indent}<gating:QuadrantGate gating:id="${id}_qg"${parentAttr}>
 ${nameCustom}
-${indent}  <gating:divider gating:id="${id}_dx"${xTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/><gating:value>${outGate.cx}</gating:value></gating:divider>
-${indent}  <gating:divider gating:id="${id}_dy"${yTxAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/><gating:value>${outGate.cy}</gating:value></gating:divider>
+${indent}  <gating:divider gating:id="${id}_dx"${xTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.xChannel)}"/><gating:value>${outGate.cx}</gating:value></gating:divider>
+${indent}  <gating:divider gating:id="${id}_dy"${yTxAttr}${compAttr}><data-type:fcs-dimension data-type:name="${escapeXml(outGate.yChannel)}"/><gating:value>${outGate.cy}</gating:value></gating:divider>
 ${indent}  <gating:Quadrant gating:id="${escapeXml(regionId)}">
 ${indent}    <gating:position gating:divider_ref="${id}_dx" gating:location="${xPos}"/>
 ${indent}    <gating:position gating:divider_ref="${id}_dy" gating:location="${yPos}"/>
@@ -480,8 +792,8 @@ ${indent}</gating:BooleanGate>`;
 
 /**
  * Serialize gates and optional transforms into a standards-compliant Gating-ML 2.0 XML string.
- * Per ISAC Gating-ML 2.0 XSD, <transforms:transformation> elements are direct children of <gating:Gating-ML>,
- * and display-space gates are inverse-transformed into raw FCS coordinates whenever channel transforms are supplied.
+ * Per ISAC Gating-ML 2.0 XSD, <transforms:transformation> elements are direct children of <gating:Gating-ML>.
+ * Preserves display-space coordinates with gating:transformation-ref for gates with explicit or nonlinear transforms.
  */
 export function writeGatingMl(
   gates: readonly GateNode[],
@@ -489,30 +801,35 @@ export function writeGatingMl(
 ): string {
   const emittedTransforms = new Map<string, TransformSpec>();
   const transformRefIds = new Map<string, string>();
+  const registerTx = (preferredId: string, spec: TransformSpec | undefined) => {
+    if (!spec || isIdentityLinear(spec)) return;
+    const key = JSON.stringify(spec);
+    if (transformRefIds.has(key)) return;
+    let id = preferredId;
+    let idx = 2;
+    while (emittedTransforms.has(id)) {
+      id = `${preferredId}_${idx++}`;
+    }
+    emittedTransforms.set(id, spec);
+    transformRefIds.set(key, id);
+  };
+
   for (const [k, v] of Object.entries(transforms)) {
     emittedTransforms.set(k, v);
     const key = JSON.stringify(v);
     if (!transformRefIds.has(key)) transformRefIds.set(key, k);
   }
-  // Ensure any gate-specific transform referenced by nonlinear ellipses is also emitted
+
+  // Ensure any gate-specific transform across all gate types is emitted so transformation-ref resolves cleanly
   for (const g of gates) {
-    if (g.type === 'ellipse') {
-      if (g.xTransform) {
-        const xKey = JSON.stringify(g.xTransform);
-        if (!transformRefIds.has(xKey)) {
-          const txId = `tx_${g.id}_x`;
-          emittedTransforms.set(txId, g.xTransform);
-          transformRefIds.set(xKey, txId);
-        }
-      }
-      if (g.yTransform) {
-        const yKey = JSON.stringify(g.yTransform);
-        if (!transformRefIds.has(yKey)) {
-          const txId = `tx_${g.id}_y`;
-          emittedTransforms.set(txId, g.yTransform);
-          transformRefIds.set(yKey, txId);
-        }
-      }
+    if (g.type === 'boolean') continue;
+    registerTx(`tx_${g.id}_x`, g.xTransform);
+    registerTx(`tx_${g.id}_y`, g.yTransform);
+    if (g.extraDimensions) {
+      g.extraDimensions.forEach((ed, idx) => registerTx(`tx_${g.id}_d${idx + 3}`, ed.transform));
+    }
+    if (g.ndEllipsoid?.transforms) {
+      g.ndEllipsoid.transforms.forEach((tx, idx) => registerTx(`tx_${g.id}_nd${idx + 1}`, tx));
     }
   }
 
@@ -627,6 +944,12 @@ function deterministicFallbackGateId(node: XmlNode): string {
   return `gate_${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+export interface ParseGatingMlGateOptions {
+  fromWsp?: boolean;
+  spectrumMatrices?: Map<string, Record<string, string>>;
+  ratioTransforms?: Record<string, GatingMlRatioTransform>;
+}
+
 export function parseGatingMlGateNode(
   node: XmlNode,
   overrideId?: string,
@@ -634,16 +957,30 @@ export function parseGatingMlGateNode(
   overrideName?: string,
   transforms?: Record<string, TransformSpec>,
   overrideInverted?: boolean,
+  parseOptions?: ParseGatingMlGateOptions,
 ): GateNode[] {
   const local = node.localName;
+  const fromWsp = parseOptions?.fromWsp === true;
   const rawId = overrideId ?? getAttr(node, 'id') ?? deterministicFallbackGateId(node);
-  const parentId =
+  const rawParentId =
     overrideParentId !== undefined
       ? overrideParentId
       : getAttr(node, 'parent_id') ?? null;
+  const parentId = normalizeParentId(rawParentId);
 
+  const getCustomName = (n: XmlNode | null | undefined): string | undefined => {
+    if (!n) return undefined;
+    const ci = findChild(n, 'custom_info');
+    if (!ci) return undefined;
+    return (
+      findChild(ci, 'name')?.text?.trim() ||
+      findDescendants(ci, 'name')
+        .map((el) => el.text.trim())
+        .find((t) => t.length > 0)
+    );
+  };
   const customInfo = findChild(node, 'custom_info');
-  const customName = customInfo ? findChild(customInfo, 'name')?.text : undefined;
+  const customName = getCustomName(node);
   const customColor = customInfo ? findChild(customInfo, 'color')?.text : undefined;
   const customSpace = customInfo ? findChild(customInfo, 'coordinateSpace')?.text : undefined;
   const rawSpace = getAttr(node, 'coordinateSpace') ?? customSpace;
@@ -653,12 +990,45 @@ export function parseGatingMlGateNode(
   const name = overrideName ?? customName ?? rawId;
   const isInverted = overrideInverted === true || getAttr(node, 'eventsInside') === '0';
 
+  const getDimCompRef = (dimNode: XmlNode | undefined): string | undefined => {
+    if (!dimNode) return undefined;
+    const raw = (getAttr(dimNode, 'compensation-ref') ?? '').trim();
+    if (!raw || raw.toLowerCase() === 'uncompensated') return undefined;
+    return raw;
+  };
+
+  const resolveCompAlias = (chName: string, compRef: string | undefined): string => {
+    if (!chName || !compRef || !parseOptions?.spectrumMatrices) return chName;
+    const aliasMap = parseOptions.spectrumMatrices.get(compRef);
+    if (aliasMap && Object.prototype.hasOwnProperty.call(aliasMap, chName)) {
+      return aliasMap[chName];
+    }
+    return chName;
+  };
+
   const getDimName = (dimNode: XmlNode): string => {
+    const compRef = getDimCompRef(dimNode);
     const fcsDim = findChild(dimNode, 'fcs-dimension');
-    if (fcsDim) return getAttr(fcsDim, 'name') ?? '';
+    if (fcsDim) return resolveCompAlias(getAttr(fcsDim, 'name') ?? '', compRef);
+    // Gating-ML 1.5 uses <data-type:parameter data-type:name="..."/>
+    const paramDim = findChild(dimNode, 'parameter');
+    if (paramDim) return resolveCompAlias(getAttr(paramDim, 'name') ?? '', compRef);
     const newDim = findChild(dimNode, 'new-dimension');
-    if (newDim) return getAttr(newDim, 'name') ?? '';
-    return getAttr(dimNode, 'name') ?? '';
+    if (newDim) {
+      const explicitName = (getAttr(newDim, 'name') ?? '').trim();
+      if (explicitName) return explicitName;
+      const txRef = (getAttr(newDim, 'transformation-ref') ?? '').trim();
+      if (
+        txRef &&
+        parseOptions?.ratioTransforms &&
+        Object.prototype.hasOwnProperty.call(parseOptions.ratioTransforms, txRef)
+      ) {
+        const r = parseOptions.ratioTransforms[txRef];
+        return `fratio(${r.numerator},${r.denominator},${r.A},${r.B},${r.C})`;
+      }
+      return '';
+    }
+    return resolveCompAlias(getAttr(dimNode, 'name') ?? '', compRef);
   };
 
   const getDimTransform = (dimNode: XmlNode | undefined): TransformSpec | undefined => {
@@ -666,6 +1036,14 @@ export function parseGatingMlGateNode(
     const ref = getAttr(dimNode, 'transformation-ref');
     if (!ref) return undefined;
     return Object.prototype.hasOwnProperty.call(transforms, ref) ? transforms[ref] : undefined;
+  };
+
+  const firstCompRef = (dimNodes: readonly (XmlNode | undefined)[]): string | undefined => {
+    for (const d of dimNodes) {
+      const c = getDimCompRef(d);
+      if (c) return c;
+    }
+    return undefined;
   };
 
   const resolve2DAxisTransforms = (
@@ -696,11 +1074,38 @@ export function parseGatingMlGateNode(
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
     if (!xChannel || !yChannel) return [];
-    const vertices = parseVertices2D(node, rawId, 'PolygonGate');
+    const compRef = firstCompRef([dims[0], dims[1]]);
+    let vertices = parseVertices2D(node, rawId, 'PolygonGate');
     if (vertices.length < 3) {
       throw new Error(`Invalid PolygonGate "${rawId}": expected at least 3 vertices, got ${vertices.length}`);
     }
-    const axisSpace = resolve2DAxisTransforms(dims[0], dims[1]);
+    let axisSpace = resolve2DAxisTransforms(dims[0], dims[1]);
+    // FlowJo v10 draws PolygonGate edges as straight lines in transformed display space,
+    // while storing vertex coordinates in raw compensated units without gating:transformation-ref.
+    // Project vertices into display space whenever either axis has a nonlinear channel transform.
+    if (
+      fromWsp &&
+      !axisSpace.xTransform &&
+      !axisSpace.yTransform &&
+      baseCoordinateSpace === 'raw' &&
+      transforms
+    ) {
+      const chTxX = lookupChannelTransform(transforms, xChannel)?.spec;
+      const chTxY = lookupChannelTransform(transforms, yChannel)?.spec;
+      if ((chTxX && chTxX.type !== 'linear') || (chTxY && chTxY.type !== 'linear')) {
+        const useX = chTxX ?? IDENTITY_LINEAR;
+        const useY = chTxY ?? IDENTITY_LINEAR;
+        vertices = vertices.map(([vx, vy]): [number, number] => [
+          forwardTransformValue(vx, useX),
+          forwardTransformValue(vy, useY),
+        ]);
+        axisSpace = {
+          coordinateSpace: 'display',
+          xTransform: useX,
+          yTransform: useY,
+        };
+      }
+    }
     const g: PolygonGateNode = {
       id: rawId,
       name,
@@ -713,6 +1118,7 @@ export function parseGatingMlGateNode(
       coordinateSpace: axisSpace.coordinateSpace,
       ...(axisSpace.xTransform ? { xTransform: axisSpace.xTransform } : {}),
       ...(axisSpace.yTransform ? { yTransform: axisSpace.yTransform } : {}),
+      ...(compRef ? { compensationRef: compRef } : {}),
       metadata: baseMeta,
     };
     return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);
@@ -726,6 +1132,7 @@ export function parseGatingMlGateNode(
     if (dims.length === 1) {
       const xChannel = getDimName(dims[0]);
       if (!xChannel) return [];
+      const compRef = getDimCompRef(dims[0]);
       const rawMin = getAttr(dims[0], 'min');
       const rawMax = getAttr(dims[0], 'max');
       const min = rawMin !== undefined ? Number.parseFloat(rawMin) : -Infinity;
@@ -748,6 +1155,8 @@ export function parseGatingMlGateNode(
         color: customColor,
         coordinateSpace: xTx ? 'display' : baseCoordinateSpace,
         ...(xTx ? { xTransform: xTx } : {}),
+        ...(!fromWsp ? { halfOpenMax: true } : {}),
+        ...(compRef ? { compensationRef: compRef } : {}),
         metadata: baseMeta,
       };
       return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);
@@ -755,6 +1164,7 @@ export function parseGatingMlGateNode(
     const xChannel = dims[0] ? getDimName(dims[0]) : 'FSC-A';
     const yChannel = dims[1] ? getDimName(dims[1]) : 'SSC-A';
     if (!xChannel || !yChannel) return [];
+    const compRef = firstCompRef(dims);
     const rawXMin = dims[0] ? getAttr(dims[0], 'min') : undefined;
     const rawXMax = dims[0] ? getAttr(dims[0], 'max') : undefined;
     const rawYMin = dims[1] ? getAttr(dims[1], 'min') : undefined;
@@ -768,6 +1178,30 @@ export function parseGatingMlGateNode(
     }
     if (xMin > xMax || yMin > yMax) {
       throw new Error(`Invalid RectangleGate "${rawId}": inverted bounds`);
+    }
+    const extraDimensions: NonNullable<RectangleGateNode['extraDimensions']> = [];
+    for (let di = 2; di < dims.length; di++) {
+      const ch = getDimName(dims[di]);
+      if (!ch) return [];
+      const rMin = getAttr(dims[di], 'min');
+      const rMax = getAttr(dims[di], 'max');
+      const dMin = rMin !== undefined ? Number.parseFloat(rMin) : -Infinity;
+      const dMax = rMax !== undefined ? Number.parseFloat(rMax) : Infinity;
+      if (Number.isNaN(dMin) || Number.isNaN(dMax)) {
+        throw new Error(`Invalid RectangleGate "${rawId}": NaN bound on dimension ${di + 1}`);
+      }
+      if (dMin > dMax) {
+        throw new Error(`Invalid RectangleGate "${rawId}": inverted bounds on dimension ${di + 1}`);
+      }
+      const dTx = getDimTransform(dims[di]);
+      extraDimensions.push({
+        channel: ch,
+        min: dMin,
+        max: dMax,
+        ...(dTx ? { transform: dTx } : {}),
+        ...(dTx?.boundMin !== undefined ? { boundMin: dTx.boundMin } : {}),
+        ...(dTx?.boundMax !== undefined ? { boundMax: dTx.boundMax } : {}),
+      });
     }
     const axisSpace = resolve2DAxisTransforms(dims[0], dims[1]);
     const g: RectangleGateNode = {
@@ -785,6 +1219,9 @@ export function parseGatingMlGateNode(
       coordinateSpace: axisSpace.coordinateSpace,
       ...(axisSpace.xTransform ? { xTransform: axisSpace.xTransform } : {}),
       ...(axisSpace.yTransform ? { yTransform: axisSpace.yTransform } : {}),
+      ...(!fromWsp ? { halfOpenMax: true } : {}),
+      ...(compRef ? { compensationRef: compRef } : {}),
+      ...(extraDimensions.length > 0 ? { extraDimensions } : {}),
       metadata: baseMeta,
     };
     return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);
@@ -951,6 +1388,89 @@ export function parseGatingMlGateNode(
 
     const meanNode = findChild(node, 'mean');
     const meanCoords = meanNode ? findChildren(meanNode, 'coordinate') : [];
+    const compRef = firstCompRef(dims);
+    const covNode = findChild(node, 'covarianceMatrix');
+    const rows = covNode ? findChildren(covNode, 'row') : [];
+    const distNode = findChild(node, 'distanceSquare');
+    const distRaw = distNode ? getAttr(distNode, 'value') : undefined;
+    if (distRaw === undefined) {
+      throw new Error(`Invalid EllipsoidGate "${rawId}": missing <distanceSquare>`);
+    }
+    const distSq = Number.parseFloat(distRaw);
+
+    // Support 3D/ND ISAC Gating-ML 2.0 EllipsoidGate via ndEllipsoid (never crash on 3x3+ covariance matrices)
+    if (dims.length >= 3) {
+      const d = dims.length;
+      const channels = dims.map((dim) => getDimName(dim));
+      if (channels.some((ch) => !ch)) return [];
+      if (meanCoords.length < d) {
+        throw new Error(`Invalid EllipsoidGate "${rawId}": expected ${d} <mean> coordinates, got ${meanCoords.length}`);
+      }
+      const mean: number[] = [];
+      for (let i = 0; i < d; i++) {
+        const v = Number.parseFloat(getAttr(meanCoords[i], 'value') ?? '');
+        if (!Number.isFinite(v)) {
+          throw new Error(`Invalid EllipsoidGate "${rawId}": non-finite <mean> coordinate`);
+        }
+        mean.push(v);
+      }
+      if (rows.length < d) {
+        throw new Error(`Invalid EllipsoidGate "${rawId}": expected ${d}x${d} <covarianceMatrix>, got ${rows.length} rows`);
+      }
+      const covariance: number[][] = [];
+      for (let r = 0; r < d; r++) {
+        const entries = findChildren(rows[r], 'entry');
+        if (entries.length < d) {
+          throw new Error(`Invalid EllipsoidGate "${rawId}": covariance row ${r} has ${entries.length} entries, expected ${d}`);
+        }
+        const rowVals: number[] = [];
+        for (let c = 0; c < d; c++) {
+          const v = Number.parseFloat(getAttr(entries[c], 'value') ?? '');
+          if (!Number.isFinite(v)) {
+            throw new Error(`Invalid EllipsoidGate "${rawId}": non-finite covariance entry`);
+          }
+          rowVals.push(v);
+        }
+        covariance.push(rowVals);
+      }
+      if (!Number.isFinite(distSq) || distSq <= 0) {
+        throw new Error(`Invalid EllipsoidGate "${rawId}": distanceSquare must be > 0`);
+      }
+      const dimTxs = dims.map((dim) => getDimTransform(dim));
+      const hasAnyTx = dimTxs.some((tx) => tx !== undefined);
+      const axisSpace = resolve2DAxisTransforms(dims[0], dims[1]);
+      // Safe finite 2D projection parameters for display/fallback while exact N-D math lives in ndEllipsoid
+      const rxProj = Math.max(1e-6, Math.sqrt(Math.max(1e-12, Math.abs(covariance[0][0]) * distSq)));
+      const ryProj = Math.max(1e-6, Math.sqrt(Math.max(1e-12, Math.abs(covariance[1][1]) * distSq)));
+      const g: EllipseGateNode = {
+        id: rawId,
+        name,
+        parentId,
+        type: 'ellipse',
+        xChannel,
+        yChannel,
+        cx: mean[0],
+        cy: mean[1],
+        rx: rxProj,
+        ry: ryProj,
+        angleRad: 0,
+        color: customColor,
+        coordinateSpace: hasAnyTx ? 'display' : axisSpace.coordinateSpace,
+        ...(axisSpace.xTransform ? { xTransform: axisSpace.xTransform } : {}),
+        ...(axisSpace.yTransform ? { yTransform: axisSpace.yTransform } : {}),
+        ...(compRef ? { compensationRef: compRef } : {}),
+        ndEllipsoid: {
+          channels,
+          mean,
+          covariance,
+          distanceSquare: distSq,
+          ...(hasAnyTx ? { transforms: dimTxs } : {}),
+        },
+        metadata: baseMeta,
+      };
+      return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);
+    }
+
     if (meanCoords.length < 2) {
       throw new Error(`Invalid EllipsoidGate "${rawId}": missing <mean> coordinates`);
     }
@@ -962,8 +1482,6 @@ export function parseGatingMlGateNode(
     const cx = Number.parseFloat(cxRaw);
     const cy = Number.parseFloat(cyRaw);
 
-    const covNode = findChild(node, 'covarianceMatrix');
-    const rows = covNode ? findChildren(covNode, 'row') : [];
     const r0 = rows[0] ? findChildren(rows[0], 'entry') : [];
     const r1 = rows[1] ? findChildren(rows[1], 'entry') : [];
     if (rows.length < 2 || r0.length < 2 || r1.length < 2) {
@@ -978,13 +1496,6 @@ export function parseGatingMlGateNode(
     const c00 = Number.parseFloat(c00Raw);
     const c01 = Number.parseFloat(c01Raw);
     const c11 = Number.parseFloat(c11Raw);
-
-    const distNode = findChild(node, 'distanceSquare');
-    const distRaw = distNode ? getAttr(distNode, 'value') : undefined;
-    if (distRaw === undefined) {
-      throw new Error(`Invalid EllipsoidGate "${rawId}": missing <distanceSquare>`);
-    }
-    const distSq = Number.parseFloat(distRaw);
 
     if (
       !Number.isFinite(cx) ||
@@ -1018,6 +1529,7 @@ export function parseGatingMlGateNode(
       coordinateSpace: axisSpace.coordinateSpace,
       ...(axisSpace.xTransform ? { xTransform: axisSpace.xTransform } : {}),
       ...(axisSpace.yTransform ? { yTransform: axisSpace.yTransform } : {}),
+      ...(compRef ? { compensationRef: compRef } : {}),
       metadata: baseMeta,
     };
     return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);
@@ -1035,19 +1547,38 @@ export function parseGatingMlGateNode(
           overrideName,
           transforms,
           isInverted,
+          parseOptions,
         );
       }
     }
 
     const dividers = findChildren(node, 'divider');
+    const divList: Array<{
+      id: string;
+      channel: string;
+      values: number[];
+      value: number;
+      axis: number;
+      transform?: TransformSpec;
+      compRef?: string;
+    }> = [];
     const divMap = new Map<
       string,
-      { channel: string; values: number[]; value: number; axis: number; transform?: TransformSpec }
+      {
+        id: string;
+        channel: string;
+        values: number[];
+        value: number;
+        axis: number;
+        transform?: TransformSpec;
+        compRef?: string;
+      }
     >();
-    dividers.forEach((d, idx) => {
+    for (let idx = 0; idx < dividers.length; idx++) {
+      const d = dividers[idx];
       const did = getAttr(d, 'id') ?? `d${idx}`;
-      const fcsDim = findChild(d, 'fcs-dimension');
-      const channel = fcsDim ? getAttr(fcsDim, 'name') ?? '' : getAttr(d, 'name') ?? '';
+      const channel = getDimName(d);
+      if (!channel) return [];
       const valNodes = findChildren(d, 'value');
       const values: number[] = [];
       if (valNodes.length > 0) {
@@ -1067,18 +1598,36 @@ export function parseGatingMlGateNode(
         values.push(v);
       }
       values.sort((a, b) => a - b);
-      divMap.set(did, {
+      const entry = {
+        id: did,
         channel,
         values,
         value: values[0],
         axis: idx,
         transform: getDimTransform(d),
-      });
-    });
+        compRef: getDimCompRef(d),
+      };
+      divList.push(entry);
+      divMap.set(did, entry);
+    }
+
+    const quadCompRef = divList.find((d) => d.compRef)?.compRef;
+    const binForLocation = (sortedValues: number[], loc: number): [number, number] => {
+      let lo = -Infinity;
+      let hi = Infinity;
+      for (const v of sortedValues) {
+        if (loc >= v) lo = v;
+        else {
+          hi = v;
+          break;
+        }
+      }
+      return [lo, hi];
+    };
 
     // Support valid 1D Gating-ML 2.0 QuadrantGate (1 divider -> RangeGateNode per Quadrant)
-    if (dividers.length === 1 && local === 'QuadrantGate') {
-      const d0 = divMap.get(getAttr(dividers[0], 'id') ?? 'd0')!;
+    if (divList.length === 1 && local === 'QuadrantGate') {
+      const d0 = divList[0];
       const quads = findChildren(node, 'Quadrant');
       const xTx = d0.transform;
       const space: GateCoordinateSpace = xTx ? 'display' : baseCoordinateSpace;
@@ -1093,44 +1642,151 @@ export function parseGatingMlGateNode(
           if (!Number.isFinite(loc)) {
             throw new Error(`Invalid QuadrantGate "${rawId}": non-finite quadrant position "${locStr}"`);
           }
-          // Determine bin [lowerDivider, upperDivider] containing `loc`
-          min = -Infinity;
-          max = Infinity;
-          for (const v of d0.values) {
-            if (loc >= v) min = v;
-            else {
-              max = v;
-              break;
-            }
-          }
+          [min, max] = binForLocation(d0.values, loc);
         }
         const qAttrId = q ? getAttr(q, 'id') : undefined;
+        const qCustomName = getCustomName(q);
         let qid =
           quads.length <= 1 ? (overrideId ?? qAttrId ?? rawId) : (qAttrId ?? `${overrideId ?? rawId}_bin${qIdx + 1}`);
         if (seenQids.has(qid)) qid = `${qid}_${qIdx + 1}`;
         seenQids.add(qid);
         const qName =
           quads.length <= 1
-            ? (overrideName ?? customName ?? qid)
+            ? (overrideName ?? qCustomName ?? customName ?? qid)
             : overrideName
               ? `${overrideName} (${qIdx + 1})`
-              : (qAttrId ?? `${customName ?? rawId} (${qIdx + 1})`);
+              : (qCustomName ?? qAttrId ?? `${customName ?? rawId} (${qIdx + 1})`);
         const rGate: RangeGateNode = {
           id: qid,
           name: qName,
           parentId,
           type: 'range',
-          xChannel: d0.channel || 'X',
+          xChannel: d0.channel,
           min,
           max,
           color: customColor,
           coordinateSpace: space,
           ...(xTx ? { xTransform: xTx } : {}),
+          ...(!fromWsp ? { halfOpenMax: true } : {}),
+          ...(quadCompRef ? { compensationRef: quadCompRef } : {}),
           metadata: baseMeta,
         };
         return rGate;
       });
       return wrapInvertedIfNeeded(out1D, isInverted, rawId, name, parentId, customColor, baseMeta);
+    }
+
+    // Handle multi-value dividers (>1 value per divider), 3D+ dividers, or partial-position Quadrants via Range/Rectangle + extraDimensions
+    const quads = findChildren(node, 'Quadrant');
+    const isComplexQuad =
+      local === 'QuadrantGate' &&
+      quads.length > 0 &&
+      (divList.length > 2 ||
+        divList.some((d) => d.values.length > 1) ||
+        quads.some((q) => !getAttr(q, 'region') && findChildren(q, 'position').length !== 2));
+
+    if (isComplexQuad) {
+      const seenQids = new Set<string>();
+      const outComplex: GateNode[] = [];
+      for (let qIdx = 0; qIdx < quads.length; qIdx++) {
+        const q = quads[qIdx];
+        const positions = findChildren(q, 'position');
+        const axisBounds: Array<{
+          channel: string;
+          min: number;
+          max: number;
+          transform?: TransformSpec;
+        }> = [];
+        for (const p of positions) {
+          const ref = getAttr(p, 'divider_ref') ?? '';
+          const locStr = getAttr(p, 'location');
+          if (locStr === undefined) {
+            throw new Error(`Invalid ${local} "${rawId}": quadrant position missing location`);
+          }
+          const loc = Number.parseFloat(locStr);
+          if (!Number.isFinite(loc)) {
+            throw new Error(`Invalid ${local} "${rawId}": non-finite quadrant position "${locStr}"`);
+          }
+          const info = divMap.get(ref);
+          if (!info) continue;
+          const [lo, hi] = binForLocation(info.values, loc);
+          axisBounds.push({
+            channel: info.channel,
+            min: lo,
+            max: hi,
+            transform: info.transform,
+          });
+        }
+        if (axisBounds.length === 0) continue;
+
+        const qAttrId = getAttr(q, 'id');
+        const qCustomName = getCustomName(q);
+        let qid =
+          quads.length === 1
+            ? (overrideId ?? qAttrId ?? rawId)
+            : (qAttrId ?? `${overrideId ?? rawId}_q${qIdx + 1}`);
+        if (seenQids.has(qid)) qid = `${qid}_${qIdx + 1}`;
+        seenQids.add(qid);
+        const qName =
+          quads.length === 1
+            ? (overrideName ?? qCustomName ?? customName ?? qid)
+            : overrideName
+              ? `${overrideName} (${qIdx + 1})`
+              : (qCustomName ?? qAttrId ?? `${customName ?? rawId} (${qIdx + 1})`);
+
+        if (axisBounds.length === 1) {
+          const b0 = axisBounds[0];
+          const rGate: RangeGateNode = {
+            id: qid,
+            name: qName,
+            parentId,
+            type: 'range',
+            xChannel: b0.channel,
+            min: b0.min,
+            max: b0.max,
+            color: customColor,
+            coordinateSpace: b0.transform ? 'display' : baseCoordinateSpace,
+            ...(b0.transform ? { xTransform: b0.transform } : {}),
+            ...(!fromWsp ? { halfOpenMax: true } : {}),
+            ...(quadCompRef ? { compensationRef: quadCompRef } : {}),
+            metadata: baseMeta,
+          };
+          outComplex.push(rGate);
+        } else {
+          const b0 = axisBounds[0];
+          const b1 = axisBounds[1];
+          const has2DTx = Boolean(b0.transform || b1.transform);
+          const extraDims = axisBounds.slice(2).map((b) => ({
+            channel: b.channel,
+            min: b.min,
+            max: b.max,
+            ...(b.transform ? { transform: b.transform } : {}),
+            ...(b.transform?.boundMin !== undefined ? { boundMin: b.transform.boundMin } : {}),
+            ...(b.transform?.boundMax !== undefined ? { boundMax: b.transform.boundMax } : {}),
+          }));
+          const rectGate: RectangleGateNode = {
+            id: qid,
+            name: qName,
+            parentId,
+            type: 'rectangle',
+            xChannel: b0.channel,
+            yChannel: b1.channel,
+            xMin: b0.min,
+            xMax: b0.max,
+            yMin: b1.min,
+            yMax: b1.max,
+            color: customColor,
+            coordinateSpace: has2DTx ? 'display' : baseCoordinateSpace,
+            ...(has2DTx ? { xTransform: b0.transform ?? IDENTITY_LINEAR, yTransform: b1.transform ?? IDENTITY_LINEAR } : {}),
+            ...(!fromWsp ? { halfOpenMax: true } : {}),
+            ...(quadCompRef ? { compensationRef: quadCompRef } : {}),
+            ...(extraDims.length > 0 ? { extraDimensions: extraDims } : {}),
+            metadata: baseMeta,
+          };
+          outComplex.push(rectGate);
+        }
+      }
+      return wrapInvertedIfNeeded(outComplex, isInverted, rawId, name, parentId, customColor, baseMeta);
     }
 
     let xChannel: string;
@@ -1140,11 +1796,11 @@ export function parseGatingMlGateNode(
     let xTx: TransformSpec | undefined;
     let yTx: TransformSpec | undefined;
 
-    if (dividers.length >= 2) {
-      const d0 = divMap.get(getAttr(dividers[0], 'id') ?? 'd0')!;
-      const d1 = divMap.get(getAttr(dividers[1], 'id') ?? 'd1')!;
-      xChannel = d0.channel || 'X';
-      yChannel = d1.channel || 'Y';
+    if (divList.length >= 2) {
+      const d0 = divList[0];
+      const d1 = divList[1];
+      xChannel = d0.channel;
+      yChannel = d1.channel;
       cx = d0.value;
       cy = d1.value;
       xTx = d0.transform;
@@ -1187,7 +1843,6 @@ export function parseGatingMlGateNode(
     const resolvedXTx = xTx || yTx ? (xTx ?? IDENTITY_LINEAR) : undefined;
     const resolvedYTx = xTx || yTx ? (yTx ?? IDENTITY_LINEAR) : undefined;
 
-    const quads = findChildren(node, 'Quadrant');
     if (quads.length === 0) {
       const explicitRegion = getAttr(node, 'region') ?? getAttr(node, 'quadrant');
       if (explicitRegion !== undefined && !VALID_QUADRANT_REGIONS.has(explicitRegion as QuadrantRegion)) {
@@ -1208,6 +1863,7 @@ export function parseGatingMlGateNode(
         coordinateSpace: qSpace,
         ...(resolvedXTx ? { xTransform: resolvedXTx } : {}),
         ...(resolvedYTx ? { yTransform: resolvedYTx } : {}),
+        ...(quadCompRef ? { compensationRef: quadCompRef } : {}),
         metadata: baseMeta,
       };
       return wrapInvertedIfNeeded([single], isInverted, rawId, name, parentId, customColor, baseMeta);
@@ -1240,6 +1896,7 @@ export function parseGatingMlGateNode(
         region = xHi ? (yHi ? 'Q2' : 'Q3') : yHi ? 'Q1' : 'Q4';
       }
       const qAttrId = getAttr(q, 'id');
+      const qCustomName = getCustomName(q);
       let qid =
         quads.length === 1
           ? (overrideId ?? qAttrId ?? rawId)
@@ -1250,10 +1907,10 @@ export function parseGatingMlGateNode(
       seenQids.add(qid);
       const qName =
         quads.length === 1
-          ? (overrideName ?? customName ?? qid)
+          ? (overrideName ?? qCustomName ?? customName ?? qid)
           : overrideName
             ? `${overrideName} (${region})`
-            : (qAttrId ?? `${customName ?? rawId} (${region})`);
+            : (qCustomName ?? qAttrId ?? `${customName ?? rawId} (${region})`);
       const g: QuadrantGateNode = {
         id: qid,
         name: qName,
@@ -1268,6 +1925,7 @@ export function parseGatingMlGateNode(
         coordinateSpace: qSpace,
         ...(resolvedXTx ? { xTransform: resolvedXTx } : {}),
         ...(resolvedYTx ? { yTransform: resolvedYTx } : {}),
+        ...(quadCompRef ? { compensationRef: quadCompRef } : {}),
         metadata: baseMeta,
       };
       return g;
@@ -1301,7 +1959,27 @@ export function parseGatingMlGateNode(
         const cl = ch.localName.toLowerCase();
         if (cl === 'gatereference') {
           const ref = (getAttr(ch, 'ref') ?? '').trim();
-          if (ref.length > 0) refs.push(ref);
+          if (ref.length > 0) {
+            const useComp = (getAttr(ch, 'use-as-complement') ?? '').trim().toLowerCase() === 'true';
+            if (useComp) {
+              subCounter++;
+              const compId = `${rawId}__comp_${subCounter}`;
+              emitted.push({
+                id: compId,
+                name: `${targetName} (NOT ${ref})`,
+                parentId,
+                type: 'boolean',
+                op: 'NOT',
+                refs: [ref],
+                complement: true,
+                coordinateSpace: baseCoordinateSpace,
+                metadata: baseMeta,
+              });
+              refs.push(compId);
+            } else {
+              refs.push(ref);
+            }
+          }
         } else if (cl === 'and' || cl === 'or' || cl === 'not') {
           subCounter++;
           const subId = `${rawId}__sub_${subCounter}`;
@@ -1337,24 +2015,40 @@ export function parseGatingMlGateNode(
 function parseTransformNodeList(
   txNodes: readonly XmlNode[],
   transforms: Record<string, TransformSpec>,
+  ratioTransforms?: Record<string, GatingMlRatioTransform>,
 ): void {
+  const parseBound = (tx: XmlNode, inner: XmlNode, attr: 'boundMin' | 'boundMax'): number | undefined => {
+    const raw = getAttr(inner, attr) ?? getAttr(tx, attr);
+    if (raw === undefined) return undefined;
+    const v = Number.parseFloat(raw);
+    return Number.isFinite(v) ? v : undefined;
+  };
+
   for (const tx of txNodes) {
     const id = getAttr(tx, 'id') ?? '';
     if (!id) continue;
     const logicle = findChild(tx, 'logicle') ?? findChild(tx, 'biex');
+    const hyperlog = findChild(tx, 'hyperlog');
     const fasinh = findChild(tx, 'fasinh');
     const flin = findChild(tx, 'flin');
     const flog = findChild(tx, 'flog');
-    if (logicle) {
+    const fratio = findChild(tx, 'fratio');
+
+    if (logicle || hyperlog) {
+      const el = (logicle ?? hyperlog)!;
       const norm = normalizeLogicleParams(
-        Number.parseFloat(getAttr(logicle, 'T') ?? getAttr(logicle, 'maxRange') ?? '262144'),
-        Number.parseFloat(getAttr(logicle, 'W') ?? getAttr(logicle, 'width') ?? '0.5'),
-        Number.parseFloat(getAttr(logicle, 'M') ?? getAttr(logicle, 'pos') ?? '4.5'),
-        Number.parseFloat(getAttr(logicle, 'A') ?? getAttr(logicle, 'neg') ?? '0'),
+        Number.parseFloat(getAttr(el, 'T') ?? getAttr(el, 'maxRange') ?? '262144'),
+        Number.parseFloat(getAttr(el, 'W') ?? getAttr(el, 'width') ?? '0.5'),
+        Number.parseFloat(getAttr(el, 'M') ?? getAttr(el, 'pos') ?? '4.5'),
+        Number.parseFloat(getAttr(el, 'A') ?? getAttr(el, 'neg') ?? '0'),
       );
+      const boundMin = parseBound(tx, el, 'boundMin');
+      const boundMax = parseBound(tx, el, 'boundMax');
       transforms[id] = {
         type: 'logicle',
         ...norm,
+        ...(boundMin !== undefined ? { boundMin } : {}),
+        ...(boundMax !== undefined ? { boundMax } : {}),
       };
     } else if (fasinh) {
       const rawT = Number.parseFloat(getAttr(fasinh, 'T') ?? '10000');
@@ -1373,11 +2067,15 @@ function parseTransformNodeList(
       }
       const safeCf = Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5;
       const minVal = fasinhAToMin(safeCf, A);
+      const boundMin = parseBound(tx, fasinh, 'boundMin');
+      const boundMax = parseBound(tx, fasinh, 'boundMax');
       transforms[id] = {
         type: 'arcsinh',
         cofactor: safeCf,
         min: minVal,
         max: T,
+        ...(boundMin !== undefined ? { boundMin } : {}),
+        ...(boundMax !== undefined ? { boundMax } : {}),
       };
     } else if (flin) {
       // ISAC Gating-ML 2.0 §6.2: f_lin(x, T, A) = (x + A) / (T + A) => x_min = -A
@@ -1385,10 +2083,14 @@ function parseTransformNodeList(
       const rawMax = Number.parseFloat(getAttr(flin, 'T') ?? '262144');
       const min = Number.isFinite(rawA) ? (rawA === 0 ? 0 : -rawA) : 0;
       const max = Number.isFinite(rawMax) && rawMax > min ? rawMax : Math.max(min + 1, 262144);
+      const boundMin = parseBound(tx, flin, 'boundMin');
+      const boundMax = parseBound(tx, flin, 'boundMax');
       transforms[id] = {
         type: 'linear',
         min,
         max,
+        ...(boundMin !== undefined ? { boundMin } : {}),
+        ...(boundMax !== undefined ? { boundMax } : {}),
       };
     } else if (flog) {
       const rawT = Number.parseFloat(getAttr(flog, 'T') ?? '262144');
@@ -1396,51 +2098,113 @@ function parseTransformNodeList(
       const rawM = Number.parseFloat(getAttr(flog, 'M') ?? '4.5');
       const M = Number.isFinite(rawM) && rawM > 0 ? rawM : 4.5;
       const maxD = Math.log10(T);
+      const boundMin = parseBound(tx, flog, 'boundMin');
+      const boundMax = parseBound(tx, flog, 'boundMax');
       transforms[id] = {
         type: 'log10',
         minDecade: maxD - M,
         maxDecade: maxD,
+        ...(boundMin !== undefined ? { boundMin } : {}),
+        ...(boundMax !== undefined ? { boundMax } : {}),
       };
+    } else if (fratio && ratioTransforms) {
+      const dims = findChildren(fratio, 'fcs-dimension');
+      const pDims = dims.length >= 2 ? dims : findChildren(fratio, 'parameter');
+      const numerator = pDims[0] ? (getAttr(pDims[0], 'name') ?? '').trim() : '';
+      const denominator = pDims[1] ? (getAttr(pDims[1], 'name') ?? '').trim() : '';
+      if (numerator && denominator) {
+        const rawA = Number.parseFloat(getAttr(fratio, 'A') ?? '1');
+        const rawB = Number.parseFloat(getAttr(fratio, 'B') ?? '0');
+        const rawC = Number.parseFloat(getAttr(fratio, 'C') ?? '0');
+        const boundMin = parseBound(tx, fratio, 'boundMin');
+        const boundMax = parseBound(tx, fratio, 'boundMax');
+        ratioTransforms[id] = {
+          numerator,
+          denominator,
+          A: Number.isFinite(rawA) ? rawA : 1,
+          B: Number.isFinite(rawB) ? rawB : 0,
+          C: Number.isFinite(rawC) ? rawC : 0,
+          ...(boundMin !== undefined ? { boundMin } : {}),
+          ...(boundMax !== undefined ? { boundMax } : {}),
+        };
+      }
     }
   }
 }
 
 /**
- * Parse a Gating-ML 2.0 XML document into GateNode[] and TransformSpec map.
+ * Parse a Gating-ML 2.0 (and 1.5) XML document into GateNode[], TransformSpec map,
+ * optional <transforms:spectrumMatrix> spillover matrices, and optional <transforms:fratio> definitions.
  */
 export function parseGatingMl(xml: string): GatingMlDocument {
   const root = parseXml(xml);
   const gates: GateNode[] = [];
   const transforms: Record<string, TransformSpec> = Object.create(null);
+  const ratioTransforms: Record<string, GatingMlRatioTransform> = Object.create(null);
+  const spilloverMatrices: GatingMlSpilloverEntry[] = [];
+  const spectrumAliasMap = new Map<string, Record<string, string>>();
 
   // ISAC Gating-ML 2.0 standard: <transforms:transformation> as direct children of <gating:Gating-ML>
-  parseTransformNodeList(findChildren(root, 'transformation'), transforms);
+  parseTransformNodeList(findChildren(root, 'transformation'), transforms, ratioTransforms);
   // Backward-compatible support for legacy <transforms:transformations> wrapper
   const txBlock = findChild(root, 'transformations');
   if (txBlock) {
-    parseTransformNodeList(findChildren(txBlock, 'transformation'), transforms);
+    parseTransformNodeList(findChildren(txBlock, 'transformation'), transforms, ratioTransforms);
   }
 
-  for (const child of root.children) {
-    if (
-      child.localName === 'PolygonGate' ||
-      child.localName === 'RectangleGate' ||
-      child.localName === 'EllipsoidGate' ||
-      child.localName === 'QuadrantGate' ||
-      child.localName === 'BooleanGate'
-    ) {
-      gates.push(...parseGatingMlGateNode(child, undefined, undefined, undefined, transforms));
+  // Parse <transforms:spectrumMatrix> and <transforms:spilloverMatrix> (including standalone root elements)
+  const matrixNodes: XmlNode[] = [];
+  if (root.localName === 'spectrumMatrix' || root.localName === 'spilloverMatrix') {
+    matrixNodes.push(root);
+  }
+  matrixNodes.push(
+    ...findDescendants(root, 'spectrumMatrix'),
+    ...findDescendants(root, 'spilloverMatrix'),
+  );
+  for (const smNode of matrixNodes) {
+    const parsed = parseSpectrumMatrixNode(smNode);
+    if (parsed) {
+      spilloverMatrices.push(parsed);
+      if (parsed.fluorochromeToDetector) {
+        spectrumAliasMap.set(parsed.id, parsed.fluorochromeToDetector);
+      }
     }
   }
 
-  // Drop any gates whose parent or boolean references were omitted (e.g., unsupported <new-dimension> ratio gates)
+  const parseOpts: ParseGatingMlGateOptions = {
+    fromWsp: false,
+    spectrumMatrices: spectrumAliasMap.size > 0 ? spectrumAliasMap : undefined,
+    ratioTransforms: Object.keys(ratioTransforms).length > 0 ? ratioTransforms : undefined,
+  };
+
+  const gateTags = new Set([
+    'PolygonGate',
+    'RectangleGate',
+    'EllipsoidGate',
+    'QuadrantGate',
+    'BooleanGate',
+  ]);
+
+  const collectFromContainer = (container: XmlNode) => {
+    for (const child of container.children) {
+      if (gateTags.has(child.localName)) {
+        gates.push(...parseGatingMlGateNode(child, undefined, undefined, undefined, transforms, undefined, parseOpts));
+      } else if (child.localName.toLowerCase() === 'sample') {
+        collectFromContainer(child);
+      }
+    }
+  };
+  collectFromContainer(root);
+
+  // Drop any gates whose parent or boolean references were omitted (e.g., unresolved <new-dimension> gates)
   let pruned = gates;
   let changed = true;
   while (changed) {
     changed = false;
     const validIds = new Set(pruned.map((g) => g.id));
     const next = pruned.filter((g) => {
-      if (g.parentId && !validIds.has(g.parentId)) return false;
+      const normParent = normalizeParentId(g.parentId);
+      if (normParent && !validIds.has(normParent)) return false;
       if (g.type === 'boolean' && g.refs.some((r) => !validIds.has(r))) return false;
       return true;
     });
@@ -1450,5 +2214,10 @@ export function parseGatingMl(xml: string): GatingMlDocument {
     }
   }
 
-  return { gates: pruned, transforms };
+  return {
+    gates: pruned,
+    transforms,
+    ...(spilloverMatrices.length > 0 ? { spilloverMatrices } : {}),
+    ...(Object.keys(ratioTransforms).length > 0 ? { ratioTransforms } : {}),
+  };
 }

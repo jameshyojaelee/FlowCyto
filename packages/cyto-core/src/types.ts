@@ -63,18 +63,25 @@ export type TransformSpec =
       type: 'linear';
       min?: number;
       max?: number;
+      gain?: number;
+      boundMin?: number;
+      boundMax?: number;
     }
   | {
       type: 'log10';
       minDecade?: number;
       maxDecade?: number;
       floor?: number;
+      boundMin?: number;
+      boundMax?: number;
     }
   | {
       type: 'arcsinh';
       cofactor: number;
       min?: number;
       max?: number;
+      boundMin?: number;
+      boundMax?: number;
     }
   | {
       type: 'logicle';
@@ -86,6 +93,8 @@ export type TransformSpec =
       M: number;
       /** Additional negative decades (default 0) */
       A: number;
+      boundMin?: number;
+      boundMax?: number;
     };
 
 export interface AxisTick {
@@ -108,6 +117,24 @@ export interface BaseGateNode {
   coordinateSpace?: GateCoordinateSpace;
   xTransform?: TransformSpec;
   yTransform?: TransformSpec;
+  complement?: boolean;
+  halfOpenMax?: boolean;
+  compensationRef?: string;
+  extraDimensions?: Array<{
+    channel: string;
+    min?: number;
+    max?: number;
+    transform?: TransformSpec;
+    boundMin?: number;
+    boundMax?: number;
+  }>;
+  ndEllipsoid?: {
+    channels: string[];
+    mean: number[];
+    covariance: number[][];
+    distanceSquare: number;
+    transforms?: Array<TransformSpec | undefined>;
+  };
   metadata?: {
     confidence?: number;
     rationale?: string;
@@ -444,4 +471,5 @@ export interface FlowCytoWorkspace {
   layouts: WorkspacePlotSpec[];
   transforms: Record<string, TransformSpec>;
   provenance: ProvenanceEntry[];
+  sampleGates?: Record<string, GateNode[]>;
 }

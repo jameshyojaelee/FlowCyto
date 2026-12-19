@@ -5,25 +5,129 @@ import type {
   GateNode,
   SpilloverMatrixData,
 } from '../types.js';
-import { parseGatingMl } from './gatingml.js';
-import { parseWsp } from './wsp.js';
+import { parseGatingMl, parseSpectrumMatrixNode } from './gatingml.js';
+import { parseFlowJoV9CompensationMatrixNode, parseWsp } from './wsp.js';
 import { isXitBytes, parseXit } from './xit.js';
 import { escapeXml, findChildren, findDescendants, getAttr, parseXml } from './xml.js';
 
 export type MatrixFormat = 'csv' | 'tsv' | 'mtx' | 'flowjo-xml' | 'cytobank-csv' | 'omiq-csv';
 
+const MATRIX_COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Comp_|Unmixed-)/i;
+
+function normalizeChannelKey(name: string): string {
+  return name.trim().replace(MATRIX_COMP_PREFIX_RE, '').toLowerCase();
+}
+
+function splitDelimitedLine(line: string, sep: string): string[] {
+  if (sep === ' ') {
+    // Space-delimited (e.g. R write.table) respecting double quotes
+    const out: string[] = [];
+    let i = 0;
+    const len = line.length;
+    while (i < len) {
+      while (i < len && /\s/.test(line[i])) i++;
+      if (i >= len) break;
+      if (line[i] === '"') {
+        i++;
+        let field = '';
+        while (i < len) {
+          if (line[i] === '"' && line[i + 1] === '"') {
+            field += '"';
+            i += 2;
+          } else if (line[i] === '"') {
+            i++;
+            break;
+          } else {
+            field += line[i++];
+          }
+        }
+        out.push(field.trim());
+      } else {
+        const start = i;
+        while (i < len && !/\s/.test(line[i])) i++;
+        out.push(line.slice(start, i).trim());
+      }
+    }
+    return out;
+  }
+
+  // RFC 4180 quote-aware splitting for ',', ';', '\t'
+  const out: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"' && field.trim().length === 0) {
+      inQuotes = true;
+      field = '';
+    } else if (ch === sep) {
+      out.push(field.trim());
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  out.push(field.trim());
+  return out;
+}
+
+function detectDelimiter(lines: readonly string[], format?: MatrixFormat): string {
+  if (format === 'tsv') return '\t';
+  const sample = lines.slice(0, 3).join('\n');
+  // Respect explicit TSV content even if format was unspecified
+  if (!format && sample.includes('\t') && !sample.includes(',')) return '\t';
+  const first = lines[0] ?? '';
+  const second = lines[1] ?? '';
+  const hasOutsideQuote = (s: string, ch: string): boolean => {
+    let inQ = false;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '"') inQ = !inQ;
+      else if (!inQ && s[i] === ch) return true;
+    }
+    return false;
+  };
+  if (hasOutsideQuote(first, ',') || hasOutsideQuote(second, ',')) return ',';
+  if (hasOutsideQuote(first, '\t') || hasOutsideQuote(second, '\t')) return '\t';
+  if (hasOutsideQuote(first, ';') || hasOutsideQuote(second, ';')) return ';';
+  if (/\s+/.test(first.trim()) && splitDelimitedLine(first, ' ').length >= 2) return ' ';
+  return ',';
+}
+
+function quoteCsvCell(cell: string, sep: string): string {
+  if (cell.includes(sep) || cell.includes('"') || cell.includes('\n') || cell.includes('\r')) {
+    return `"${cell.replaceAll('"', '""')}"`;
+  }
+  return cell;
+}
+
+function formatMatrixNumber(v: number): string {
+  if (!Number.isFinite(v)) return '0';
+  if (Object.is(v, -0)) return '0';
+  return String(v);
+}
+
 /**
- * Parse a compensation / spillover matrix from CSV, TSV, FlowJo `.mtx`, FlowJo XML,
- * Cytobank CSV, or OMIQ CSV text.
+ * Parse a compensation / spillover matrix from CSV, TSV, FlowJo `.mtx`, FlowJo v10/v9 XML,
+ * Gating-ML 2.0 `<spectrumMatrix>`, Cytobank CSV, or OMIQ CSV text.
  */
 export function parseCompensationMatrixText(
   content: string,
   format?: MatrixFormat,
 ): SpilloverMatrixData {
   const trimmed = content.trim();
+  const isXmlContent = trimmed.startsWith('<');
   const detected: MatrixFormat =
     format ??
-    (trimmed.startsWith('<')
+    (isXmlContent
       ? 'flowjo-xml'
       : trimmed.includes('<') && trimmed.includes('>') && !trimmed.includes(',')
         ? 'mtx'
@@ -31,42 +135,71 @@ export function parseCompensationMatrixText(
           ? 'tsv'
           : 'csv');
 
-  if (detected === 'flowjo-xml') {
+  // Support FlowJo v10 XML `.mtx`, FlowJo XML `<spilloverMatrix>`, Gating-ML 2.0 `<spectrumMatrix>`, and FlowJo v9 `<CompensationMatrix>`
+  if (detected === 'flowjo-xml' || (detected === 'mtx' && isXmlContent)) {
     const doc = parseXml(trimmed);
-    const matNodes =
-      doc.localName === 'spilloverMatrix'
+    const rootLower = doc.localName.toLowerCase();
+    if (rootLower === 'bdfacs') {
+      throw new Error('BD FACSDiva XML (<bdfacs>) is not a compensation matrix file');
+    }
+    if (rootLower === 'winlist') {
+      throw new Error('WinList XML (<WinList>) is not a compensation matrix file');
+    }
+
+    const spillNodes =
+      rootLower === 'spillovermatrix'
         ? [doc]
         : findDescendants(doc, 'spilloverMatrix');
-    if (matNodes.length === 0) {
-      throw new Error('No <spilloverMatrix> element found in FlowJo XML');
-    }
-    const rows = findChildren(matNodes[0], 'spillover');
-    if (rows.length === 0) {
-      throw new Error('Invalid FlowJo XML compensation matrix: no <spillover> rows found');
-    }
-    const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
-    const idx = new Map(channels.map((c, i) => [c, i]));
-    const n = channels.length;
-    const matrix: number[][] = Array.from({ length: n }, (_, r) =>
-      Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
-    );
-    rows.forEach((row, r) => {
-      for (const coeff of findChildren(row, 'coefficient')) {
-        const p = getAttr(coeff, 'parameter') ?? '';
-        const v = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
-        const c = idx.get(p);
-        if (c !== undefined && Number.isFinite(v)) matrix[r][c] = v;
+    if (spillNodes.length > 0) {
+      const rows = findChildren(spillNodes[0], 'spillover');
+      if (rows.length === 0) {
+        throw new Error('Invalid FlowJo XML compensation matrix: no <spillover> rows found');
       }
-    });
-    return { channels, matrix, sourceKeyword: 'imported' };
+      const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
+      const idx = new Map(channels.map((c, i) => [c, i]));
+      const n = channels.length;
+      const matrix: number[][] = Array.from({ length: n }, (_, r) =>
+        Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
+      );
+      rows.forEach((row, r) => {
+        for (const coeff of findChildren(row, 'coefficient')) {
+          const p = getAttr(coeff, 'parameter') ?? '';
+          const v = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
+          const c = idx.get(p);
+          if (c !== undefined && Number.isFinite(v)) matrix[r][c] = v;
+        }
+      });
+      return { channels, matrix, sourceKeyword: 'imported' };
+    }
+
+    const spectrumNodes =
+      rootLower === 'spectrummatrix'
+        ? [doc]
+        : findDescendants(doc, 'spectrumMatrix');
+    if (spectrumNodes.length > 0) {
+      const parsed = parseSpectrumMatrixNode(spectrumNodes[0]);
+      if (parsed) return parsed.spillover;
+    }
+
+    const v9Nodes =
+      rootLower === 'compensationmatrix'
+        ? [doc]
+        : findDescendants(doc, 'CompensationMatrix');
+    if (v9Nodes.length > 0) {
+      const parsed = parseFlowJoV9CompensationMatrixNode(v9Nodes[0]);
+      if (parsed) return parsed.spillover;
+    }
+
+    throw new Error(
+      `No <spilloverMatrix>, <spectrumMatrix>, or <CompensationMatrix> element found in XML (root: <${doc.localName}>)`,
+    );
   }
 
+  // Normalize CRLF, LF, and classic Mac CR-only (\r) line endings (used by RGLab/flowCore legacy .mtx).
   // Preserve leading/trailing tabs (critical for labeled TSV with an empty top-left corner cell `\tFITC-A\tPE-A`).
-  // Also preserve a `#`-prefixed CSV/TSV header line (used by FlowKit / R exports like `# FITC-A,PE-A,...`)
-  // when stripping `#` yields channel labels matching the numeric matrix rows below.
+  // Also preserve a `#`-prefixed CSV/TSV header line (used by FlowKit / R exports like `# FITC-A,PE-A,...`).
   const allNonEmpty = content
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\r$/, ''))
+    .split(/\r\n|\r|\n/)
     .filter((l) => l.trim().length > 0);
   const rawLines: string[] = [];
   for (let i = 0; i < allNonEmpty.length; i++) {
@@ -74,11 +207,8 @@ export function parseCompensationMatrixText(
     if (line.trim().startsWith('#')) {
       if (rawLines.length === 0) {
         const stripped = line.replace(/^\s*#+\s*/, '');
-        const sepHint = detected === 'tsv' ? '\t' : ',';
-        const cells = stripped
-          .split(sepHint)
-          .map((c) => c.trim())
-          .filter((c) => c.length > 0);
+        const sepHint = detected === 'tsv' ? '\t' : stripped.includes(';') && !stripped.includes(',') ? ';' : ',';
+        const cells = splitDelimitedLine(stripped, sepHint).filter((c) => c.length > 0);
         const nonNumericHeader =
           cells.length >= 2 && cells.some((c) => !Number.isFinite(Number.parseFloat(c)));
         if (nonNumericHeader) {
@@ -96,7 +226,7 @@ export function parseCompensationMatrixText(
 
   // FlowJo legacy `.mtx` format:
   // Line 1: matrix name
-  // Line 2: <delimiter> (e.g. "<>" or tab)
+  // Line 2: <delimiter> (e.g. "<>" or "<\t>")
   // Line 3: channel names separated by delimiter
   // Lines 4..: numeric rows
   if (detected === 'mtx' || (rawLines.length >= 4 && /^<.*>$/.test(rawLines[1].trim()))) {
@@ -106,8 +236,9 @@ export function parseCompensationMatrixText(
         `Invalid .mtx compensation matrix: expected at least 4 lines (name, delimiter, channels, rows), got ${lines.length}`,
       );
     }
-    const delim = lines[1].replace(/^</, '').replace(/>$/, '') || '\t';
-    const channels = lines[2]
+    const rawDelimMatch = /^<(.*)>$/.exec(rawLines[1].trim());
+    const delim = rawDelimMatch && rawDelimMatch[1].length > 0 ? rawDelimMatch[1] : '\t';
+    const channels = rawLines[2]
       .split(delim)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
@@ -117,35 +248,55 @@ export function parseCompensationMatrixText(
     }
     const matrix: number[][] = [];
     for (let r = 0; r < n; r++) {
-      const rowStr = lines[3 + r] ?? '';
+      const rowStr = rawLines[3 + r] ?? '';
       const vals = rowStr
         .split(delim)
-        .map((s) => Number.parseFloat(s.trim()))
+        .map((s) => {
+          const t = s.trim();
+          const isPct = t.endsWith('%');
+          const v = Number.parseFloat(isPct ? t.slice(0, -1) : t);
+          return Number.isFinite(v) ? (isPct ? v / 100 : v) : NaN;
+        })
         .filter((v) => Number.isFinite(v));
       if (vals.length < n) {
         throw new Error(`Invalid .mtx row ${r}: expected ${n} numbers, got ${vals.length}`);
       }
       matrix.push(vals.slice(0, n));
     }
+    const diagAvg = matrix.reduce((acc, row, i) => acc + (row[i] ?? 0), 0) / n;
+    if (diagAvg > 50 && diagAvg <= 105) {
+      for (let r = 0; r < n; r++) {
+        for (let c = 0; c < n; c++) {
+          matrix[r][c] = matrix[r][c] / 100;
+        }
+      }
+    }
     return { channels, matrix, sourceKeyword: 'imported' };
   }
 
-  // CSV / TSV / Cytobank CSV / OMIQ CSV
-  if (rawLines.length < 2) {
+  // Skip leading metadata lines (e.g. FCS Express "Compensation Matrix: ...") when line 0 has 1 cell and line 1 has >= 2
+  const sep = detectDelimiter(rawLines, format);
+  let startIdx = 0;
+  while (
+    startIdx + 2 < rawLines.length &&
+    splitDelimitedLine(rawLines[startIdx], sep).filter(Boolean).length <= 1 &&
+    splitDelimitedLine(rawLines[startIdx + 1], sep).length >= 2
+  ) {
+    startIdx++;
+  }
+  const tableLines = rawLines.slice(startIdx);
+
+  // CSV / TSV / Space-delimited / Semicolon-delimited / Cytobank CSV / OMIQ CSV
+  if (tableLines.length < 2) {
     throw new Error('Invalid compensation matrix: expected header and at least one data row');
   }
-  const sep = detected === 'tsv' ? '\t' : ',';
-  const splitLine = (line: string): string[] =>
-    line
-      .split(sep)
-      .map((c) => c.trim().replace(/^"(.*)"$/, '$1'));
 
-  const header = splitLine(rawLines[0]);
+  const header = splitDelimitedLine(tableLines[0], sep);
   // Check if first column is row labels (e.g., Cytobank / OMIQ / labeled CSV / R write.table)
-  const firstRow = splitLine(rawLines[1] ?? '');
+  const firstRow = splitDelimitedLine(tableLines[1] ?? '', sep);
   const hasRowLabels =
     header[0] === '' ||
-    /^(channel|fluorophore|detector|parameter|name|spillover)/i.test(header[0]) ||
+    /^(channel|fluorophore|detector|parameter|name|spillover|matrix)/i.test(header[0]) ||
     !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
 
   let channels: string[];
@@ -167,35 +318,79 @@ export function parseCompensationMatrixText(
   if (n === 0) {
     throw new Error('Empty compensation matrix header');
   }
-  const dataRowCount = rawLines.length - 1;
+  const dataRowCount = tableLines.length - 1;
   if (dataRowCount < n) {
     throw new Error(
       `Invalid compensation matrix: header specifies ${n} channels, but only ${dataRowCount} data rows found`,
     );
   }
 
-  const matrix: number[][] = [];
+  const parsedRows: Array<{ label: string; values: number[] }> = [];
   for (let r = 0; r < n; r++) {
-    const cells = splitLine(rawLines[1 + r] ?? '');
+    const cells = splitDelimitedLine(tableLines[1 + r] ?? '', sep);
+    const rowLabel = hasRowLabels ? (cells[0] ?? '').trim() : '';
     const numCells = hasRowLabels ? cells.slice(1) : cells;
     if (numCells.length < n) {
       throw new Error(`Compensation matrix row ${r} has ${numCells.length} entries, expected ${n}`);
     }
-    const row = numCells.slice(0, n).map((s) => {
-      const isPct = s.endsWith('%');
-      const v = Number.parseFloat(isPct ? s.slice(0, -1) : s);
-      if (!Number.isFinite(v)) return 0;
+    const row = numCells.slice(0, n).map((s, cIdx) => {
+      const t = s.trim();
+      if (t === '' || t === '-') {
+        // Common blank/'-' placeholder in exported tables
+        return r === cIdx ? 1 : 0;
+      }
+      const isPct = t.endsWith('%');
+      const v = Number.parseFloat(isPct ? t.slice(0, -1) : t);
+      if (!Number.isFinite(v)) {
+        throw new Error(`Invalid non-numeric compensation matrix entry "${s}" at row ${r}, col ${cIdx}`);
+      }
       return isPct ? v / 100 : v;
     });
-    matrix.push(row);
+    parsedRows.push({ label: rowLabel, values: row });
+  }
+
+  // Align rows by row label when row headers are present so reordered rows NEVER corrupt the matrix!
+  let matrix: number[][] = parsedRows.map((p) => p.values);
+  if (hasRowLabels) {
+    const exactCol = new Map<string, number>();
+    const lowerCol = new Map<string, number>();
+    const normCol = new Map<string, number>();
+    channels.forEach((ch, idx) => {
+      exactCol.set(ch.trim(), idx);
+      lowerCol.set(ch.trim().toLowerCase(), idx);
+      normCol.set(normalizeChannelKey(ch), idx);
+    });
+    const mappedIndices: number[] = [];
+    const seenTargets = new Set<number>();
+    let allMapped = true;
+    for (const pr of parsedRows) {
+      const target =
+        exactCol.get(pr.label) ??
+        lowerCol.get(pr.label.toLowerCase()) ??
+        normCol.get(normalizeChannelKey(pr.label));
+      if (target === undefined || seenTargets.has(target)) {
+        allMapped = false;
+        break;
+      }
+      seenTargets.add(target);
+      mappedIndices.push(target);
+    }
+    if (allMapped && mappedIndices.length === n) {
+      const aligned: number[][] = Array.from({ length: n });
+      for (let r = 0; r < n; r++) {
+        aligned[mappedIndices[r]] = parsedRows[r].values;
+      }
+      matrix = aligned;
+    }
   }
 
   // Detect percentage-scaled matrices (e.g., Cytobank exports 100 on diagonal instead of 1.0)
+  // Preserve full Float64 precision (no toFixed(6) truncation!)
   const diagAvg = matrix.reduce((acc, row, i) => acc + (row[i] ?? 0), 0) / n;
   if (diagAvg > 50 && diagAvg <= 105) {
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
-        matrix[r][c] = Number((matrix[r][c] / 100).toFixed(6));
+        matrix[r][c] = matrix[r][c] / 100;
       }
     }
   }
@@ -205,19 +400,19 @@ export function parseCompensationMatrixText(
 
 /**
  * Serialize a spillover matrix to CSV, TSV, FlowJo `.mtx`, FlowJo XML, Cytobank CSV, or OMIQ CSV.
+ * Preserves full floating-point precision and RFC 4180 quoting for channel names containing delimiters.
  */
 export function writeCompensationMatrixText(
   spill: SpilloverMatrixData,
   format: MatrixFormat = 'csv',
   name = 'FlowCyto_Compensation',
 ): string {
-  const n = spill.channels.length;
   if (format === 'flowjo-xml') {
     const rows = spill.channels.map((ch, r) => {
       const coeffs = spill.channels
         .map(
           (det, c) =>
-            `    <transforms:coefficient data-type:parameter="${escapeXml(det)}" transforms:value="${spill.matrix[r][c]}"/>`,
+            `    <transforms:coefficient data-type:parameter="${escapeXml(det)}" transforms:value="${formatMatrixNumber(spill.matrix[r][c])}"/>`,
         )
         .join('\n');
       return `  <transforms:spillover data-type:parameter="${escapeXml(ch)}">\n${coeffs}\n  </transforms:spillover>`;
@@ -231,16 +426,18 @@ ${rows.join('\n')}
 
   if (format === 'mtx') {
     const header = [name, '<\t>', spill.channels.join('\t')];
-    const body = spill.matrix.map((row) => row.map((v) => v.toFixed(6)).join('\t'));
+    const body = spill.matrix.map((row) => row.map((v) => formatMatrixNumber(v)).join('\t'));
     return [...header, ...body].join('\n') + '\n';
   }
 
   const sep = format === 'tsv' ? '\t' : ',';
   const scale = format === 'cytobank-csv' ? 100 : 1;
-  const header = ['Channel', ...spill.channels].join(sep);
+  const header = ['Channel', ...spill.channels.map((c) => quoteCsvCell(c, sep))].join(sep);
   const rows = spill.channels.map((ch, r) => {
-    const vals = spill.matrix[r].map((v) => (v * scale).toFixed(scale === 100 ? 3 : 6));
-    return [ch, ...vals].join(sep);
+    const vals = spill.matrix[r].map((v) =>
+      formatMatrixNumber(scale === 1 ? v : Number((v * scale).toPrecision(15))),
+    );
+    return [quoteCsvCell(ch, sep), ...vals].join(sep);
   });
   return [header, ...rows].join('\n') + '\n';
 }
@@ -276,18 +473,32 @@ export function migrateWorkspace(options: {
   let sourceType: MigrationSourceType = options.sourceType ?? 'wsp';
   if (!options.sourceType) {
     const lower = fileName.toLowerCase();
+    const isXml = trimmed.startsWith('<');
     if (lower.endsWith('.xit') || lower.endsWith('.xitm') || lower.endsWith('.xitc') || (contentBytes && isXitBytes(contentBytes))) {
       sourceType = 'xit';
+    } else if (lower.endsWith('.wlx') || (isXml && /<WinList[\s>]/i.test(trimmed))) {
+      throw new Error(
+        `Unsupported workspace format: WinList XML ("${fileName}") is not a FlowJo/Gating-ML workspace or compensation matrix.`,
+      );
+    } else if (isXml && /<bdfacs[\s>]/i.test(trimmed)) {
+      throw new Error(
+        `Unsupported workspace format: BD FACSDiva XML ("${fileName}") is not a FlowJo/Gating-ML workspace or compensation matrix.`,
+      );
     } else if (lower.endsWith('.wsp') || trimmed.includes('<Workspace')) {
       sourceType = 'wsp';
     } else if (trimmed.includes('Gating-ML')) {
       sourceType = 'gatingml';
+    } else if (lower.endsWith('.fey') || trimmed.includes('<FCSExpress')) {
+      sourceType = 'fcs-express';
+    } else if (isXml) {
+      // XML compensation matrices (e.g. cytobank_spillover.xml, FlowJo .mtx XML) must not be overridden by filename heuristics
+      sourceType = 'matrix';
+    } else if (lower.endsWith('.tsv') || (content.includes('\t') && !content.includes(','))) {
+      sourceType = 'matrix';
     } else if (lower.includes('cytobank')) {
       sourceType = 'cytobank';
     } else if (lower.includes('omiq')) {
       sourceType = 'omiq';
-    } else if (lower.endsWith('.fey') || trimmed.includes('<FCSExpress')) {
-      sourceType = 'fcs-express';
     } else {
       sourceType = 'matrix';
     }
@@ -381,8 +592,26 @@ export function migrateWorkspace(options: {
       warnings.push(...wsp.warnings);
     }
 
+    const gateStructuralSignature = (gates: readonly GateNode[]): string => {
+      const idToName = new Map(gates.map((g) => [g.id, g.name]));
+      return JSON.stringify(
+        gates.map((g) => {
+          const { id: _id, parentId, ...rest } = g;
+          const parentKey = parentId ? (idToName.get(parentId) ?? parentId) : null;
+          if (rest.type === 'boolean') {
+            return {
+              ...rest,
+              parentKey,
+              refs: rest.refs.map((r) => idToName.get(r) ?? r),
+            };
+          }
+          return { ...rest, parentKey };
+        }),
+      );
+    };
+
     const perSampleMap: Record<string, GateNode[]> = {};
-    const primarySig = JSON.stringify(wsp.gates);
+    const primarySig = gateStructuralSignature(wsp.gates);
     let overrideSamples = 0;
 
     for (const s of wsp.samples) {
@@ -396,17 +625,18 @@ export function migrateWorkspace(options: {
       });
       if (s.gates.length > 0) {
         perSampleMap[s.sampleId] = s.gates;
-        if (JSON.stringify(s.gates) !== primarySig) {
+        if (gateStructuralSignature(s.gates) !== primarySig) {
           overrideSamples++;
         }
       }
     }
     if (Object.keys(perSampleMap).length > 0) {
       sampleGates = perSampleMap;
+      workspace.sampleGates = perSampleMap;
     }
     if (overrideSamples > 0) {
       warnings.push(
-        `${overrideSamples} sample(s) contain sample-specific gate overrides differing from the primary workspace hierarchy; preserved in MigrationReport.sampleGates.`,
+        `${overrideSamples} sample(s) contain sample-specific gate overrides differing from the primary workspace hierarchy; preserved in workspace.sampleGates and MigrationReport.sampleGates.`,
       );
     }
     for (const m of wsp.spilloverMatrices) {
@@ -417,6 +647,11 @@ export function migrateWorkspace(options: {
       const gml = parseGatingMl(trimmed);
       workspace.gates = gml.gates;
       workspace.transforms = gml.transforms;
+      if (gml.spilloverMatrices) {
+        for (const m of gml.spilloverMatrices) {
+          workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+        }
+      }
     } else {
       // Basic FCS Express XML gate extraction fallback
       const doc = parseXml(trimmed);
@@ -442,12 +677,17 @@ export function migrateWorkspace(options: {
       }
     }
   } else {
-    const fmt: MatrixFormat =
-      sourceType === 'cytobank'
-        ? 'cytobank-csv'
-        : sourceType === 'omiq'
-          ? 'omiq-csv'
-          : undefined!;
+    const isTsvContent =
+      fileName.toLowerCase().endsWith('.tsv') || (content.includes('\t') && !content.includes(','));
+    const fmt: MatrixFormat | undefined = trimmed.startsWith('<')
+      ? undefined
+      : isTsvContent
+        ? 'tsv'
+        : sourceType === 'cytobank'
+          ? 'cytobank-csv'
+          : sourceType === 'omiq'
+            ? 'omiq-csv'
+            : undefined;
     const spill = parseCompensationMatrixText(trimmed, fmt);
     workspace.compensationMatrices.push(
       toCompEntry('migrated_comp_1', `${fileName} Matrix`, spill),

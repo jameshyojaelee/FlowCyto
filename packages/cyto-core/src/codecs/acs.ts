@@ -664,9 +664,20 @@ function escapeXmlAttr(s: string): string {
     .replaceAll('"', '&quot;');
 }
 
-function inferMimeType(fileName: string): string {
+function isMacOsMetadataPath(path: string): boolean {
+  const base = path.split('/').pop() ?? path;
+  return /(?:^|\/)__MACOSX\//i.test(path) || base === '.DS_Store' || base.startsWith('._');
+}
+
+function inferMimeType(fileName: string, data?: Uint8Array): string {
   const lower = fileName.toLowerCase();
-  if (lower.endsWith('.fcs') || lower.endsWith('.lmd')) return 'application/vnd.isac.fcs';
+  if (lower.endsWith('.fcs') || lower.endsWith('.lmd') || (data && isFcsBytes(data))) {
+    return 'application/vnd.isac.fcs';
+  }
+  if (lower.endsWith('.xml') && data) {
+    const head = textDecoder.decode(data.subarray(0, Math.min(data.length, 512)));
+    if (head.includes('Gating-ML')) return 'application/vnd.isac.gating-ml+xml';
+  }
   if (lower.endsWith('.wsp') || lower.endsWith('.xml')) return 'application/xml';
   if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.csv')) return 'text/csv';
@@ -678,10 +689,10 @@ function inferMimeType(fileName: string): string {
 export function buildAcsTocXml(entries: readonly AcsTocFileEntry[]): string {
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<toc:TOC xmlns:toc="http://www.isac-net.org/std/ACS/1.0/toc/" version="1.0">',
+    '<toc:TOC xmlns:toc="http://www.isac-net.org/std/ACS/1.0/toc/">',
   ];
   for (const e of entries) {
-    const uri = /^file:\/\/\//i.test(e.uri)
+    const uri = /^(?:file:\/\/\/|https?:\/\/|urn:)/i.test(e.uri)
       ? e.uri
       : `file:///${e.uri
           .replace(/^\/+/, '')
@@ -709,7 +720,14 @@ export function buildAcsTocXml(entries: readonly AcsTocFileEntry[]): string {
   return lines.join('\n') + '\n';
 }
 
-export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
+export interface ParseAcsTocOptions {
+  allowExternalUris?: boolean;
+}
+
+export function parseAcsTocXml(
+  xml: string,
+  options: ParseAcsTocOptions = {},
+): AcsTocFileEntry[] {
   const root = parseXml(xml);
   const fileNodes =
     root.localName.toLowerCase() === 'file' ? [root] : findDescendants(root, 'file');
@@ -718,7 +736,8 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
   for (const fileNode of fileNodes) {
     const rawUri = getAttr(fileNode, 'URI');
     if (!rawUri) continue;
-    const mimeType = getAttr(fileNode, 'mimeType') ?? 'application/octet-stream';
+    const rawMime = getAttr(fileNode, 'mimeType');
+    const mimeType = rawMime ?? 'application/octet-stream';
     const description = getAttr(fileNode, 'description');
 
     const associations: Array<{ with: string; relationship: string }> = [];
@@ -731,7 +750,36 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
     }
 
     const trimmedUri = rawUri.trim();
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedUri) && !/^file:\/\/\//i.test(trimmedUri)) {
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmedUri);
+    if (schemeMatch && !/^file:\/\/\//i.test(trimmedUri)) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme === 'urn') {
+        entries.push({
+          uri: trimmedUri,
+          mimeType,
+          description,
+          associations: associations.length > 0 ? associations : undefined,
+        });
+        continue;
+      }
+      if (scheme === 'http' || scheme === 'https') {
+        const isRemoteDataFile =
+          mimeType.toLowerCase() === 'application/vnd.isac.fcs' ||
+          /\.(?:fcs|lmd|wsp|xit)(?:[?#].*)?$/i.test(trimmedUri);
+        const permitted =
+          options.allowExternalUris === true ||
+          (options.allowExternalUris !== false && !isRemoteDataFile);
+        if (!permitted) {
+          throw new Error(`Unsupported or unsafe ACS TOC URI scheme: "${trimmedUri}"`);
+        }
+        entries.push({
+          uri: trimmedUri,
+          mimeType,
+          description,
+          associations: associations.length > 0 ? associations : undefined,
+        });
+        continue;
+      }
       throw new Error(`Unsupported or unsafe ACS TOC URI scheme: "${trimmedUri}"`);
     }
     const strippedUri = trimmedUri.replace(/^file:\/\/\//i, '');
@@ -739,7 +787,8 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
     try {
       decodedUri = decodeURIComponent(strippedUri);
     } catch {
-      throw new Error(`Malformed percent-encoding in ACS TOC URI: "${trimmedUri}"`);
+      // FlowJo ToC.xml writes unencoded filenames that may contain literal '%' (e.g. "100%_stained.fcs")
+      decodedUri = strippedUri;
     }
     const { normalized: safeUri } = normalizeZipEntryName(decodedUri);
 
@@ -755,34 +804,72 @@ export function parseAcsTocXml(xml: string): AcsTocFileEntry[] {
 
 const ACS_TOC_REGEX = /^toc(\d*)\.xml$/i;
 
+export interface WriteAcsOptions {
+  associations?: Record<string, Array<{ with: string; relationship: string }>>;
+  mimeTypes?: Record<string, string>;
+  tocEntries?: readonly AcsTocFileEntry[];
+}
+
 /**
  * Create an ISAC Archival Cytometry Standard (`.acs`) binary archive (ISAC ACS 1.0 `TOC1.xml`).
  */
 export function writeAcs(
   files: Record<string, Uint8Array>,
   descriptions?: Record<string, string>,
+  options?: WriteAcsOptions,
 ): Uint8Array {
   const tocEntries: AcsTocFileEntry[] = [];
   const zipEntries: ZipEntry[] = [];
   const seenNames = new Set<string>();
+  const existingTocByUri = new Map<string, AcsTocFileEntry>();
+  if (options?.tocEntries) {
+    for (const te of options.tocEntries) {
+      existingTocByUri.set(te.uri.replace(/^file:\/\/\//i, ''), te);
+    }
+  }
 
   for (const [name, data] of Object.entries(files)) {
     if (ACS_TOC_REGEX.test(name)) continue;
     const { normalized: safeName, isDirectory } = normalizeZipEntryName(name);
-    if (isDirectory || ACS_TOC_REGEX.test(safeName)) continue;
+    if (isDirectory || ACS_TOC_REGEX.test(safeName) || isMacOsMetadataPath(safeName)) continue;
     if (seenNames.has(safeName)) {
       throw new Error(`Duplicate ACS entry "${name}" (normalized to "${safeName}")`);
     }
     seenNames.add(safeName);
+    const prevEntry = existingTocByUri.get(safeName) ?? existingTocByUri.get(name);
+    const explicitMime =
+      options?.mimeTypes && Object.prototype.hasOwnProperty.call(options.mimeTypes, name)
+        ? options.mimeTypes[name]
+        : options?.mimeTypes && Object.prototype.hasOwnProperty.call(options.mimeTypes, safeName)
+          ? options.mimeTypes[safeName]
+          : prevEntry?.mimeType;
+    const explicitDesc =
+      descriptions && Object.prototype.hasOwnProperty.call(descriptions, name)
+        ? descriptions[name]
+        : prevEntry?.description;
+    const explicitAssocs =
+      options?.associations && Object.prototype.hasOwnProperty.call(options.associations, name)
+        ? options.associations[name]
+        : options?.associations && Object.prototype.hasOwnProperty.call(options.associations, safeName)
+          ? options.associations[safeName]
+          : prevEntry?.associations;
     tocEntries.push({
       uri: safeName,
-      mimeType: inferMimeType(safeName),
-      description:
-        descriptions && Object.prototype.hasOwnProperty.call(descriptions, name)
-          ? descriptions[name]
-          : undefined,
+      mimeType: explicitMime ?? inferMimeType(safeName, data),
+      description: explicitDesc,
+      associations: explicitAssocs && explicitAssocs.length > 0 ? explicitAssocs : undefined,
     });
     zipEntries.push({ name: safeName, data });
+  }
+
+  // Also preserve external URI entries (http/https/urn) passed via options.tocEntries
+  if (options?.tocEntries) {
+    for (const te of options.tocEntries) {
+      if (/^(?:https?:\/\/|urn:)/i.test(te.uri) && !seenNames.has(te.uri)) {
+        seenNames.add(te.uri);
+        tocEntries.push(te);
+      }
+    }
   }
 
   const tocXml = buildAcsTocXml(tocEntries);
@@ -858,8 +945,7 @@ export function listAcsFcsKeys(archive: AcsArchive): string[] {
   }
   const keys: string[] = [];
   for (const [k, content] of Object.entries(archive.files)) {
-    const base = k.split('/').pop() ?? k;
-    if (k.startsWith('__MACOSX/') || base.startsWith('._') || base === '.DS_Store') continue;
+    if (isMacOsMetadataPath(k)) continue;
     if (
       /\.fcs$/i.test(k) ||
       tocFcsPaths.has(k) ||

@@ -142,11 +142,12 @@ function renderPopulationTree(
 ): string {
   const children = gates.filter((g) => {
     if (visited.has(g.id)) return false;
+    const normParent = !g.parentId || g.parentId === 'root' ? null : g.parentId;
     if (parentId === null) {
       // Include root gates AND orphan gates whose parentId does not exist in `gates`
-      return g.parentId === null || !knownIds.has(g.parentId);
+      return normParent === null || !knownIds.has(normParent);
     }
-    return g.parentId === parentId;
+    return normParent === parentId;
   });
   if (children.length === 0) return '';
   const blocks = children.map((g) => {
@@ -219,6 +220,51 @@ ${sampleBlocks.join('\n')}
   </SampleList>
 </Workspace>
 `;
+}
+
+/**
+ * Parse a FlowJo v9 <CompensationMatrix> element (<Channel name="..."><ChannelValue name="..." value="..."/>).
+ */
+export function parseFlowJoV9CompensationMatrixNode(node: XmlNode): {
+  id: string;
+  name: string;
+  spillover: SpilloverMatrixData;
+} | undefined {
+  const name = getAttr(node, 'name') ?? getAttr(node, 'id') ?? 'fj9_comp';
+  const id = getAttr(node, 'id') ?? name;
+  const channelNodes = findChildren(node, 'Channel');
+  if (channelNodes.length === 0) return undefined;
+
+  const channels: string[] = [];
+  for (const chNode of channelNodes) {
+    const chName = (getAttr(chNode, 'name') ?? '').trim();
+    if (chName) channels.push(chName);
+  }
+  if (channels.length === 0) return undefined;
+
+  const colIndex = new Map(channels.map((c, i) => [c, i]));
+  const n = channels.length;
+  const matrix: number[][] = Array.from({ length: n }, (_, r) =>
+    Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
+  );
+
+  channelNodes.forEach((chNode, rIdx) => {
+    if (rIdx >= n) return;
+    for (const valNode of findChildren(chNode, 'ChannelValue')) {
+      const target = (getAttr(valNode, 'name') ?? '').trim();
+      const rawVal = Number.parseFloat(getAttr(valNode, 'value') ?? '0');
+      const cIdx = colIndex.get(target);
+      if (cIdx !== undefined && Number.isFinite(rawVal)) {
+        matrix[rIdx][cIdx] = rawVal;
+      }
+    }
+  });
+
+  return {
+    id,
+    name,
+    spillover: { channels, matrix, sourceKeyword: 'imported' },
+  };
 }
 
 function parseSpilloverMatrixNode(node: XmlNode): {
@@ -315,10 +361,14 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
       }
       const rawMax = Number.parseFloat(getAttr(child, 'maxRange') ?? getAttr(child, 'T') ?? '262144');
       const max = Number.isFinite(rawMax) && rawMax > min ? rawMax : Math.max(min + 1, 262144);
+      const gainAttr = getAttr(child, 'gain');
+      const parsedGain = gainAttr !== undefined ? Number.parseFloat(gainAttr) : NaN;
+      const gain = Number.isFinite(parsedGain) && parsedGain > 0 ? parsedGain : undefined;
       out[ch] = {
         type: 'linear',
         min,
         max,
+        ...(gain !== undefined ? { gain } : {}),
       };
     } else if (tag === 'log' || tag === 'flog') {
       const rawTAttr = getAttr(child, 'T');
@@ -362,6 +412,8 @@ interface PopulationParseContext {
   innerIdAlias: Map<string, string>;
   pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[]; parentPath: string }>;
   transforms?: Record<string, TransformSpec>;
+  warnings?: string[];
+  unsupportedV9Tags?: Set<string>;
 }
 
 function registerName(ctx: PopulationParseContext, name: string, id: string): void {
@@ -448,6 +500,231 @@ function validateWspGateGraph(gates: readonly GateNode[]): void {
   }
 }
 
+function tryParseFlowJoV9Gate(
+  popNode: XmlNode,
+  parentGateId: string | null,
+  popName: string,
+  ctx: PopulationParseContext,
+): GateNode[] | undefined {
+  // Check for direct FlowJo v9 gate elements under <Population> (without <Gate> wrapper)
+  // or legacy v9 elements inside <Gate>
+  const gateWrap = findChild(popNode, 'Gate');
+  const searchNodes = gateWrap ? [gateWrap, popNode] : [popNode];
+
+  const extractV9Axes = (el: XmlNode): [string, string] => {
+    let xCh =
+      getAttr(el, 'xAxisName') ??
+      getAttr(el, 'xParam') ??
+      getAttr(popNode, 'xAxisName') ??
+      '';
+    let yCh =
+      getAttr(el, 'yAxisName') ??
+      getAttr(el, 'yParam') ??
+      getAttr(popNode, 'yAxisName') ??
+      '';
+    if (!xCh || !yCh) {
+      for (const desc of el.children) {
+        if (!xCh) xCh = getAttr(desc, 'xAxisName') ?? getAttr(desc, 'xParam') ?? '';
+        if (!yCh) yCh = getAttr(desc, 'yAxisName') ?? getAttr(desc, 'yParam') ?? '';
+      }
+    }
+    if (!xCh || !yCh) {
+      const graphEl = findChild(el, 'Graph') ?? findChild(popNode, 'Graph');
+      if (graphEl) {
+        const axes = findChildren(graphEl, 'Axis');
+        if (!xCh && axes[0]) xCh = getAttr(axes[0], 'name') ?? '';
+        if (!yCh && axes[1]) yCh = getAttr(axes[1], 'name') ?? '';
+      }
+    }
+    if (!xCh || !yCh) {
+      const paramNames = findChild(el, 'ParameterNames') ?? findChild(popNode, 'ParameterNames');
+      if (paramNames) {
+        const strs = findDescendants(paramNames, 'String')
+          .map((s) => s.text.trim())
+          .filter(Boolean);
+        if (!xCh && strs[0]) xCh = strs[0];
+        if (!yCh && strs[1]) yCh = strs[1];
+      }
+    }
+    if (!xCh || !yCh) {
+      const dims = findChildren(el, 'dimension');
+      if (!xCh && dims[0]) {
+        const fd = findChild(dims[0], 'fcs-dimension') ?? findChild(dims[0], 'parameter');
+        xCh = (fd ? getAttr(fd, 'name') : getAttr(dims[0], 'name')) ?? '';
+      }
+      if (!yCh && dims[1]) {
+        const fd = findChild(dims[1], 'fcs-dimension') ?? findChild(dims[1], 'parameter');
+        yCh = (fd ? getAttr(fd, 'name') : getAttr(dims[1], 'name')) ?? '';
+      }
+    }
+    return [xCh.trim(), yCh.trim()];
+  };
+
+  for (const container of searchNodes) {
+    // 1. FlowJo v9 <PolygonGate> / <Polygon>
+    const polyEl = findChild(container, 'PolygonGate') ?? findChild(container, 'Polygon');
+    if (polyEl) {
+      const [xCh, yCh] = extractV9Axes(polyEl);
+      const vertexNodes = [
+        ...findChildren(polyEl, 'Vertex'),
+        ...findDescendants(polyEl, 'Vertex'),
+      ];
+      // Deduplicate vertex nodes while preserving order
+      const seenVerts = new Set<XmlNode>();
+      const vertices: Array<[number, number]> = [];
+      for (const vn of vertexNodes) {
+        if (seenVerts.has(vn)) continue;
+        seenVerts.add(vn);
+        const xAttr = getAttr(vn, 'x');
+        const yAttr = getAttr(vn, 'y');
+        if (xAttr !== undefined && yAttr !== undefined) {
+          const x = Number.parseFloat(xAttr);
+          const y = Number.parseFloat(yAttr);
+          if (Number.isFinite(x) && Number.isFinite(y)) vertices.push([x, y]);
+        } else {
+          const coords = findChildren(vn, 'Coordinate');
+          if (coords.length >= 2) {
+            const x = Number.parseFloat(getAttr(coords[0], 'value') ?? '');
+            const y = Number.parseFloat(getAttr(coords[1], 'value') ?? '');
+            if (Number.isFinite(x) && Number.isFinite(y)) vertices.push([x, y]);
+          }
+        }
+      }
+      if (xCh && yCh && vertices.length >= 3) {
+        const id = ensureUniqueGateId(
+          getAttr(polyEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_poly_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        return [
+          {
+            id,
+            name: popName,
+            parentId: parentGateId,
+            type: 'polygon',
+            xChannel: xCh,
+            yChannel: yCh,
+            vertices,
+            coordinateSpace: 'raw',
+            metadata: { proposedBy: 'wsp' },
+          },
+        ];
+      }
+      ctx.unsupportedV9Tags?.add(polyEl.localName);
+      return [];
+    }
+
+    // 2. FlowJo v9 <Range> / <RangeGate>
+    const rangeEl = findChild(container, 'Range') ?? findChild(container, 'RangeGate');
+    if (rangeEl) {
+      const [xCh] = extractV9Axes(rangeEl);
+      const minRaw = getAttr(rangeEl, 'min') ?? getAttr(rangeEl, 'low');
+      const maxRaw = getAttr(rangeEl, 'max') ?? getAttr(rangeEl, 'high');
+      const min = minRaw !== undefined ? Number.parseFloat(minRaw) : -Infinity;
+      const max = maxRaw !== undefined ? Number.parseFloat(maxRaw) : Infinity;
+      if (xCh && !Number.isNaN(min) && !Number.isNaN(max) && (minRaw !== undefined || maxRaw !== undefined)) {
+        const id = ensureUniqueGateId(
+          getAttr(rangeEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_range_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        return [
+          {
+            id,
+            name: popName,
+            parentId: parentGateId,
+            type: 'range',
+            xChannel: xCh,
+            min: Math.min(min, max),
+            max: Math.max(min, max),
+            coordinateSpace: 'raw',
+            metadata: { proposedBy: 'wsp' },
+          },
+        ];
+      }
+      ctx.unsupportedV9Tags?.add(rangeEl.localName);
+      return [];
+    }
+
+    // 3. FlowJo v9 <Rect> / <Rectangle> / <RectangleGate> (attribute-based)
+    const rectEl = findChild(container, 'Rect') ?? findChild(container, 'Rectangle');
+    if (rectEl) {
+      const [xCh, yCh] = extractV9Axes(rectEl);
+      const xMin = Number.parseFloat(getAttr(rectEl, 'left') ?? getAttr(rectEl, 'xMin') ?? '');
+      const xMax = Number.parseFloat(getAttr(rectEl, 'right') ?? getAttr(rectEl, 'xMax') ?? '');
+      const yMin = Number.parseFloat(getAttr(rectEl, 'bottom') ?? getAttr(rectEl, 'yMin') ?? '');
+      const yMax = Number.parseFloat(getAttr(rectEl, 'top') ?? getAttr(rectEl, 'yMax') ?? '');
+      if (xCh && yCh && Number.isFinite(xMin) && Number.isFinite(xMax) && Number.isFinite(yMin) && Number.isFinite(yMax)) {
+        const id = ensureUniqueGateId(
+          getAttr(rectEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_rect_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        return [
+          {
+            id,
+            name: popName,
+            parentId: parentGateId,
+            type: 'rectangle',
+            xChannel: xCh,
+            yChannel: yCh,
+            xMin: Math.min(xMin, xMax),
+            xMax: Math.max(xMin, xMax),
+            yMin: Math.min(yMin, yMax),
+            yMax: Math.max(yMin, yMax),
+            coordinateSpace: 'raw',
+            metadata: { proposedBy: 'wsp' },
+          },
+        ];
+      }
+      ctx.unsupportedV9Tags?.add(rectEl.localName);
+      return [];
+    }
+
+    // 4. FlowJo v9 <Ellipse> / <EllipseGate>
+    const ellEl = findChild(container, 'Ellipse') ?? findChild(container, 'EllipseGate');
+    if (ellEl) {
+      const [xCh, yCh] = extractV9Axes(ellEl);
+      const cx = Number.parseFloat(getAttr(ellEl, 'centerX') ?? getAttr(ellEl, 'x') ?? '');
+      const cy = Number.parseFloat(getAttr(ellEl, 'centerY') ?? getAttr(ellEl, 'y') ?? '');
+      const rx = Number.parseFloat(getAttr(ellEl, 'radiusX') ?? getAttr(ellEl, 'a') ?? '');
+      const ry = Number.parseFloat(getAttr(ellEl, 'radiusY') ?? getAttr(ellEl, 'b') ?? '');
+      const angleDeg = Number.parseFloat(getAttr(ellEl, 'angle') ?? '0');
+      if (xCh && yCh && Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(rx) && Number.isFinite(ry) && rx > 0 && ry > 0) {
+        const id = ensureUniqueGateId(
+          getAttr(ellEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_ell_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        return [
+          {
+            id,
+            name: popName,
+            parentId: parentGateId,
+            type: 'ellipse',
+            xChannel: xCh,
+            yChannel: yCh,
+            cx,
+            cy,
+            rx,
+            ry,
+            angleRad: Number.isFinite(angleDeg) ? (angleDeg * Math.PI) / 180 : 0,
+            coordinateSpace: 'raw',
+            metadata: { proposedBy: 'wsp' },
+          },
+        ];
+      }
+      ctx.unsupportedV9Tags?.add(ellEl.localName);
+      return [];
+    }
+
+    // 5. FlowJo v9 <QuadGate> / <SpiderQuad>
+    const quadEl = findChild(container, 'QuadGate') ?? findChild(container, 'SpiderQuad');
+    if (quadEl) {
+      ctx.unsupportedV9Tags?.add(quadEl.localName);
+      return [];
+    }
+  }
+
+  return undefined;
+}
+
 function collectPopulations(
   parentNode: XmlNode,
   parentGateId: string | null,
@@ -455,15 +732,38 @@ function collectPopulations(
   ctx: PopulationParseContext,
 ): void {
   const sub = findChild(parentNode, 'Subpopulations');
-  if (!sub) return;
+  // Support both FlowJo v10 (<Subpopulations><Population>) and FlowJo v9 (direct <Population> children)
+  const popContainers: XmlNode[] = [];
+  if (sub) popContainers.push(...sub.children);
+  for (const ch of parentNode.children) {
+    if (
+      ch.localName === 'Population' ||
+      ch.localName === 'CurlyQuad' ||
+      ch.localName === 'AndNode' ||
+      ch.localName === 'OrNode' ||
+      ch.localName === 'NotNode'
+    ) {
+      popContainers.push(ch);
+    }
+  }
+  if (popContainers.length === 0) return;
 
-  for (const child of sub.children) {
+  for (const child of popContainers) {
     const local = child.localName;
     if (local === 'Population' || local === 'CurlyQuad') {
       const popName = getAttr(child, 'name') ?? (local === 'CurlyQuad' ? 'CurlyQuad' : 'Population');
       const curPath = parentPath ? `${parentPath}/${popName}` : popName;
       const gateWrap = findChild(child, 'Gate');
       let thisGateId: string | null = parentGateId;
+
+      const hasCurlyQuadGeometry =
+        local === 'CurlyQuad' &&
+        (findChildren(child, 'divider').length > 0 ||
+          findChildren(child, 'vertex').length > 0 ||
+          getAttr(child, 'x') !== undefined ||
+          getAttr(child, 'cx') !== undefined ||
+          getAttr(child, 'xPosition') !== undefined ||
+          findChildren(child, 'dimension').length >= 2);
 
       const inner = gateWrap
         ? gateWrap.children.find((c) =>
@@ -476,7 +776,7 @@ function collectPopulations(
               'BooleanGate',
             ].includes(c.localName),
           )
-        : local === 'CurlyQuad'
+        : hasCurlyQuadGeometry
           ? child
           : undefined;
 
@@ -486,14 +786,27 @@ function collectPopulations(
         const wrapInverted =
           (gateWrap ? getAttr(gateWrap, 'eventsInside') === '0' : false) ||
           getAttr(child, 'eventsInside') === '0';
-        const parsed = parseGatingMlGateNode(
-          inner,
-          wrapId,
-          parentGateId,
-          popName,
-          ctx.transforms,
-          wrapInverted,
-        );
+        const hasGatingMlDims =
+          inner.localName === 'BooleanGate' ||
+          findChildren(inner, 'dimension').length > 0 ||
+          findChildren(inner, 'divider').length > 0 ||
+          findChildren(inner, 'vertex').length > 0;
+
+        let parsed: GateNode[];
+        if (hasGatingMlDims) {
+          parsed = parseGatingMlGateNode(
+            inner,
+            wrapId,
+            parentGateId,
+            popName,
+            ctx.transforms,
+            wrapInverted,
+            { fromWsp: true },
+          );
+        } else {
+          // FlowJo v9 gate element inside <Gate> (e.g. <PolygonGate><Polygon><Vertex .../>)
+          parsed = tryParseFlowJoV9Gate(child, parentGateId, popName, ctx) ?? [];
+        }
         // Track remapped IDs inside this parsed batch (important for eventsInside="0" & nested boolean helpers)
         const localRename = new Map<string, string>();
         for (const g of parsed) {
@@ -553,6 +866,18 @@ function collectPopulations(
             thisGateId = parsed[0].id;
             ctx.pathToId.set(curPath, parsed[0].id);
           }
+        }
+      } else if (local === 'Population') {
+        // FlowJo v9 direct gate elements under <Population> (no <Gate> wrapper)
+        const v9Parsed = tryParseFlowJoV9Gate(child, parentGateId, popName, ctx);
+        if (v9Parsed && v9Parsed.length > 0) {
+          for (const g of v9Parsed) {
+            ctx.out.push(g);
+          }
+          const primaryGate = v9Parsed[v9Parsed.length - 1];
+          thisGateId = primaryGate.id;
+          ctx.pathToId.set(curPath, primaryGate.id);
+          registerName(ctx, primaryGate.name, primaryGate.id);
         }
       }
 
@@ -717,7 +1042,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
     return finalId;
   };
 
-  // Capture top-level workspace spillover matrices (FlowJo v10 <Matrices>)
+  // Capture top-level workspace spillover matrices (FlowJo v10 <Matrices> & FlowJo v9 <CompensationMatrices>)
   const matricesNode = findChild(root, 'Matrices');
   if (matricesNode) {
     for (const matNode of findDescendants(matricesNode, 'spilloverMatrix')) {
@@ -725,6 +1050,15 @@ export function parseWsp(xml: string): WspWorkspaceData {
       if (parsed) registerSpilloverMatrix(parsed);
     }
   }
+  for (const v9MatNode of findDescendants(root, 'CompensationMatrix')) {
+    const parsed = parseFlowJoV9CompensationMatrixNode(v9MatNode);
+    if (parsed) registerSpilloverMatrix(parsed);
+  }
+  const unsupportedV9Tags = new Set<string>();
+  const isFlowJoV9 =
+    version === '2.0' ||
+    /^9\./.test(getAttr(root, 'flowJoVersion') ?? '') ||
+    findDescendants(root, 'CompensationMatrix').length > 0;
 
   // Parse FlowJo <Groups>/<GroupNode> membership and group-level template gates
   const groups: WorkspaceGroup[] = [];
@@ -792,12 +1126,18 @@ export function parseWsp(xml: string): WspWorkspaceData {
     const uri = (dataSet && getAttr(dataSet, 'uri')) ?? name;
 
     const spillNode = findChild(sNode, 'spilloverMatrix');
-    const parsedSpill = spillNode ? parseSpilloverMatrixNode(spillNode) : undefined;
+    const v9SpillNode = !spillNode ? findChild(sNode, 'CompensationMatrix') : undefined;
+    const parsedSpill = spillNode
+      ? parseSpilloverMatrixNode(spillNode)
+      : v9SpillNode
+        ? parseFlowJoV9CompensationMatrixNode(v9SpillNode)
+        : undefined;
     const spilloverMatrixId = parsedSpill ? registerSpilloverMatrix(parsedSpill, sampleId) : undefined;
     const txNode = findChild(sNode, 'Transformations');
     const transforms = parseWspTransforms(txNode);
 
-    // Extract FlowJo sample $TIMESTEP keyword (FlowJo stores Time gates & Time linear axes in seconds = rawTicks * $TIMESTEP)
+    // Extract FlowJo sample $TIMESTEP keyword and FlowJo <transforms:linear gain="..."> on Time.
+    // FlowJo stores Time gates & Time linear axes scaled by linear.gain (or $TIMESTEP fallback).
     const keywordsNode = findChild(sNode, 'Keywords');
     let sampleTimestep: number | undefined;
     if (keywordsNode) {
@@ -810,8 +1150,16 @@ export function parseWsp(xml: string): WspWorkspaceData {
         }
       }
     }
-    if (sampleTimestep) {
-      const inv = 1 / sampleTimestep;
+    let timeLinearGain: number | undefined;
+    for (const [k, tx] of Object.entries(transforms)) {
+      if (/^(?:time|hdr-?t)$/i.test(k.trim()) && tx.type === 'linear' && tx.gain !== undefined && tx.gain > 0 && tx.gain !== 1) {
+        timeLinearGain = tx.gain;
+        break;
+      }
+    }
+    const effectiveTimeScale = timeLinearGain ?? sampleTimestep;
+    if (effectiveTimeScale) {
+      const inv = 1 / effectiveTimeScale;
       for (const [k, tx] of Object.entries(transforms)) {
         if (/^(?:time|hdr-?t)$/i.test(k.trim()) && tx.type === 'linear') {
           transforms[k] = {
@@ -824,7 +1172,8 @@ export function parseWsp(xml: string): WspWorkspaceData {
     }
 
     const gates: GateNode[] = [];
-    if (sampleNode) {
+    const popRoot = sampleNode ?? sNode;
+    if (popRoot) {
       const ctx: PopulationParseContext = {
         out: gates,
         usedIds: new Set(),
@@ -834,8 +1183,10 @@ export function parseWsp(xml: string): WspWorkspaceData {
         innerIdAlias: new Map(),
         pendingBoolNodes: [],
         transforms,
+        warnings,
+        unsupportedV9Tags,
       };
-      collectPopulations(sampleNode, null, '', ctx);
+      collectPopulations(popRoot, null, '', ctx);
       resolveBooleanRefs(name, gates, ctx);
       validateWspGateGraph(gates);
     }
@@ -881,7 +1232,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
     const groupId = sampleToGroupId.get(sampleId);
     const rawEffectiveGates =
       gates.length > 0 ? gates : groupId && groupGatesMap.has(groupId) ? groupGatesMap.get(groupId)! : gates;
-    const effectiveGates = rescaleTimeAxisGates(rawEffectiveGates, sampleTimestep);
+    const effectiveGates = rescaleTimeAxisGates(rawEffectiveGates, effectiveTimeScale);
 
     samples.push({
       sampleId,
@@ -924,6 +1275,25 @@ export function parseWsp(xml: string): WspWorkspaceData {
       if (!Object.prototype.hasOwnProperty.call(primaryTransforms, k)) {
         primaryTransforms[k] = v;
       }
+    }
+  }
+
+  if (isFlowJoV9) {
+    if (unsupportedV9Tags.size > 0) {
+      warnings.push(
+        `FlowJo v9 XML workspace contains unsupported legacy gate construct(s): ${Array.from(unsupportedV9Tags).sort().join(', ')}.`,
+      );
+    }
+    if (findDescendants(root, 'CalibrationTable').length > 0) {
+      warnings.push(
+        'FlowJo v9 XML <CalibrationTable> transforms are not fully supported; gates imported in raw coordinates.',
+      );
+    }
+    const popCountInXml = findDescendants(root, 'Population').length;
+    if (popCountInXml > 0 && primaryGates.length === 0 && unsupportedV9Tags.size === 0) {
+      warnings.push(
+        `FlowJo v9 XML workspace (version="${version}") contains ${popCountInXml} <Population> element(s) whose gate geometry could not be imported.`,
+      );
     }
   }
 

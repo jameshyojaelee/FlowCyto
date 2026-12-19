@@ -32,18 +32,25 @@ export const TransformSpecSchema = z.discriminatedUnion('type', [
     type: z.literal('linear'),
     min: finiteNumber.optional(),
     max: finiteNumber.optional(),
+    gain: finiteNumber.positive().optional(),
+    boundMin: finiteNumber.optional(),
+    boundMax: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('log10'),
     minDecade: finiteNumber.optional(),
     maxDecade: finiteNumber.optional(),
     floor: finiteNumber.optional(),
+    boundMin: finiteNumber.optional(),
+    boundMax: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('arcsinh'),
     cofactor: finiteNumber.positive(),
     min: finiteNumber.optional(),
     max: finiteNumber.optional(),
+    boundMin: finiteNumber.optional(),
+    boundMax: finiteNumber.optional(),
   }),
   z.object({
     type: z.literal('logicle'),
@@ -51,6 +58,8 @@ export const TransformSpecSchema = z.discriminatedUnion('type', [
     W: finiteNumber.min(0),
     M: finiteNumber.positive(),
     A: finiteNumber,
+    boundMin: finiteNumber.optional(),
+    boundMax: finiteNumber.optional(),
   }),
 ]);
 
@@ -62,6 +71,30 @@ const BaseGateSchema = z.object({
   coordinateSpace: z.enum(['display', 'raw']).optional(),
   xTransform: TransformSpecSchema.optional(),
   yTransform: TransformSpecSchema.optional(),
+  complement: z.boolean().optional(),
+  halfOpenMax: z.boolean().optional(),
+  compensationRef: z.string().optional(),
+  extraDimensions: z
+    .array(
+      z.object({
+        channel: z.string().min(1),
+        min: lowerBoundNumber.optional(),
+        max: upperBoundNumber.optional(),
+        transform: TransformSpecSchema.optional(),
+        boundMin: finiteNumber.optional(),
+        boundMax: finiteNumber.optional(),
+      }),
+    )
+    .optional(),
+  ndEllipsoid: z
+    .object({
+      channels: z.array(z.string().min(1)).min(2),
+      mean: z.array(finiteNumber),
+      covariance: z.array(z.array(finiteNumber)),
+      distanceSquare: finiteNumber.positive(),
+      transforms: z.array(TransformSpecSchema.optional()).optional(),
+    })
+    .optional(),
   metadata: z
     .object({
       confidence: finiteNumber.optional(),
@@ -200,6 +233,7 @@ export const FlowCytoWorkspaceSchema = z.object({
       params: z.record(z.string(), z.unknown()).optional(),
     }),
   ),
+  sampleGates: z.record(z.string(), z.array(GateNodeSchema)).optional(),
 });
 
 export function parseWorkspaceJson(input: string | unknown): FlowCytoWorkspace {
