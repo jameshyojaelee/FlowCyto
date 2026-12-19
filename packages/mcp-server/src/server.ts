@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import {
   analyzeStudy,
   applyCompensation,
@@ -25,6 +26,7 @@ import {
   runTimeSeriesQc,
   serializeWorkspaceJson,
   TOOL_SCHEMAS,
+  unmixSpectral,
   validateNotionId,
   verifyGatingReproducibility,
   type ColormapName,
@@ -39,6 +41,7 @@ import {
   type NotionPublishResult,
   type NotionReportInput,
   type PanelDiagnosticsResult,
+  type SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_FLUOROPHORES,
@@ -689,6 +692,44 @@ const MAX_TEXT_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_WORKSPACE_SCAN_FILES = 500;
 const DEFAULT_MAX_CACHED_DATASETS = 32;
 const MAX_INLINE_CONVERT_BYTES = 2 * 1024 * 1024;
+const DEFAULT_HTTP_SESSION_TTL_MS = 15 * 60 * 1000;
+
+function loadMcpServerVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback below
+  }
+  return '0.1.12';
+}
+
+const MCP_SERVER_VERSION = loadMcpServerVersion();
+
+const PROTECTED_JSON_BASENAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'jsconfig.json',
+  'composer.json',
+  'npm-shrinkwrap.json',
+  'deno.json',
+  'biome.json',
+  'turbo.json',
+  'nx.json',
+  'lerna.json',
+  'settings.json',
+  'mcp.json',
+  'claude_desktop_config.json',
+]);
+
+function readFileBytesZeroCopy(filePath: string): Uint8Array {
+  const buf = fs.readFileSync(filePath);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
 
 function shellSingleQuote(val: string): string {
   return `'${val.replace(/'/g, `'\\''`)}'`;
@@ -703,9 +744,26 @@ function isDatasetAlreadyCompensated(ds: FcsDataset): boolean {
   return val === 'true' || val === '1';
 }
 
+function matchesCompChannel(ds: FcsDataset, name: string): boolean {
+  if (ds.channels.some((c) => c.name === name)) return true;
+  const stripped = name.replace(/^(?:FJ)?Comp-/i, '');
+  if (stripped !== name && ds.channels.some((c) => c.name === stripped)) return true;
+  const trimmed = name.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const oneBased = Number.parseInt(trimmed, 10) - 1;
+    if (oneBased >= 0 && oneBased < ds.channels.length) return true;
+  }
+  return false;
+}
+
 function canApplyCompMatrix(ds: FcsDataset, comp: CompensationMatrix): boolean {
   if (!comp || comp.channels.length === 0) return false;
-  return comp.channels.every((ch) => ds.channels.some((c) => c.name === ch));
+  return comp.channels.every((ch) => matchesCompChannel(ds, ch));
+}
+
+function canApplyUnmixModel(ds: FcsDataset, model: SpectralUnmixingModel): boolean {
+  if (!model || model.detectors.length === 0) return false;
+  return model.detectors.every((det) => ds.channels.some((c) => c.name === det));
 }
 
 function sanitizeDiagnostics(diag: PanelDiagnosticsResult): PanelDiagnosticsResult {
@@ -927,6 +985,9 @@ const ALLOWED_MIGRATE_IN_EXTS = new Set([
   '.txt',
   '.json',
   '.acs',
+  '.xit',
+  '.xitm',
+  '.xitc',
 ]);
 
 function assertNoDotPrefixedSegments(relPath: string): string[] {
@@ -1027,9 +1088,15 @@ export class FlowCytoMcpEngine {
   readonly notionFetch?: typeof fetch;
   readonly maxCachedDatasets: number;
   private readonly samplePaths = new Map<string, string>();
+  private accessCounter = 0;
+  private readonly datasetAccessOrder = new Map<string, number>();
   private readonly compensatedCache = new WeakMap<
     FcsDataset,
     { compKey: string; dataset: FcsDataset }
+  >();
+  private readonly unmixedCache = new WeakMap<
+    FcsDataset,
+    { modelKey: string; dataset: FcsDataset }
   >();
 
   constructor(options: McpServerOptions = {}) {
@@ -1103,19 +1170,20 @@ export class FlowCytoMcpEngine {
   }
 
   private touchDataset(key: string): void {
-    const existing = this.context.datasets.get(key);
-    if (!existing) return;
-    this.context.datasets.delete(key);
-    this.context.datasets.set(key, existing);
+    if (!this.context.datasets.has(key)) return;
+    this.datasetAccessOrder.set(key, ++this.accessCounter);
   }
 
   private enforceDatasetCacheLimit(): void {
     while (this.context.datasets.size > this.maxCachedDatasets) {
       let evictKey: string | undefined;
+      let lowestSeq = Infinity;
       for (const k of this.context.datasets.keys()) {
-        if (k !== this.context.activeSampleId) {
+        if (k === this.context.activeSampleId) continue;
+        const seq = this.datasetAccessOrder.get(k) ?? 0;
+        if (seq < lowestSeq) {
+          lowestSeq = seq;
           evictKey = k;
-          break;
         }
       }
       if (evictKey === undefined) {
@@ -1123,51 +1191,127 @@ export class FlowCytoMcpEngine {
       }
       if (evictKey === undefined) break;
       this.context.datasets.delete(evictKey);
+      this.datasetAccessOrder.delete(evictKey);
       this.samplePaths.delete(evictKey);
     }
   }
 
   private putDataset(key: string, ds: FcsDataset, relPath?: string): void {
-    if (this.context.datasets.has(key)) {
-      this.context.datasets.delete(key);
-    }
     this.context.datasets.set(key, ds);
+    this.datasetAccessOrder.set(key, ++this.accessCounter);
     if (relPath !== undefined) {
       this.samplePaths.set(key, relPath);
     }
     this.enforceDatasetCacheLimit();
   }
 
+  private findSampleRef(ds: FcsDataset, sampleKey?: string) {
+    if (sampleKey) {
+      const byKey = this.context.workspace.samples.find(
+        (s) => s.id === sampleKey || s.filePath === sampleKey,
+      );
+      if (byKey) return byKey;
+    }
+    return this.context.workspace.samples.find(
+      (s) => s.name === ds.sampleName || s.id === ds.sampleName,
+    );
+  }
+
+  private selectCompMatrixForDataset(
+    ds: FcsDataset,
+    sampleKey?: string,
+  ): CompensationMatrix | undefined {
+    const sampleRef = this.findSampleRef(ds, sampleKey);
+    if (sampleRef?.compensationId) {
+      const bound = this.context.workspace.compensationMatrices.find(
+        (m) => m.id === sampleRef.compensationId,
+      );
+      if (bound && canApplyCompMatrix(ds, bound)) return bound;
+    }
+    const mats = this.context.workspace.compensationMatrices;
+    for (let i = mats.length - 1; i >= 0; i--) {
+      if (canApplyCompMatrix(ds, mats[i])) return mats[i];
+    }
+    return undefined;
+  }
+
+  private selectUnmixModelForDataset(
+    ds: FcsDataset,
+    sampleKey?: string,
+  ): SpectralUnmixingModel | undefined {
+    const sampleRef = this.findSampleRef(ds, sampleKey);
+    if (sampleRef?.unmixingId) {
+      const bound = this.context.workspace.unmixingModels.find(
+        (m) => m.id === sampleRef.unmixingId,
+      );
+      if (bound && canApplyUnmixModel(ds, bound)) return bound;
+    }
+    const models = this.context.workspace.unmixingModels;
+    for (let i = models.length - 1; i >= 0; i--) {
+      if (canApplyUnmixModel(ds, models[i])) return models[i];
+    }
+    return undefined;
+  }
+
   /**
-   * Return a dataset consistently compensated ONCE with the workspace's active compensation
-   * matrix when applicable (never double-compensating datasets already marked FLOWCYTO_COMPENSATED).
+   * Return a dataset consistently unmixed or compensated ONCE using per-sample workspace
+   * models/matrices (never double-compensating datasets already marked FLOWCYTO_COMPENSATED,
+   * never dropping compensation on spectral-classified files with explicit matrices, and
+   * never reverting panel A when panel B is compensated).
    */
-  private getEvaluatedDataset(ds: FcsDataset): {
+  private getEvaluatedDataset(
+    ds: FcsDataset,
+    sampleKey?: string,
+  ): {
     dataset: FcsDataset;
     compensated: boolean;
     compMatrix?: CompensationMatrix;
+    unmixed: boolean;
+    unmixingModel?: SpectralUnmixingModel;
   } {
-    const comp = this.context.workspace.compensationMatrices.at(-1);
-    if (isDatasetAlreadyCompensated(ds)) {
-      return { dataset: ds, compensated: true, compMatrix: comp };
+    const unmixModel = this.selectUnmixModelForDataset(ds, sampleKey);
+    if (unmixModel) {
+      const modelKey = `${unmixModel.id}:${unmixModel.method}:${unmixModel.endmembers.join(',')}`;
+      const cached = this.unmixedCache.get(ds);
+      if (cached && cached.modelKey === modelKey) {
+        return {
+          dataset: cached.dataset,
+          compensated: false,
+          unmixed: true,
+          unmixingModel: unmixModel,
+        };
+      }
+      const unmixedDs = unmixSpectral(ds, unmixModel).dataset;
+      this.unmixedCache.set(ds, { modelKey, dataset: unmixedDs });
+      return {
+        dataset: unmixedDs,
+        compensated: false,
+        unmixed: true,
+        unmixingModel: unmixModel,
+      };
     }
-    if (comp && ds.modality === 'conventional' && canApplyCompMatrix(ds, comp)) {
+
+    const comp = this.selectCompMatrixForDataset(ds, sampleKey);
+    if (isDatasetAlreadyCompensated(ds)) {
+      return { dataset: ds, compensated: true, compMatrix: comp, unmixed: false };
+    }
+    if (comp) {
       const compKey = `${comp.id}:${comp.channels.join(',')}`;
       const cached = this.compensatedCache.get(ds);
       if (cached && cached.compKey === compKey) {
-        return { dataset: cached.dataset, compensated: true, compMatrix: comp };
+        return { dataset: cached.dataset, compensated: true, compMatrix: comp, unmixed: false };
       }
       const compensatedDs = applyCompensation(ds, comp);
       this.compensatedCache.set(ds, { compKey, dataset: compensatedDs });
-      return { dataset: compensatedDs, compensated: true, compMatrix: comp };
+      return { dataset: compensatedDs, compensated: true, compMatrix: comp, unmixed: false };
     }
-    return { dataset: ds, compensated: false };
+    return { dataset: ds, compensated: false, unmixed: false };
   }
 
   private buildCompensatedContext(): CytoToolContext {
     const datasets = new Map<string, FcsDataset>();
     for (const [k, ds] of this.context.datasets.entries()) {
-      datasets.set(k, this.getEvaluatedDataset(ds).dataset);
+      datasets.set(k, this.getEvaluatedDataset(ds, k).dataset);
     }
     return {
       datasets,
@@ -1193,7 +1337,7 @@ export class FlowCytoMcpEngine {
       );
     }
     assertFileSizeWithin(safePath, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
-    const bytes = new Uint8Array(fs.readFileSync(safePath));
+    const bytes = readFileBytesZeroCopy(safePath);
     const ds = safePath.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
     const base = path.basename(safePath);
     const relPath = this.toRelativePath(safePath);
@@ -1376,12 +1520,35 @@ export class FlowCytoMcpEngine {
       const ws = parseWorkspaceJson(raw);
       this.context.workspace = ws;
       this.context.datasets.clear();
+      this.datasetAccessOrder.clear();
       this.samplePaths.clear();
       this.context.activeSampleId = undefined;
       const relPath = this.toRelativePath(safePath);
       const wsDir = path.dirname(safePath);
       const reloadedSamples: string[] = [];
+      const primaryReloadedSamples: string[] = [];
       const warnings: string[] = [];
+
+      // Discover derived samples (e.g. compensate(outputSampleId) / unmix(outputSampleId)) from provenance
+      const derivedMetaById = new Map<
+        string,
+        { compensationId?: string; unmixingId?: string; derivedFromSampleId?: string }
+      >();
+      for (const p of ws.provenance) {
+        const params = p.params as Record<string, unknown> | undefined;
+        if (!params || typeof params.outputSampleId !== 'string') continue;
+        derivedMetaById.set(params.outputSampleId, {
+          compensationId:
+            typeof params.compensationId === 'string' ? params.compensationId : undefined,
+          unmixingId: typeof params.unmixingId === 'string' ? params.unmixingId : undefined,
+          derivedFromSampleId:
+            typeof params.derivedFromSampleId === 'string' ? params.derivedFromSampleId : undefined,
+        });
+      }
+
+      const rawCacheByAbsPath = new Map<string, FcsDataset>();
+      const seenFilePaths = new Set<string>();
+
       for (const sample of ws.samples) {
         if (!sample.filePath) continue;
         const candidates = path.isAbsolute(sample.filePath)
@@ -1397,9 +1564,15 @@ export class FlowCytoMcpEngine {
               break;
             }
             if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) continue;
-            assertFileSizeWithin(resolved, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
-            const bytes = new Uint8Array(fs.readFileSync(resolved));
-            const ds = resolved.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
+            let rawDs = rawCacheByAbsPath.get(resolved);
+            if (!rawDs) {
+              assertFileSizeWithin(resolved, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
+              const bytes = readFileBytesZeroCopy(resolved);
+              rawDs = resolved.toLowerCase().endsWith('.lmd')
+                ? parseLmd(bytes).primary
+                : parseFcs(bytes);
+              rawCacheByAbsPath.set(resolved, rawDs);
+            }
             const relSamplePath = this.toRelativePath(resolved);
             const baseName = path.basename(resolved);
             const sampleKey =
@@ -1407,9 +1580,36 @@ export class FlowCytoMcpEngine {
               (!this.context.datasets.has(baseName) || this.samplePaths.get(baseName) === relSamplePath
                 ? baseName
                 : relSamplePath);
+
+            const derivedInfo = derivedMetaById.get(sampleKey);
+            const isDerivedSample =
+              Boolean(derivedInfo) ||
+              (seenFilePaths.has(resolved) &&
+                sampleKey !== baseName &&
+                Boolean(sample.compensationId || sample.unmixingId));
+            seenFilePaths.add(resolved);
+
+            let finalDs = rawDs;
+            if (isDerivedSample) {
+              const targetUnmixId = derivedInfo?.unmixingId ?? sample.unmixingId;
+              const targetCompId = derivedInfo?.compensationId ?? sample.compensationId;
+              if (targetUnmixId) {
+                const model = ws.unmixingModels.find((m) => m.id === targetUnmixId);
+                if (model && canApplyUnmixModel(rawDs, model)) {
+                  finalDs = unmixSpectral(rawDs, model).dataset;
+                }
+              } else if (targetCompId && !isDatasetAlreadyCompensated(rawDs)) {
+                const comp = ws.compensationMatrices.find((m) => m.id === targetCompId);
+                if (comp && canApplyCompMatrix(rawDs, comp)) {
+                  finalDs = applyCompensation(rawDs, comp);
+                }
+              }
+            }
+
             if (!this.context.activeSampleId) this.context.activeSampleId = sampleKey;
-            this.putDataset(sampleKey, ds, relSamplePath);
+            this.putDataset(sampleKey, finalDs, relSamplePath);
             reloadedSamples.push(sampleKey);
+            if (!isDerivedSample) primaryReloadedSamples.push(sampleKey);
             loaded = true;
             break;
           } catch {
@@ -1424,7 +1624,9 @@ export class FlowCytoMcpEngine {
           );
         }
       }
-      if (reloadedSamples.length > 0) {
+      if (primaryReloadedSamples.length > 0) {
+        this.context.activeSampleId = primaryReloadedSamples[0];
+      } else if (reloadedSamples.length > 0) {
         this.context.activeSampleId = reloadedSamples[0];
       }
       this.emitWs('workspace:update', {
@@ -1454,8 +1656,22 @@ export class FlowCytoMcpEngine {
     const relPath = this.toRelativePath(safePath);
     assertNoDotPrefixedSegments(relPath);
     const lower = relPath.toLowerCase();
-    if (!lower.endsWith('.flowcyto.json') && !lower.endsWith('.flowcyto')) {
-      throw new SecurityError('save_workspace path must end with .flowcyto.json or .flowcyto', 400);
+    const baseLower = path.basename(lower);
+    if (
+      !lower.endsWith('.flowcyto.json') &&
+      !lower.endsWith('.flowcyto') &&
+      !lower.endsWith('.json')
+    ) {
+      throw new SecurityError(
+        'save_workspace path must end with .flowcyto.json, .flowcyto, or .json',
+        400,
+      );
+    }
+    if (PROTECTED_JSON_BASENAMES.has(baseLower)) {
+      throw new SecurityError(
+        `Refusing to overwrite protected config file "${path.basename(relPath)}" via save_workspace`,
+        400,
+      );
     }
     this.context.workspace.updatedAt = new Date().toISOString();
     const serialized = serializeWorkspaceJson(this.context.workspace);
@@ -1485,11 +1701,21 @@ export class FlowCytoMcpEngine {
       this.touchDataset(requestedKey);
       return { key: requestedKey, dataset: direct };
     }
+    const matches: Array<{ key: string; dataset: FcsDataset }> = [];
     for (const [k, candidate] of this.context.datasets.entries()) {
       if (candidate.sampleName === requestedKey) {
-        this.touchDataset(k);
-        return { key: k, dataset: candidate };
+        matches.push({ key: k, dataset: candidate });
       }
+    }
+    if (matches.length === 1) {
+      this.touchDataset(matches[0].key);
+      return matches[0];
+    }
+    if (matches.length > 1) {
+      const sortedKeys = matches.map((m) => m.key).sort((a, b) => a.localeCompare(b));
+      throw new Error(
+        `Ambiguous sampleName "${requestedKey}" matches ${matches.length} loaded datasets (${sortedKeys.join(', ')}); pass an explicit sampleId`,
+      );
     }
     throw new Error(`Dataset "${requestedKey}" not found`);
   }
@@ -1507,12 +1733,19 @@ export class FlowCytoMcpEngine {
     let key = requestedKey;
     let ds = this.context.datasets.get(key);
     if (!ds) {
+      const matches: Array<{ key: string; dataset: FcsDataset }> = [];
       for (const [k, candidate] of this.context.datasets.entries()) {
         if (candidate.sampleName === requestedKey) {
-          key = k;
-          ds = candidate;
-          break;
+          matches.push({ key: k, dataset: candidate });
         }
+      }
+      if (matches.length === 1) {
+        key = matches[0].key;
+        ds = matches[0].dataset;
+      } else if (matches.length > 1) {
+        matches.sort((a, b) => a.key.localeCompare(b.key));
+        key = matches[0].key;
+        ds = matches[0].dataset;
       }
     }
     const wsSample = this.context.workspace.samples.find(
@@ -1546,7 +1779,7 @@ export class FlowCytoMcpEngine {
 
     const sampleRef = typeof args.sampleId === 'string' ? args.sampleId : undefined;
     const { key, dataset: rawDataset } = this.resolveDatasetEntry(sampleRef);
-    const { dataset, compensated, compMatrix } = this.getEvaluatedDataset(rawDataset);
+    const { dataset, compensated, compMatrix } = this.getEvaluatedDataset(rawDataset, key);
     const qc = runTimeSeriesQc(rawDataset);
     const gates = this.context.workspace.gates;
     const ev = evaluateGateDag(dataset, gates, {
@@ -1915,7 +2148,7 @@ export class FlowCytoMcpEngine {
               },
               serverInfo: {
                 name: 'flowcyto-mcp',
-                version: '0.1.5',
+                version: MCP_SERVER_VERSION,
               },
             },
           };
@@ -2044,7 +2277,12 @@ export class FlowCytoMcpEngine {
                   );
                 }
                 assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Migration artifact');
-                args.content = fs.readFileSync(safePath, 'utf8');
+                const migBytes = readFileBytesZeroCopy(safePath);
+                args.contentBytes = migBytes;
+                args.content =
+                  ext === '.xit' || ext === '.xitm' || ext === '.xitc' || ext === '.acs'
+                    ? ''
+                    : Buffer.from(migBytes.buffer, migBytes.byteOffset, migBytes.byteLength).toString('utf8');
                 args.fileName = args.fileName ?? path.basename(safePath);
               } else {
                 const loadedId = this.loadFileIntoContext(args.filePath);
@@ -2134,6 +2372,20 @@ export class FlowCytoMcpEngine {
               throw new Error('gate(action="check_fmo") requires fmoSampleId pointing to an FMO control sample');
             }
 
+            // Deterministically resolve explicit sampleId (rejecting ambiguous $FIL collisions
+            // instead of letting cyto-core scan datasets in LRU-mutated Map order).
+            if (
+              typeof args.sampleId === 'string' &&
+              args.sampleId.length > 0 &&
+              toolName !== 'diff' &&
+              toolName !== 'migrate' &&
+              toolName !== 'analyze_study' &&
+              toolName !== 'compare_samples'
+            ) {
+              const resolvedEntry = this.resolveDatasetEntry(args.sampleId);
+              args.sampleId = resolvedEntry.key;
+            }
+
             // Validate explicit gateId exists in workspace before evaluating plot/dimred/cell_cycle/proliferation
             if (
               (toolName === 'plot' ||
@@ -2154,8 +2406,8 @@ export class FlowCytoMcpEngine {
               if (parsedPlot.xChannel.trim().length === 0) {
                 throw new Error('plot xChannel must not be empty');
               }
-              const { dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
-              const { dataset: ds } = this.getEvaluatedDataset(rawDs);
+              const { key: plotKey, dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
+              const { dataset: ds } = this.getEvaluatedDataset(rawDs, plotKey);
               let mask: Uint8Array | null = null;
               if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
                 const ev = evaluateGateDag(ds, this.context.workspace.gates, {
@@ -2198,11 +2450,10 @@ export class FlowCytoMcpEngine {
               });
               rawResult = { format: 'png', byteLength: bytes.length, bytes };
             } else if (toolName === 'analyze_study') {
-              // Safely single-compensate datasets ONCE (avoiding double-compensation & partial-matrix crashes)
+              // Safely single-compensate datasets ONCE while running PeacoQC on RAW pre-compensation data
               const requestedIds = Array.isArray(args.sampleIds) && args.sampleIds.length > 0
                 ? (args.sampleIds as string[])
                 : Array.from(this.context.datasets.keys());
-              const existingComp = this.context.workspace.compensationMatrices.at(-1);
               const primaryRawEntry =
                 requestedIds
                   .map((k) => ({ id: k, ds: this.context.datasets.get(k) }))
@@ -2214,10 +2465,11 @@ export class FlowCytoMcpEngine {
               let effectiveComp: CompensationMatrix | undefined;
               if (primaryRawEntry?.ds) {
                 const pDs = primaryRawEntry.ds;
-                if (existingComp && canApplyCompMatrix(pDs, existingComp)) {
-                  effectiveComp = existingComp;
+                const matchedWsComp = this.selectCompMatrixForDataset(pDs, primaryRawEntry.id);
+                if (matchedWsComp) {
+                  effectiveComp = matchedWsComp;
                 } else if (
-                  !existingComp &&
+                  this.context.workspace.compensationMatrices.length === 0 &&
                   pDs.spillover &&
                   pDs.modality === 'conventional' &&
                   !isDatasetAlreadyCompensated(pDs)
@@ -2230,26 +2482,33 @@ export class FlowCytoMcpEngine {
                 }
               }
 
-              const safeDatasets = new Map<string, FcsDataset>();
+              const allCompCompatible =
+                !effectiveComp ||
+                Array.from(this.context.datasets.values()).every(
+                  (ds) =>
+                    isDatasetAlreadyCompensated(ds) ||
+                    ds.modality !== 'conventional' ||
+                    canApplyCompMatrix(ds, effectiveComp!),
+                );
+
+              const evalDatasets = new Map<string, FcsDataset>();
+              const studyDatasets = new Map<string, FcsDataset>();
               let anyCompensated = false;
               const fmoChannels: string[] = [];
               for (const [k, rawDs] of this.context.datasets.entries()) {
-                let prepared: FcsDataset;
+                let compDs = rawDs;
                 if (isDatasetAlreadyCompensated(rawDs)) {
                   anyCompensated = true;
-                  prepared = { ...rawDs, spillover: undefined };
-                } else if (
-                  effectiveComp &&
-                  rawDs.modality === 'conventional' &&
-                  canApplyCompMatrix(rawDs, effectiveComp)
-                ) {
-                  const compDs = applyCompensation(rawDs, effectiveComp);
+                } else if (effectiveComp && canApplyCompMatrix(rawDs, effectiveComp)) {
+                  compDs = applyCompensation(rawDs, effectiveComp);
                   anyCompensated = true;
-                  prepared = { ...compDs, spillover: undefined };
-                } else {
-                  prepared = { ...rawDs, spillover: undefined };
                 }
-                safeDatasets.set(k, prepared);
+                evalDatasets.set(k, compDs);
+                if (allCompCompatible && (!effectiveComp || primaryRawEntry?.ds?.modality === 'conventional')) {
+                  studyDatasets.set(k, { ...rawDs, spillover: undefined });
+                } else {
+                  studyDatasets.set(k, { ...compDs, spillover: undefined });
+                }
                 if (primaryRawEntry?.ds && classifySampleRole(rawDs) === 'fmo') {
                   const chName = inferFmoChannel(rawDs, primaryRawEntry.ds);
                   if (chName) fmoChannels.push(chName);
@@ -2258,12 +2517,15 @@ export class FlowCytoMcpEngine {
 
               const wsProxy = {
                 ...this.context.workspace,
-                compensationMatrices: [] as CompensationMatrix[],
+                compensationMatrices:
+                  allCompCompatible && effectiveComp && primaryRawEntry?.ds?.modality === 'conventional'
+                    ? [effectiveComp]
+                    : ([] as CompensationMatrix[]),
                 gates: [...this.context.workspace.gates],
                 provenance: [...this.context.workspace.provenance],
               };
               rawResult = executeCytoTool(toolName, args, {
-                datasets: safeDatasets,
+                datasets: studyDatasets,
                 workspace: wsProxy,
                 activeSampleId: this.context.activeSampleId,
               });
@@ -2280,15 +2542,21 @@ export class FlowCytoMcpEngine {
               }
 
               if (rawResult && typeof rawResult === 'object') {
+                const primaryRaw = this.context.datasets.get(rawResult.primarySampleId) ?? primaryRawEntry?.ds;
+                if (primaryRaw && !allCompCompatible) {
+                  const minGood = typeof args.minGoodFraction === 'number' ? args.minGoodFraction : undefined;
+                  rawResult.qc = runTimeSeriesQc(primaryRaw, { minGoodFraction: minGood });
+                }
                 rawResult.compensationApplied = anyCompensated;
-                const primaryEvalDs = safeDatasets.get(rawResult.primarySampleId);
+                const primaryEvalDs = evalDatasets.get(rawResult.primarySampleId) ?? primaryRaw;
                 if (primaryEvalDs) {
                   rawResult.diagnostics = sanitizeDiagnostics(
                     diagnosePanel(primaryEvalDs, {
                       comp: effectiveComp,
-                      model: this.context.workspace.unmixingModels.at(-1),
+                      model: this.selectUnmixModelForDataset(primaryRaw ?? primaryEvalDs, rawResult.primarySampleId),
                       transforms: this.context.workspace.transforms,
                       fmoChannels,
+                      qc: rawResult.qc,
                     }),
                   );
                 }
@@ -2296,14 +2564,15 @@ export class FlowCytoMcpEngine {
             } else if (toolName === 'verify_reproducibility') {
               const parsedVerify = TOOL_SCHEMAS.verify_reproducibility.parse(args);
               const { key, dataset: rawDs } = this.resolveDatasetEntry(parsedVerify.sampleId);
-              const { dataset, compensated, compMatrix } = this.getEvaluatedDataset(rawDs);
+              const { dataset, compensated, compMatrix, unmixed, unmixingModel } =
+                this.getEvaluatedDataset(rawDs, key);
               const relPath = this.samplePaths.get(key);
               let fileBytes: Uint8Array | undefined;
               if (relPath) {
                 try {
                   const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relPath);
                   if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
-                    fileBytes = new Uint8Array(fs.readFileSync(safePath));
+                    fileBytes = readFileBytesZeroCopy(safePath);
                   }
                 } catch {
                   fileBytes = undefined;
@@ -2315,17 +2584,17 @@ export class FlowCytoMcpEngine {
                 rawDataset: rawDs,
                 gates: this.context.workspace.gates,
                 transforms: this.context.workspace.transforms,
-                compensation: compensated && compMatrix ? compMatrix : this.context.workspace.compensationMatrices.at(-1),
-                unmixing: this.context.workspace.unmixingModels.at(-1),
+                compensation: compensated && compMatrix ? compMatrix : undefined,
+                unmixing: unmixed && unmixingModel ? unmixingModel : undefined,
                 workspace: this.context.workspace,
                 fileBytes,
                 repeats: parsedVerify.repeats,
                 rootMask,
               });
             } else if (toolName === 'diagnose_panel') {
-              const evalCtx = this.buildCompensatedContext();
-              const { dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
-              const { compensated, compMatrix } = this.getEvaluatedDataset(rawDs);
+              const { key: diagKey, dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
+              const { dataset: evalDs, compensated, compMatrix, unmixed, unmixingModel } =
+                this.getEvaluatedDataset(rawDs, diagKey);
               if (!Array.isArray(args.fmoChannels) || args.fmoChannels.length === 0) {
                 const autoFmo: string[] = [];
                 for (const [, cand] of this.context.datasets.entries()) {
@@ -2336,16 +2605,35 @@ export class FlowCytoMcpEngine {
                 }
                 if (autoFmo.length > 0) args.fmoChannels = autoFmo;
               }
-              const diagCtx = {
-                ...evalCtx,
-                workspace: {
-                  ...this.context.workspace,
-                  compensationMatrices: compensated && compMatrix ? [compMatrix] : [],
-                },
-              };
+              const fmoChannels = Array.isArray(args.fmoChannels)
+                ? (args.fmoChannels as string[])
+                : undefined;
+              const qc = runTimeSeriesQc(rawDs);
               rawResult = sanitizeDiagnostics(
-                executeCytoTool(toolName, args, diagCtx) as PanelDiagnosticsResult,
+                diagnosePanel(evalDs, {
+                  comp: compensated && compMatrix ? compMatrix : undefined,
+                  model: unmixed && unmixingModel ? unmixingModel : undefined,
+                  transforms: this.context.workspace.transforms,
+                  fmoChannels,
+                  qc,
+                }),
               );
+            } else if (toolName === 'stats' && args.excludeQc === true) {
+              const { key: statsKey, dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
+              const { dataset: evalDs } = this.getEvaluatedDataset(rawDs, statsKey);
+              const rootMask = runTimeSeriesQc(rawDs).mask;
+              const statsChannels = Array.isArray(args.channels) ? (args.channels as string[]) : undefined;
+              const stats = computePopulationStats(evalDs, this.context.workspace.gates, {
+                channels: statsChannels,
+                transforms: this.context.workspace.transforms,
+                rootMask,
+              });
+              rawResult = {
+                sampleName: evalDs.sampleName,
+                format: typeof args.format === 'string' ? args.format : 'json',
+                excludeQc: true,
+                stats,
+              };
             } else if (
               toolName === 'stats' ||
               toolName === 'plot' ||
@@ -2370,7 +2658,101 @@ export class FlowCytoMcpEngine {
                 }
               }
             } else {
+              const sourceKeyBefore =
+                toolName === 'compensate' || toolName === 'unmix'
+                  ? (typeof args.sampleId === 'string' && args.sampleId.length > 0
+                      ? args.sampleId
+                      : this.context.activeSampleId)
+                  : undefined;
               rawResult = executeCytoTool(toolName, args, this.context);
+              // Persist per-sample compensation/unmixing bindings & derived outputSampleId refs
+              if (toolName === 'compensate' && rawResult && typeof rawResult === 'object') {
+                const outId = typeof rawResult.outputSampleId === 'string' ? rawResult.outputSampleId : undefined;
+                const comp = this.context.workspace.compensationMatrices.at(-1);
+                if (comp) {
+                  const srcRef = sourceKeyBefore
+                    ? this.context.workspace.samples.find(
+                        (s) => s.id === sourceKeyBefore || s.name === sourceKeyBefore,
+                      )
+                    : undefined;
+                  if (srcRef) srcRef.compensationId = comp.id;
+                  const srcPath =
+                    (sourceKeyBefore ? this.samplePaths.get(sourceKeyBefore) : undefined) ??
+                    srcRef?.filePath;
+                  if (outId) {
+                    const outDs = this.context.datasets.get(outId);
+                    if (srcPath) this.samplePaths.set(outId, srcPath);
+                    const existingOutIdx = this.context.workspace.samples.findIndex((s) => s.id === outId);
+                    const outRef = {
+                      id: outId,
+                      name: outDs?.sampleName ?? outId,
+                      ...(srcPath ? { filePath: srcPath } : {}),
+                      groupId: srcRef?.groupId ?? 'all_samples',
+                      modality: outDs?.modality ?? srcRef?.modality ?? 'conventional',
+                      ...(srcRef?.role ? { role: srcRef.role } : {}),
+                      compensationId: comp.id,
+                      eventCount: outDs?.eventCount ?? srcRef?.eventCount,
+                    };
+                    if (existingOutIdx >= 0) {
+                      this.context.workspace.samples[existingOutIdx] = outRef;
+                    } else {
+                      this.context.workspace.samples.push(outRef);
+                    }
+                    const lastProv = this.context.workspace.provenance.at(-1);
+                    if (lastProv && lastProv.tool === 'compensate') {
+                      lastProv.params = {
+                        ...(lastProv.params ?? {}),
+                        derivedFromSampleId: sourceKeyBefore,
+                        outputSampleId: outId,
+                        compensationId: comp.id,
+                      };
+                    }
+                  }
+                }
+              } else if (toolName === 'unmix' && rawResult && typeof rawResult === 'object') {
+                const outId = typeof rawResult.outputSampleId === 'string' ? rawResult.outputSampleId : undefined;
+                const model = this.context.workspace.unmixingModels.at(-1);
+                if (model) {
+                  const srcRef = sourceKeyBefore
+                    ? this.context.workspace.samples.find(
+                        (s) => s.id === sourceKeyBefore || s.name === sourceKeyBefore,
+                      )
+                    : undefined;
+                  if (srcRef) srcRef.unmixingId = model.id;
+                  const srcPath =
+                    (sourceKeyBefore ? this.samplePaths.get(sourceKeyBefore) : undefined) ??
+                    srcRef?.filePath;
+                  if (outId) {
+                    const outDs = this.context.datasets.get(outId);
+                    if (srcPath) this.samplePaths.set(outId, srcPath);
+                    const existingOutIdx = this.context.workspace.samples.findIndex((s) => s.id === outId);
+                    const outRef = {
+                      id: outId,
+                      name: outDs?.sampleName ?? outId,
+                      ...(srcPath ? { filePath: srcPath } : {}),
+                      groupId: srcRef?.groupId ?? 'all_samples',
+                      modality: outDs?.modality ?? 'spectral',
+                      ...(srcRef?.role ? { role: srcRef.role } : {}),
+                      unmixingId: model.id,
+                      eventCount: outDs?.eventCount ?? srcRef?.eventCount,
+                    };
+                    if (existingOutIdx >= 0) {
+                      this.context.workspace.samples[existingOutIdx] = outRef;
+                    } else {
+                      this.context.workspace.samples.push(outRef);
+                    }
+                    const lastProv = this.context.workspace.provenance.at(-1);
+                    if (lastProv && lastProv.tool === 'unmix') {
+                      lastProv.params = {
+                        ...(lastProv.params ?? {}),
+                        derivedFromSampleId: sourceKeyBefore,
+                        outputSampleId: outId,
+                        unmixingId: model.id,
+                      };
+                    }
+                  }
+                }
+              }
               this.enforceDatasetCacheLimit();
             }
 
@@ -2577,7 +2959,7 @@ export class FlowCytoMcpEngine {
             };
           } else if (uri === 'flowcyto://workspace/stats') {
             const { key, dataset: rawDs } = this.resolveDatasetEntry();
-            const { dataset, compensated } = this.getEvaluatedDataset(rawDs);
+            const { dataset, compensated } = this.getEvaluatedDataset(rawDs, key);
             const qc = runTimeSeriesQc(rawDs);
             payload = {
               sampleId: key,
@@ -2763,6 +3145,8 @@ export interface HttpMcpServerOptions extends McpServerOptions {
   host?: string;
   token?: string;
   maxBodyBytes?: number;
+  /** Idle session TTL in milliseconds before automatic eviction (default 15 minutes). */
+  sessionTtlMs?: number;
 }
 
 export interface RunningHttpMcpServer {
@@ -2802,8 +3186,20 @@ export async function startHttpMcpServer(
       ? new Map<string, FcsDataset>(defaultEngine.context.datasets)
       : undefined;
   const MAX_ISSUED_SESSIONS = 1024;
-  const sessionEngines = new Map<string, FlowCytoMcpEngine>();
+  const sessionTtlMs = Math.max(100, options.sessionTtlMs ?? DEFAULT_HTTP_SESSION_TTL_MS);
+  const sessionEngines = new Map<string, { engine: FlowCytoMcpEngine; lastAccessedAt: number }>();
   let actualPort = 0;
+
+  const sweepExpiredSessions = (now = Date.now()): void => {
+    for (const [sid, entry] of sessionEngines.entries()) {
+      if (now - entry.lastAccessedAt > sessionTtlMs) {
+        sessionEngines.delete(sid);
+      }
+    }
+  };
+  const sweepIntervalMs = Math.min(60_000, Math.max(50, Math.floor(sessionTtlMs / 2)));
+  const sessionSweepTimer = setInterval(() => sweepExpiredSessions(), sweepIntervalMs);
+  sessionSweepTimer.unref?.();
 
   const createIsolatedSessionEngine = (): FlowCytoMcpEngine =>
     new FlowCytoMcpEngine({
@@ -2883,6 +3279,7 @@ export async function startHttpMcpServer(
         res.end(JSON.stringify({ error: 'Missing Mcp-Session-Id header' }));
         return;
       }
+      sweepExpiredSessions();
       if (!sessionEngines.has(incomingSession)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
@@ -2911,14 +3308,18 @@ export async function startHttpMcpServer(
     }
 
     const incomingSession = req.headers['mcp-session-id'];
-    let targetEngine: FlowCytoMcpEngine = defaultEngine;
+    let targetEngine: FlowCytoMcpEngine | undefined;
     if (incomingSession !== undefined) {
-      if (typeof incomingSession !== 'string' || !sessionEngines.has(incomingSession)) {
+      const now = Date.now();
+      sweepExpiredSessions(now);
+      const entry = typeof incomingSession === 'string' ? sessionEngines.get(incomingSession) : undefined;
+      if (!entry) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
-      targetEngine = sessionEngines.get(incomingSession)!;
+      entry.lastAccessedAt = now;
+      targetEngine = entry.engine;
     }
 
     const chunks: Buffer[] = [];
@@ -2969,18 +3370,25 @@ export async function startHttpMcpServer(
           Object.prototype.hasOwnProperty.call(parsed, 'id') &&
           (parsed as { id?: unknown }).id !== undefined;
 
-        const sessionCandidateEngine = isNewInit ? createIsolatedSessionEngine() : targetEngine;
+        // Avoid leaking mutable state across unrelated sessionless clients:
+        // requests omitting Mcp-Session-Id run on an ephemeral isolated engine (never mutating shared defaultEngine).
+        const sessionCandidateEngine = targetEngine ?? createIsolatedSessionEngine();
         const resp = await sessionCandidateEngine.handleRequestAsync(parsed);
         if (res.writableEnded || res.destroyed) return;
 
         let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
         if (isNewInit && resp && !Array.isArray(resp) && !resp.error) {
+          const now = Date.now();
+          sweepExpiredSessions(now);
           activeSession = crypto.randomUUID();
           if (sessionEngines.size >= MAX_ISSUED_SESSIONS) {
             const oldest = sessionEngines.keys().next().value;
             if (oldest !== undefined) sessionEngines.delete(oldest);
           }
-          sessionEngines.set(activeSession, sessionCandidateEngine);
+          sessionEngines.set(activeSession, {
+            engine: sessionCandidateEngine,
+            lastAccessedAt: now,
+          });
         }
         const headers: Record<string, string> = {};
         if (resp) headers['Content-Type'] = 'application/json';
@@ -3019,6 +3427,7 @@ export async function startHttpMcpServer(
     host,
     engine: defaultEngine,
     close: () => {
+      clearInterval(sessionSweepTimer);
       sessionEngines.clear();
       return new Promise<void>((resolve) => server.close(() => resolve()));
     },

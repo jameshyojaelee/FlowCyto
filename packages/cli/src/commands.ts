@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as cytoCore from '@flowcyto/cyto-core';
 import {
   analyzeCellCycle,
   analyzeMultiplexBeads,
@@ -67,6 +69,7 @@ import {
   type NotionReportInput,
   type PanelDiagnosticsResult,
   type PopulationStats,
+  type SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
 import {
   BUILTIN_GATING_TEMPLATES,
@@ -88,7 +91,28 @@ export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_QC_FAIL = 3;
 export const EXIT_VERIFY_FAIL = 4;
-const CLI_VERSION = '0.1.12';
+
+function loadCliVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback below
+  }
+  return '0.1.12';
+}
+
+const CLI_VERSION = loadCliVersion();
+
+const parseHeader: (input: Uint8Array | ArrayBuffer, filename?: string) => FcsDataset =
+  (
+    cytoCore as {
+      parseFcsHeaderOnly?: (input: Uint8Array | ArrayBuffer, filename?: string) => FcsDataset;
+    }
+  ).parseFcsHeaderOnly ?? parseFcs;
 
 export class CliError extends Error {
   readonly exitCode: number;
@@ -133,6 +157,12 @@ const VALUE_FLAGS = new Set([
   'channels',
   'max-events',
   'clusters',
+  'grid-size',
+  'resolution',
+  'n-neighbors',
+  'n-epochs',
+  'min-dist',
+  'components',
   'seed',
   'x',
   'y',
@@ -153,6 +183,7 @@ const VALUE_FLAGS = new Set([
   'undivided-peak',
   'apc-channel',
   'pe-channel',
+  'fsc-channel',
   'analyte-count',
   'analyte-names',
   'baseline',
@@ -268,28 +299,79 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }) as ParsedCliArgs;
 }
 
-function loadDatasetFile(filePath: string): FcsDataset {
+function readFileBytesZeroCopy(filePath: string): Uint8Array {
   const resolved = path.resolve(filePath);
   if (!fs.existsSync(resolved)) {
     throw new CliError(`File not found: ${filePath}`, EXIT_ERROR);
   }
-  const bytes = new Uint8Array(fs.readFileSync(resolved));
-  const lower = resolved.toLowerCase();
-  if (lower.endsWith('.lmd')) return parseLmd(bytes).primary;
+  const buf = fs.readFileSync(resolved);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function parseDatasetFromBytes(
+  bytes: Uint8Array,
+  filePath: string,
+  options: { headerOnly?: boolean } = {},
+): { dataset: FcsDataset; extraDatasets: FcsDataset[] } {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.lmd')) {
+    const lmd = parseLmd(bytes);
+    const extras = lmd.datasets.filter((d) => d !== lmd.primary);
+    return { dataset: lmd.primary, extraDatasets: extras };
+  }
   if (lower.endsWith('.acs')) {
     const acs = parseAcs(bytes);
-    const fcsKey = listAcsFcsKeys(acs)[0];
+    const fcsKeys = listAcsFcsKeys(acs);
+    const fcsKey = fcsKeys[0];
     if (!fcsKey) throw new CliError(`No .fcs dataset found inside ACS archive ${filePath}`);
-    return parseFcs(acs.files[fcsKey]);
+    const parseFn = options.headerOnly ? parseHeader : parseFcs;
+    const primary = parseFn(acs.files[fcsKey], fcsKey);
+    const extras: FcsDataset[] = [];
+    for (let i = 1; i < fcsKeys.length; i++) {
+      try {
+        extras.push(parseFn(acs.files[fcsKeys[i]], fcsKeys[i]));
+      } catch {
+        // Ignore corrupt secondary FCS entries during summary inspection
+      }
+    }
+    return { dataset: primary, extraDatasets: extras };
   }
-  return parseFcs(bytes);
+  const ds = options.headerOnly ? parseHeader(bytes, path.basename(filePath)) : parseFcs(bytes);
+  return { dataset: ds, extraDatasets: ds.extraDatasets ?? [] };
+}
+
+function loadDatasetFile(filePath: string): FcsDataset {
+  const bytes = readFileBytesZeroCopy(filePath);
+  return parseDatasetFromBytes(bytes, filePath).dataset;
+}
+
+function loadDatasetFileWithBytes(filePath: string): { dataset: FcsDataset; fileBytes: Uint8Array } {
+  const fileBytes = readFileBytesZeroCopy(filePath);
+  return {
+    dataset: parseDatasetFromBytes(fileBytes, filePath).dataset,
+    fileBytes,
+  };
 }
 
 function loadWorkspaceOrNew(wsPath?: string): FlowCytoWorkspace {
-  if (wsPath && fs.existsSync(wsPath)) {
-    return parseWorkspaceJson(fs.readFileSync(wsPath, 'utf8'));
+  if (wsPath && fs.existsSync(path.resolve(wsPath))) {
+    return parseWorkspaceJson(fs.readFileSync(path.resolve(wsPath), 'utf8'));
   }
   return createEmptyWorkspace('FlowCyto CLI Workspace');
+}
+
+function loadExistingWorkspaceOrThrow(wsPath?: string): {
+  workspace: FlowCytoWorkspace;
+  loadedFromDisk: boolean;
+} {
+  if (!wsPath) {
+    return { workspace: createEmptyWorkspace('FlowCyto CLI Workspace'), loadedFromDisk: false };
+  }
+  const resolved = path.resolve(wsPath);
+  if (!fs.existsSync(resolved)) {
+    throw new CliError(`Workspace file not found: ${wsPath}`, EXIT_ERROR);
+  }
+  return { workspace: parseWorkspaceJson(fs.readFileSync(resolved, 'utf8')), loadedFromDisk: true };
 }
 
 function saveWorkspaceIfRequested(wsPath: string | undefined, ws: FlowCytoWorkspace): void {
@@ -356,9 +438,171 @@ function isDatasetAlreadyCompensated(ds: FcsDataset): boolean {
   return alreadyComp === 'true' || alreadyComp === '1';
 }
 
+function matchesCompChannel(ds: FcsDataset, name: string): boolean {
+  if (ds.channels.some((c) => c.name === name)) return true;
+  const stripped = name.replace(/^(?:FJ)?Comp-/i, '');
+  if (stripped !== name && ds.channels.some((c) => c.name === stripped)) return true;
+  const trimmed = name.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const oneBased = Number.parseInt(trimmed, 10) - 1;
+    if (oneBased >= 0 && oneBased < ds.channels.length) return true;
+  }
+  return false;
+}
+
 function canApplyCompMatrix(ds: FcsDataset, comp: CompensationMatrix): boolean {
   if (!comp || comp.channels.length === 0) return false;
-  return comp.channels.every((ch) => ds.channels.some((c) => c.name === ch));
+  return comp.channels.every((ch) => matchesCompChannel(ds, ch));
+}
+
+function canApplyUnmixModel(ds: FcsDataset, model: SpectralUnmixingModel): boolean {
+  if (!model || model.detectors.length === 0) return false;
+  return model.detectors.every((det) => ds.channels.some((c) => c.name === det));
+}
+
+function findWorkspaceSampleRef(
+  ws: FlowCytoWorkspace,
+  ds: FcsDataset,
+  sampleKey?: string,
+) {
+  if (sampleKey) {
+    const base = path.basename(sampleKey);
+    const byKey = ws.samples.find(
+      (s) =>
+        s.id === sampleKey ||
+        s.filePath === sampleKey ||
+        (s.filePath && path.basename(s.filePath) === base) ||
+        s.id === base,
+    );
+    if (byKey) return byKey;
+  }
+  return ws.samples.find((s) => s.name === ds.sampleName || s.id === ds.sampleName);
+}
+
+function selectCompMatrixForDataset(
+  ds: FcsDataset,
+  ws: FlowCytoWorkspace,
+  sampleKey?: string,
+): CompensationMatrix | undefined {
+  const sampleRef = findWorkspaceSampleRef(ws, ds, sampleKey);
+  if (sampleRef?.compensationId) {
+    const bound = ws.compensationMatrices.find((m) => m.id === sampleRef.compensationId);
+    if (bound && canApplyCompMatrix(ds, bound)) return bound;
+  }
+  for (let i = ws.compensationMatrices.length - 1; i >= 0; i--) {
+    const candidate = ws.compensationMatrices[i];
+    if (canApplyCompMatrix(ds, candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function selectUnmixModelForDataset(
+  ds: FcsDataset,
+  ws: FlowCytoWorkspace,
+  sampleKey?: string,
+): SpectralUnmixingModel | undefined {
+  const sampleRef = findWorkspaceSampleRef(ws, ds, sampleKey);
+  if (sampleRef?.unmixingId) {
+    const bound = ws.unmixingModels.find((m) => m.id === sampleRef.unmixingId);
+    if (bound && canApplyUnmixModel(ds, bound)) return bound;
+  }
+  for (let i = ws.unmixingModels.length - 1; i >= 0; i--) {
+    const candidate = ws.unmixingModels[i];
+    if (canApplyUnmixModel(ds, candidate)) return candidate;
+  }
+  return undefined;
+}
+
+interface PreparedDatasetResult {
+  dataset: FcsDataset;
+  compensated: boolean;
+  unmixed: boolean;
+  compMatrix?: CompensationMatrix;
+  unmixingModel?: SpectralUnmixingModel;
+  appliedEmbeddedSpillover: boolean;
+}
+
+/**
+ * Prepare a dataset for evaluation with 3-way Studio / CLI / MCP parity:
+ * 1. Honor `--raw` (no unmixing, no compensation).
+ * 2. Apply matching workspace unmixing model (`ws.unmixingModels`) if present.
+ * 3. Never double-compensate datasets already marked `FLOWCYTO_COMPENSATED`.
+ * 4. Apply matching per-sample workspace compensation matrix (`ws.compensationMatrices`)
+ *    regardless of `ds.modality` (e.g. conventional panels classified as spectral).
+ * 5. Only auto-apply embedded `$SPILLOVER` when NO explicit workspace was loaded from disk
+ *    (respecting explicit `ws.compensationMatrices: []` in `.flowcyto.json`).
+ */
+function prepareDatasetForEvaluation(
+  ds: FcsDataset,
+  ws: FlowCytoWorkspace,
+  options: {
+    rawFlag: boolean;
+    hasExplicitWorkspace?: boolean;
+    sampleKey?: string;
+  },
+): PreparedDatasetResult {
+  if (options.rawFlag) {
+    return {
+      dataset: ds,
+      compensated: false,
+      unmixed: false,
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
+  const unmixModel = selectUnmixModelForDataset(ds, ws, options.sampleKey);
+  if (unmixModel) {
+    return {
+      dataset: unmixSpectral(ds, unmixModel).dataset,
+      compensated: false,
+      unmixed: true,
+      unmixingModel: unmixModel,
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
+  if (isDatasetAlreadyCompensated(ds)) {
+    return {
+      dataset: ds,
+      compensated: true,
+      unmixed: false,
+      compMatrix: selectCompMatrixForDataset(ds, ws, options.sampleKey),
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
+  const wsComp = selectCompMatrixForDataset(ds, ws, options.sampleKey);
+  if (wsComp) {
+    return {
+      dataset: applyCompensation(ds, wsComp),
+      compensated: true,
+      unmixed: false,
+      compMatrix: wsComp,
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
+  if (!options.hasExplicitWorkspace && ds.spillover && ds.modality === 'conventional') {
+    const embedded = buildCompensationMatrix(
+      ds.spillover,
+      `embedded_${ds.sampleName}`,
+      `${ds.sampleName} Embedded`,
+    );
+    return {
+      dataset: applyCompensation(ds, embedded),
+      compensated: true,
+      unmixed: false,
+      compMatrix: embedded,
+      appliedEmbeddedSpillover: true,
+    };
+  }
+
+  return {
+    dataset: ds,
+    compensated: false,
+    unmixed: false,
+    appliedEmbeddedSpillover: false,
+  };
 }
 
 function sanitizeDiagnostics(diag: PanelDiagnosticsResult): PanelDiagnosticsResult {
@@ -403,36 +647,23 @@ function maybeCompensateDataset(
   ds: FcsDataset,
   ws: FlowCytoWorkspace,
   rawFlag: boolean,
+  options: { hasExplicitWorkspace?: boolean; sampleKey?: string } = {},
 ): FcsDataset {
-  if (rawFlag) return ds;
-  if (isDatasetAlreadyCompensated(ds)) return ds;
-  const sampleRef = ws.samples.find(
-    (s) => s.name === ds.sampleName || s.id === ds.sampleName,
-  );
-  const preferredMat = sampleRef?.compensationId
-    ? ws.compensationMatrices.find((m) => m.id === sampleRef.compensationId)
-    : ws.compensationMatrices[ws.compensationMatrices.length - 1];
-
-  if (preferredMat && canApplyCompMatrix(ds, preferredMat)) {
-    return applyCompensation(ds, preferredMat);
-  }
-
-  if (ds.spillover && ds.modality === 'conventional') {
-    const embedded = buildCompensationMatrix(
-      ds.spillover,
-      `embedded_${ds.sampleName}`,
-      `${ds.sampleName} Embedded`,
-    );
-    return applyCompensation(ds, embedded);
-  }
-
-  return ds;
+  return prepareDatasetForEvaluation(ds, ws, {
+    rawFlag,
+    hasExplicitWorkspace: options.hasExplicitWorkspace,
+    sampleKey: options.sampleKey,
+  }).dataset;
 }
 
 function sanitizeAcsFcsName(rawName: string): string {
   const leaf = rawName.split(/[\\/]/).filter(Boolean).pop() ?? 'sample.fcs';
   const cleaned = leaf.replace(/[^a-zA-Z0-9._-]/g, '_') || 'sample';
   return /\.fcs$/i.test(cleaned) ? cleaned : `${cleaned}.fcs`;
+}
+
+function sanitizeStemAscii(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_') || 'sample';
 }
 
 function disambiguateSampleFiles(
@@ -444,28 +675,50 @@ function disambiguateSampleFiles(
     baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
   }
   const usedKeys = new Set<string>();
+  const usedSafeStems = new Set<string>();
   return files.map((fp) => {
     const resolved = path.resolve(fp);
     const base = path.basename(resolved);
-    const stem = path.basename(resolved, path.extname(resolved));
-    if ((baseCounts.get(base) ?? 0) <= 1 && !usedKeys.has(base)) {
+    const rawStem = path.basename(resolved, path.extname(resolved));
+    const asciiStem = sanitizeStemAscii(rawStem);
+    if (
+      (baseCounts.get(base) ?? 0) <= 1 &&
+      !usedKeys.has(base) &&
+      !usedSafeStems.has(asciiStem)
+    ) {
       usedKeys.add(base);
-      return { fp, key: base, safeStem: stem };
+      usedSafeStems.add(asciiStem);
+      return { fp, key: base, safeStem: asciiStem };
     }
     const parts = resolved.split(path.sep).filter(Boolean);
     let key = base;
-    let safeStem = stem;
+    let safeStem = asciiStem;
+    let found = false;
     for (let depth = 2; depth <= parts.length; depth++) {
       const slice = parts.slice(-depth);
-      const cand = slice.join('/');
-      if (!usedKeys.has(cand)) {
-        key = cand;
-        const prefix = slice.slice(0, -1).join('__').replace(/[^a-zA-Z0-9._-]/g, '_');
-        safeStem = `${prefix}__${stem}`;
+      const candKey = slice.join('/');
+      const prefix = slice
+        .slice(0, -1)
+        .join('__')
+        .replace(/[^a-zA-Z0-9._-]/g, '_');
+      const candStem = `${prefix}__${asciiStem}`;
+      if (!usedKeys.has(candKey) && !usedSafeStems.has(candStem)) {
+        key = candKey;
+        safeStem = candStem;
+        found = true;
         break;
       }
     }
+    if (!found) {
+      let suffix = 2;
+      while (usedKeys.has(`${key}#${suffix}`) || usedSafeStems.has(`${safeStem}_${suffix}`)) {
+        suffix++;
+      }
+      if (usedKeys.has(key)) key = `${key}#${suffix}`;
+      if (usedSafeStems.has(safeStem)) safeStem = `${safeStem}_${suffix}`;
+    }
     usedKeys.add(key);
+    usedSafeStems.add(safeStem);
     return { fp, key, safeStem };
   });
 }
@@ -604,6 +857,8 @@ function loadControlsFromDir(
   return { unstained, singleStains, fmoChannels, fmoDatasets };
 }
 
+const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
 function exportMultiSampleStatsTable(
   perSample: ReadonlyArray<{ sampleName: string; stats: readonly PopulationStats[] }>,
   format: 'csv' | 'tsv',
@@ -614,12 +869,21 @@ function exportMultiSampleStatsTable(
   }
   const sep = format === 'tsv' ? '\t' : ',';
   const esc = (v: string | number): string => {
-    const s = String(v);
-    if (s.includes(sep) || s.includes('"') || s.includes('\n')) {
-      return `"${s.replace(/"/g, '""')}"`;
+    if (typeof v === 'number') {
+      return Number.isFinite(v) ? String(v) : '';
+    }
+    let s = String(v);
+    if (CSV_FORMULA_PREFIX_RE.test(s)) {
+      s = `'${s}`;
+    }
+    if (s.includes(sep) || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+      return `"${s.replaceAll('"', '""')}"`;
     }
     return s;
   };
+  const fmtNum = (v: number, digits: number): string | number =>
+    Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
+
   const channelOrder: string[] = [];
   const channelSet = new Set<string>();
   for (const entry of perSample) {
@@ -640,7 +904,7 @@ function exportMultiSampleStatsTable(
     'Count',
     'PctParent',
     'PctTotal',
-    ...channelOrder.flatMap((c) => [`${c}_Median`, `${c}_gMFI`, `${c}_Mean`, `${c}_rCV`]),
+    ...channelOrder.flatMap((c) => [`${c}_MFI`, `${c}_gMFI`, `${c}_Median`, `${c}_rSD`]),
   ];
   const lines: string[] = [header.map(esc).join(sep)];
   for (const entry of perSample) {
@@ -651,13 +915,18 @@ function exportMultiSampleStatsTable(
         row.gateName,
         row.parentId ?? 'root',
         row.count,
-        row.pctParent.toFixed(3),
-        row.pctTotal.toFixed(3),
+        fmtNum(row.pctParent, 3),
+        fmtNum(row.pctTotal, 3),
       ];
       for (const chName of channelOrder) {
         const cs = row.channels[chName];
         if (cs) {
-          cells.push(cs.median.toFixed(2), cs.gMFI.toFixed(2), cs.mean.toFixed(2), cs.rCV.toFixed(2));
+          cells.push(
+            fmtNum(cs.mean, 2),
+            fmtNum(cs.gMFI, 2),
+            fmtNum(cs.median, 2),
+            fmtNum(cs.rSD, 2),
+          );
         } else {
           cells.push('', '', '', '');
         }
@@ -807,10 +1076,10 @@ function runAnalyzeStudySafe(
     applyToWorkspace?: boolean;
     channels?: string[];
     rawFlag?: boolean;
+    hasExplicitWorkspace?: boolean;
   },
 ) {
   const rawFlag = Boolean(options.rawFlag);
-  const existingComp = ws.compensationMatrices.at(-1);
   const allEntries = Array.from(rawDatasets.entries()).map(([id, ds]) => ({
     id,
     ds,
@@ -821,10 +1090,11 @@ function runAnalyzeStudySafe(
   let effectiveComp: CompensationMatrix | undefined;
   if (!rawFlag && primaryEntry) {
     const pDs = primaryEntry.ds;
-    if (existingComp && canApplyCompMatrix(pDs, existingComp)) {
-      effectiveComp = existingComp;
+    const matchedWsComp = selectCompMatrixForDataset(pDs, ws, primaryEntry.id);
+    if (matchedWsComp) {
+      effectiveComp = matchedWsComp;
     } else if (
-      !existingComp &&
+      !options.hasExplicitWorkspace &&
       pDs.spillover &&
       pDs.modality === 'conventional' &&
       !isDatasetAlreadyCompensated(pDs)
@@ -837,7 +1107,6 @@ function runAnalyzeStudySafe(
     }
   }
 
-  const safeDatasets = new Map<string, FcsDataset>();
   const evalDatasets = new Map<string, FcsDataset>();
   let anyCompensated = false;
   const fmoChannels: string[] = [];
@@ -847,13 +1116,12 @@ function runAnalyzeStudySafe(
     if (!rawFlag) {
       if (isDatasetAlreadyCompensated(rawDs)) {
         anyCompensated = true;
-      } else if (effectiveComp && rawDs.modality === 'conventional' && canApplyCompMatrix(rawDs, effectiveComp)) {
+      } else if (effectiveComp && canApplyCompMatrix(rawDs, effectiveComp)) {
         evalDs = applyCompensation(rawDs, effectiveComp);
         anyCompensated = true;
       }
     }
     evalDatasets.set(id, evalDs);
-    safeDatasets.set(id, { ...evalDs, spillover: undefined });
 
     if (primaryEntry && classifySampleRole(rawDs) === 'fmo') {
       const stem = rawDs.sampleName.replace(/\.(fcs|lmd)$/i, '');
@@ -869,21 +1137,56 @@ function runAnalyzeStudySafe(
     }
   }
 
+  // Run analyzeStudy on RAW uncompensated datasets when all entries are compatible with effectiveComp
+  // so PeacoQC runs strictly pre-compensation (never post-compensation!).
+  const allCompCompatible =
+    !effectiveComp ||
+    Array.from(rawDatasets.values()).every(
+      (ds) =>
+        isDatasetAlreadyCompensated(ds) ||
+        ds.modality !== 'conventional' ||
+        canApplyCompMatrix(ds, effectiveComp!),
+    );
+
+  const studyInputDatasets = new Map<string, FcsDataset>();
+  let wsProxyComp: CompensationMatrix[] = [];
+
+  if (rawFlag) {
+    for (const [id, rawDs] of rawDatasets.entries()) {
+      studyInputDatasets.set(id, { ...rawDs, spillover: undefined });
+    }
+  } else if (allCompCompatible && (!effectiveComp || primaryEntry?.ds.modality === 'conventional')) {
+    for (const [id, rawDs] of rawDatasets.entries()) {
+      studyInputDatasets.set(id, { ...rawDs, spillover: undefined });
+    }
+    if (effectiveComp) wsProxyComp = [effectiveComp];
+  } else {
+    for (const [id, evalDs] of evalDatasets.entries()) {
+      studyInputDatasets.set(id, { ...evalDs, spillover: undefined });
+    }
+  }
+
   const wsProxy: FlowCytoWorkspace = {
     ...ws,
-    compensationMatrices: [],
+    compensationMatrices: wsProxyComp,
     gates: [...ws.gates],
     provenance: [...ws.provenance],
   };
 
   const res = analyzeStudy({
-    datasets: safeDatasets,
+    datasets: studyInputDatasets,
     workspace: wsProxy,
     templateId: options.templateId,
     minGoodFraction: options.minGoodFraction,
     applyToWorkspace: options.applyToWorkspace,
     channels: options.channels,
   });
+
+  // Ensure primary QC is always computed on raw uncompensated data
+  const primaryRawDs = rawDatasets.get(res.primarySampleId) ?? primaryEntry?.ds;
+  if (primaryRawDs && !rawFlag && !allCompCompatible) {
+    res.qc = runTimeSeriesQc(primaryRawDs, { minGoodFraction: options.minGoodFraction });
+  }
 
   if (options.applyToWorkspace !== false) {
     ws.gates = wsProxy.gates;
@@ -901,6 +1204,7 @@ function runAnalyzeStudySafe(
         model: ws.unmixingModels.at(-1),
         transforms: ws.transforms,
         fmoChannels,
+        qc: res.qc,
       }),
     );
   }
@@ -1030,7 +1334,13 @@ function emitOutput(parsed: ParsedCliArgs, data: unknown, humanText: string): vo
   }
 }
 
-function listFcsFiles(target: string): string[] {
+function listFcsFiles(
+  target: string,
+  options: { recursive?: boolean; includeAcs?: boolean } = {},
+): string[] {
+  const recursive = options.recursive !== false;
+  const extRe = options.includeAcs ? /\.(fcs|lmd|acs)$/i : /\.(fcs|lmd)$/i;
+
   // Support Windows / PowerShell literal glob patterns like "*.fcs" or "./dir/*.fcs"
   if (/[*?]/.test(target) && !fs.existsSync(path.resolve(target))) {
     const dirPart = path.dirname(target);
@@ -1060,11 +1370,37 @@ function listFcsFiles(target: string): string[] {
   }
   const stat = fs.statSync(resolved); // follows symlinks cleanly!
   if (stat.isDirectory()) {
-    return fs
-      .readdirSync(resolved)
-      .filter((f) => /\.(fcs|lmd)$/i.test(f))
-      .sort()
-      .map((f) => path.join(resolved, f));
+    const found: string[] = [];
+    const visitedDirs = new Set<string>();
+    const walk = (dir: string) => {
+      let realDir: string;
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch {
+        return;
+      }
+      if (visitedDirs.has(realDir)) return;
+      visitedDirs.add(realDir);
+
+      const entries = fs.readdirSync(dir).sort();
+      for (const name of entries) {
+        if (name.startsWith('.') || name === 'node_modules') continue;
+        const full = path.join(dir, name);
+        let entryStat: fs.Stats;
+        try {
+          entryStat = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (entryStat.isDirectory()) {
+          if (recursive) walk(full);
+        } else if (entryStat.isFile() && extRe.test(name)) {
+          found.push(full);
+        }
+      }
+    };
+    walk(resolved);
+    return found.sort();
   }
   return [resolved];
 }
@@ -1149,21 +1485,41 @@ export async function runCli(argv: string[]): Promise<number> {
       if (positionals.length === 0) {
         throw new CliError('Usage: flowcyto inspect <file-or-dir> [--ascii --x <ch> --y <ch>]', EXIT_USAGE);
       }
-      const files = positionals.flatMap(listFcsFiles);
+      const scanRecursive = flags['no-recursive'] ? false : true;
+      const files = positionals.flatMap((t) =>
+        listFcsFiles(t, { recursive: scanRecursive, includeAcs: true }),
+      );
       if (files.length === 0) {
         emitOutput(parsed, { files: [] }, 'No FCS/LMD files found.');
         return EXIT_OK;
       }
       const summaries = files.map((fp) => {
-        const ds = loadDatasetFile(fp);
+        const bytes = readFileBytesZeroCopy(fp);
+        const { dataset: ds, extraDatasets } = parseDatasetFromBytes(bytes, fp, {
+          headerOnly: !flags.ascii,
+        });
         const ascii = flags.ascii
           ? renderAsciiPlot(ds, {
               xChannel: strFlag(flags, 'x') ?? ds.channels[0].name,
               yChannel: strFlag(flags, 'y') ?? ds.channels[1]?.name,
             })
           : undefined;
+        const isTextconv = Boolean(flags.textconv) || /(?:^|[\\/])git-blob-/.test(fp);
+        const extraSummary =
+          extraDatasets.length > 0
+            ? extraDatasets.map((ed, idx) => ({
+                index: idx + 1,
+                sampleName: ed.sampleName,
+                version: ed.version,
+                modality: ed.modality,
+                eventCount: ed.eventCount,
+                channelCount: ed.channels.length,
+                dataType: ed.dataType,
+                byteOrder: ed.byteOrder,
+              }))
+            : undefined;
         return {
-          file: fp,
+          ...(isTextconv ? {} : { file: fp }),
           sampleName: ds.sampleName,
           version: ds.version,
           modality: ds.modality,
@@ -1179,19 +1535,20 @@ export async function runCli(argv: string[]): Promise<number> {
             stain: c.stain,
             range: c.range,
           })),
+          extraDatasets: extraSummary,
           keywords: flags.keywords ? ds.keywords : undefined,
           asciiPlot: ascii,
         };
       });
       await maybeSync(parsed, 'sample:load', {
         ...summaries[0],
-        samplePath: path.resolve(summaries[0].file),
+        samplePath: path.resolve(files[0]),
       });
       const payload = summaries.length === 1 ? summaries[0] : { files: summaries };
       const human = summaries
         .map(
           (s) =>
-            `${s.sampleName} (${s.version}, ${s.modality}, ${s.eventCount} events, ${s.channelCount} channels${s.hasSpillover ? ', $SPILLOVER' : ''})${s.asciiPlot ? '\n' + s.asciiPlot : ''}`,
+            `${s.sampleName} (${s.version}, ${s.modality}, ${s.eventCount} events, ${s.channelCount} channels${s.hasSpillover ? ', $SPILLOVER' : ''}${s.extraDatasets ? `, +${s.extraDatasets.length} extra dataset(s)` : ''})${s.asciiPlot ? '\n' + s.asciiPlot : ''}`,
         )
         .join('\n\n');
       emitOutput(parsed, payload, human);
@@ -1206,7 +1563,20 @@ export async function runCli(argv: string[]): Promise<number> {
       if (minGood < 0 || minGood > 1) {
         throw new CliError('--min-good must be between 0 and 1', EXIT_USAGE);
       }
-      const files = positionals.flatMap(listFcsFiles);
+      const bins = numFlag(flags, 'bins');
+      if (bins !== undefined && (!Number.isInteger(bins) || bins <= 0)) {
+        throw new CliError('--bins must be a positive integer (> 0)', EXIT_USAGE);
+      }
+      const flowZ = numFlag(flags, 'flow-z');
+      if (flowZ !== undefined && flowZ <= 0) {
+        throw new CliError('--flow-z must be a positive number (> 0)', EXIT_USAGE);
+      }
+      const signalZ = numFlag(flags, 'signal-z');
+      if (signalZ !== undefined && signalZ <= 0) {
+        throw new CliError('--signal-z must be a positive number (> 0)', EXIT_USAGE);
+      }
+      const scanRecursive = flags['no-recursive'] ? false : true;
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: scanRecursive }));
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for qc', EXIT_USAGE);
       }
@@ -1214,21 +1584,27 @@ export async function runCli(argv: string[]): Promise<number> {
         const ds = loadDatasetFile(fp);
         const r = runTimeSeriesQc(ds, {
           minGoodFraction: minGood,
-          numBins: numFlag(flags, 'bins'),
-          flowRateZThreshold: numFlag(flags, 'flow-z'),
-          signalDriftZThreshold: numFlag(flags, 'signal-z'),
+          numBins: bins,
+          flowRateZThreshold: flowZ,
+          signalDriftZThreshold: signalZ,
         });
         return {
           file: fp,
           sampleName: r.sampleName,
           totalEvents: r.totalEvents,
           goodEvents: r.goodEvents,
-          goodEventFraction: Number(r.goodEventFraction.toFixed(4)),
+          goodEventFraction: Number(r.goodEventFraction.toFixed(6)),
           marginEvents: r.marginEvents,
           flaggedBinCount: r.flaggedBinCount,
           totalBins: r.totalBins,
           passed: r.passed,
           minGoodFraction: r.minGoodFraction,
+          hasTimeChannel: r.hasTimeChannel,
+          flowRateAssessed: r.flowRateAssessed,
+          timeUnit: r.timeUnit,
+          timestep: r.timestep,
+          nonMonotonicTime: r.nonMonotonicTime,
+          warnings: r.warnings,
           anomalousIntervals: r.anomalousIntervals,
           flaggedChannels: r.flaggedChannels,
         };
@@ -1244,10 +1620,13 @@ export async function runCli(argv: string[]): Promise<number> {
       });
       const payload = { allPassed, minGoodFraction: minGood, results };
       const human = results
-        .map(
-          (r) =>
-            `[${r.passed ? 'PASS' : 'FAIL'}] ${r.sampleName}: ${(r.goodEventFraction * 100).toFixed(1)}% good (${r.goodEvents}/${r.totalEvents}), ${r.anomalousIntervals.length} anomaly interval(s)`,
-        )
+        .map((r) => {
+          const baseLine = `[${r.passed ? 'PASS' : 'FAIL'}] ${r.sampleName}: ${(r.goodEventFraction * 100).toFixed(1)}% good (${r.goodEvents}/${r.totalEvents}), ${r.anomalousIntervals.length} anomaly interval(s)`;
+          if (r.warnings && r.warnings.length > 0) {
+            return `${baseLine}\n${r.warnings.map((w) => `  [WARN] ${w}`).join('\n')}`;
+          }
+          return baseLine;
+        })
         .join('\n');
       emitOutput(parsed, payload, human);
       return allPassed ? EXIT_OK : EXIT_QC_FAIL;
@@ -1327,17 +1706,39 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const ds = loadDatasetFile(positionals[0]);
       const sampleAbs = path.resolve(positionals[0]);
-      const ctrlFiles = listFcsFiles(controlsDir);
+      const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
+      const ctrlFiles = listFcsFiles(controlsDir, { recursive: true, includeAcs: false });
       let unstained: FcsDataset | undefined;
       const singleStains: Record<string, FcsDataset> = {};
       for (const f of ctrlFiles) {
         if (path.resolve(f) === sampleAbs) continue;
-        const ctrlDs = loadDatasetFile(f);
         const base = path.basename(f, path.extname(f));
         const lowerBase = base.toLowerCase();
+        // Skip already-unmixed files in mixed raw+unmixed directories
+        if (/(?:^|[\s_-])(?:unmixed|wlsm)(?:$|[\s_.-])/i.test(lowerBase)) {
+          continue;
+        }
+        let ctrlDs: FcsDataset;
+        try {
+          ctrlDs = loadDatasetFile(f);
+        } catch {
+          continue;
+        }
+        if (String(ctrlDs.keywords.FLOWCYTO_UNMIXED ?? '').toLowerCase() === 'true') {
+          continue;
+        }
+        // Only keep controls whose channel schema matches all target raw detectors
+        const ctrlChNames = new Set(ctrlDs.channels.map((c) => c.name));
+        if (detectors.length > 0 && !detectors.every((det) => ctrlChNames.has(det))) {
+          continue;
+        }
         const role = classifySampleRole(ctrlDs);
-        if (role === 'unstained' || lowerBase.includes('unstained')) {
-          unstained = ctrlDs;
+        if (
+          role === 'unstained' ||
+          lowerBase.includes('unstained') ||
+          /(?:^|[\s_-])(?:af(?:[-_]?\d+)?|autofluorescence)(?:$|[\s_-])/i.test(lowerBase)
+        ) {
+          if (!unstained) unstained = ctrlDs;
           continue;
         }
         if (role === 'fmo' || /(?:^|[^a-z])fmo(?:$|[^a-z])/i.test(lowerBase)) {
@@ -1353,8 +1754,10 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         const fluorName =
           base
-            .replace(/^(?:spectral[\s_-]*ref|single[\s_-]*stain|comp|ref|ctrl|control)[\s_-]+/i, '')
-            .replace(/[\s_-]+(?:beads?|ctrl|control|ref)$/i, '') || base;
+            .replace(/^Reference\s+Group[-_\s]*[A-Z]\d+[\s_-]+/i, '')
+            .replace(/^(?:spectral[\s_-]*ref|single[\s_-]*(?:stain|color)|comp|ref|ctrl|control)[\s_-]+/i, '')
+            .replace(/[\s_-]*(?:\(?(?:beads?|cells?)\)?|raw|ctrl|control|ref)$/i, '')
+            .trim() || base;
         singleStains[fluorName] = ctrlDs;
       }
       if (Object.keys(singleStains).length === 0) {
@@ -1366,7 +1769,6 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
-      const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
       const method = (strFlag(flags, 'method') ?? 'ols') as 'ols' | 'wls' | 'nnls';
       if (method !== 'ols' && method !== 'wls' && method !== 'nnls') {
         throw new CliError('--method must be "ols", "wls", or "nnls"', EXIT_USAGE);
@@ -1424,13 +1826,24 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const samplePath = path.resolve(positionals[0]);
       const rawFlag = Boolean(flags.raw);
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
-      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
+      const rawDs = loadDatasetFile(positionals[0]);
+      const prep = prepareDatasetForEvaluation(rawDs, ws, {
+        rawFlag,
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(samplePath),
+      });
+      const ds = prep.dataset;
 
       if (flags.propose) {
         const unstainedPath = strFlag(flags, 'unstained');
         const unstainedDataset = unstainedPath
-          ? maybeCompensateDataset(loadDatasetFile(unstainedPath), ws, rawFlag)
+          ? maybeCompensateDataset(loadDatasetFile(unstainedPath), ws, rawFlag, {
+              hasExplicitWorkspace: hasExistingWs,
+            })
           : undefined;
         const fmoSpec = strFlag(flags, 'fmo');
         const fmoDatasets = fmoSpec ? resolveFmoDatasets(ds, fmoSpec, ws, rawFlag) : undefined;
@@ -1441,6 +1854,13 @@ export async function runCli(argv: string[]): Promise<number> {
           fmoDatasets,
         });
         ws.gates = proposals.map((p) => p.gate);
+        if (
+          prep.appliedEmbeddedSpillover &&
+          prep.compMatrix &&
+          !ws.compensationMatrices.some((m) => m.id === prep.compMatrix!.id)
+        ) {
+          ws.compensationMatrices.push(prep.compMatrix);
+        }
         recordCliProvenance(ws, 'gate:propose', `Proposed ${proposals.length} gates on ${ds.sampleName}`);
         saveWorkspaceIfRequested(parsed.workspacePath, ws);
 
@@ -1677,7 +2097,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const files = positionals.flatMap(listFcsFiles);
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for apply-template', EXIT_USAGE);
       }
@@ -1742,12 +2162,16 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'stats': {
       if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto stats <files...> [--format table|csv|tsv|prism|json] [--raw]',
+          'Usage: flowcyto stats <files...> [--format table|csv|tsv|prism|json] [--exclude-qc] [--raw]',
           EXIT_USAGE,
         );
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
+      const excludeQc = Boolean(flags['exclude-qc']);
       const format = strFlag(flags, 'format') ?? (parsed.json ? 'json' : 'table');
       if (!['table', 'csv', 'tsv', 'prism', 'json'].includes(format)) {
         throw new CliError(
@@ -1756,20 +2180,44 @@ export async function runCli(argv: string[]): Promise<number> {
         );
       }
       const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
-      const files = positionals.flatMap(listFcsFiles);
+      const scanRecursive = flags['no-recursive'] ? false : true;
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: scanRecursive }));
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for stats', EXIT_USAGE);
       }
       const outPath = strFlag(flags, 'out');
+      const disambiguated = disambiguateSampleFiles(files);
 
-      const perSample = files.map((fp) => {
+      const loadedEntries = disambiguated.map(({ fp, key }) => {
         const rawDs = loadDatasetFile(fp);
-        const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
+        return { fp, key, rawDs };
+      });
+      const sampleNameCounts = new Map<string, number>();
+      for (const e of loadedEntries) {
+        sampleNameCounts.set(e.rawDs.sampleName, (sampleNameCounts.get(e.rawDs.sampleName) ?? 0) + 1);
+      }
+
+      const perSample = loadedEntries.map(({ key, rawDs }) => {
+        const prep = prepareDatasetForEvaluation(rawDs, ws, {
+          rawFlag,
+          hasExplicitWorkspace: hasExistingWs,
+          sampleKey: key,
+        });
+        const ds = prep.dataset;
+        const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
         const stats = computePopulationStats(ds, ws.gates, {
           channels,
           transforms: ws.transforms,
+          rootMask,
         });
-        return { sampleName: ds.sampleName, compensated: !rawFlag && ds !== rawDs, stats };
+        const label =
+          (sampleNameCounts.get(rawDs.sampleName) ?? 0) > 1 ? key : ds.sampleName;
+        return {
+          sampleName: label,
+          compensated: !rawFlag && ds !== rawDs && prep.compensated,
+          unmixed: !rawFlag && prep.unmixed,
+          stats,
+        };
       });
 
       if (format === 'csv' || format === 'tsv') {
@@ -1812,12 +2260,42 @@ export async function runCli(argv: string[]): Promise<number> {
         throw new CliError('Usage: flowcyto dimred <sample.fcs> --method pca|umap|flowsom|leiden', EXIT_USAGE);
       }
       const method = strFlag(flags, 'method') ?? 'pca';
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
+      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
       const channels = strFlag(flags, 'channels')?.split(',').map((s) => s.trim()).filter(Boolean);
       const maxEvents = numFlag(flags, 'max-events', 1000)!;
       const seed = numFlag(flags, 'seed', 42)!;
+      const components = numFlag(flags, 'components');
+      const nNeighbors = numFlag(flags, 'n-neighbors');
+      const nEpochs = numFlag(flags, 'n-epochs');
+      const minDist = numFlag(flags, 'min-dist');
+      const gridSize = numFlag(flags, 'grid-size');
+      const resolution = numFlag(flags, 'resolution');
+      if (components !== undefined && (!Number.isInteger(components) || components <= 0)) {
+        throw new CliError('--components must be a positive integer (> 0)', EXIT_USAGE);
+      }
+      if (nNeighbors !== undefined && (!Number.isInteger(nNeighbors) || nNeighbors <= 0)) {
+        throw new CliError('--n-neighbors must be a positive integer (> 0)', EXIT_USAGE);
+      }
+      if (nEpochs !== undefined && (!Number.isInteger(nEpochs) || nEpochs <= 0)) {
+        throw new CliError('--n-epochs must be a positive integer (> 0)', EXIT_USAGE);
+      }
+      if (minDist !== undefined && minDist < 0) {
+        throw new CliError('--min-dist must be >= 0', EXIT_USAGE);
+      }
+      if (gridSize !== undefined && (!Number.isInteger(gridSize) || gridSize <= 0)) {
+        throw new CliError('--grid-size must be a positive integer (> 0)', EXIT_USAGE);
+      }
+      if (resolution !== undefined && resolution <= 0) {
+        throw new CliError('--resolution must be a positive number (> 0)', EXIT_USAGE);
+      }
       const gateId = strFlag(flags, 'gate');
       const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const outPath = strFlag(flags, 'out');
@@ -1825,7 +2303,14 @@ export async function runCli(argv: string[]): Promise<number> {
       let result: Record<string, unknown>;
       let fullExport: Record<string, unknown>;
       if (method === 'pca') {
-        const r = runPca(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
+        const r = runPca(ds, {
+          channels,
+          components,
+          maxEvents,
+          seed,
+          mask,
+          transforms: ws.transforms,
+        });
         result = {
           method: 'pca',
           channels: r.channels,
@@ -1839,7 +2324,16 @@ export async function runCli(argv: string[]): Promise<number> {
           embedding: r.embedding.map((col) => Array.from(col)),
         };
       } else if (method === 'umap') {
-        const r = runUmap(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
+        const r = runUmap(ds, {
+          channels,
+          maxEvents,
+          nNeighbors,
+          nEpochs,
+          minDist,
+          seed,
+          mask,
+          transforms: ws.transforms,
+        });
         result = {
           method: 'umap',
           channels: r.channels,
@@ -1855,6 +2349,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const r = runFlowSom(ds, {
           channels,
           maxEvents,
+          gridSize,
           seed,
           mask,
           transforms: ws.transforms,
@@ -1876,7 +2371,15 @@ export async function runCli(argv: string[]): Promise<number> {
           clusterIds: Array.from(r.clusterIds),
         };
       } else if (method === 'leiden') {
-        const r = runLeidenClustering(ds, { channels, maxEvents, seed, mask, transforms: ws.transforms });
+        const r = runLeidenClustering(ds, {
+          channels,
+          maxEvents,
+          nNeighbors,
+          resolution,
+          seed,
+          mask,
+          transforms: ws.transforms,
+        });
         result = {
           method: 'leiden',
           channels: r.channels,
@@ -1910,20 +2413,26 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
+      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
       const gateId = strFlag(flags, 'gate');
       const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const res = analyzeCellCycle(ds, {
         dnaChannel: strFlag(flags, 'dna-channel'),
         mask,
       });
-      emitOutput(
-        parsed,
-        { sampleName: ds.sampleName, ...res },
-        `${ds.sampleName} (${res.dnaChannel}): G0/G1=${res.pctG0G1.toFixed(1)}%, S=${res.pctS.toFixed(1)}%, G2/M=${res.pctG2M.toFixed(1)}%, G2/G1=${res.g2g1Ratio.toFixed(2)}, CV_G1=${res.cvG1.toFixed(2)}%`,
-      );
+      const humanLines = [
+        `${ds.sampleName} (${res.dnaChannel}): G0/G1=${res.pctG0G1.toFixed(1)}%, S=${res.pctS.toFixed(1)}%, G2/M=${res.pctG2M.toFixed(1)}%, G2/G1=${res.g2g1Ratio.toFixed(2)}, CV_G1=${res.cvG1.toFixed(2)}% [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
+        ...res.warnings.map((w) => `  [WARN] ${w}`),
+      ];
+      emitOutput(parsed, { sampleName: ds.sampleName, ...res }, humanLines.join('\n'));
       return EXIT_OK;
     }
 
@@ -1934,9 +2443,15 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
+      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
       const gateId = strFlag(flags, 'gate');
       const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const res = analyzeProliferation(ds, {
@@ -1945,22 +2460,32 @@ export async function runCli(argv: string[]): Promise<number> {
         undividedPeak: numFlag(flags, 'undivided-peak'),
         mask,
       });
-      emitOutput(
-        parsed,
-        { sampleName: ds.sampleName, ...res },
-        `${ds.sampleName} (${res.dyeChannel}): DivIdx=${res.divisionIndex.toFixed(3)}, ProlifIdx=${res.proliferationIndex.toFixed(3)}, %Divided=${res.percentDivided.toFixed(1)}% (${res.generations.length} generations)`,
-      );
+      const humanLines = [
+        `${ds.sampleName} (${res.dyeChannel}): DivIdx=${res.divisionIndex.toFixed(3)}, ProlifIdx=${res.proliferationIndex.toFixed(3)}, %Divided=${res.percentDivided.toFixed(1)}% (${res.generations.length} generations) [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
+        ...res.warnings.map((w) => `  [WARN] ${w}`),
+      ];
+      emitOutput(parsed, { sampleName: ds.sampleName, ...res }, humanLines.join('\n'));
       return EXIT_OK;
     }
 
     case 'bead-assay': {
       if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto bead-assay <sample.fcs> [--apc-channel <ch>] [--pe-channel <ch>] [--analyte-count <n>] [--analyte-names a,b,c] [--json]',
+          'Usage: flowcyto bead-assay <sample.fcs> [--apc-channel <ch>] [--pe-channel <ch>] [--fsc-channel <ch>] [--gate <id>] [--workspace <file>] [--analyte-count <n>] [--analyte-names a,b,c] [--json]',
           EXIT_USAGE,
         );
       }
-      const ds = loadDatasetFile(positionals[0]);
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const rawFlag = Boolean(flags.raw);
+      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
+      const gateId = strFlag(flags, 'gate');
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
       const analyteNames = strFlag(flags, 'analyte-names')
         ?.split(',')
         .map((s) => s.trim())
@@ -1968,17 +2493,27 @@ export async function runCli(argv: string[]): Promise<number> {
       const res = analyzeMultiplexBeads(ds, {
         apcChannel: strFlag(flags, 'apc-channel'),
         peChannel: strFlag(flags, 'pe-channel'),
+        fscChannel: strFlag(flags, 'fsc-channel'),
         analyteCount: numFlag(flags, 'analyte-count'),
         analyteNames,
+        mask,
       });
+      const fitQuality: 'good' | 'poor' | 'invalid' =
+        res.analytes.length === 0
+          ? 'invalid'
+          : res.warnings.length > 0
+            ? 'poor'
+            : 'good';
+      const fmtVal = (v: number): string => (Number.isFinite(v) ? v.toFixed(1) : 'N/A');
       const human = [
-        `${ds.sampleName} (${res.apcChannel} -> ${res.peChannel}, ${res.analytes.length} analytes):`,
+        `${ds.sampleName} (${res.apcChannel} -> ${res.peChannel}, ${res.analytes.length} analytes, fitQuality=${fitQuality}):`,
         ...res.analytes.map(
           (a) =>
-            `  ${a.name.padEnd(16)} count=${String(a.count).padStart(5)}  median=${a.peMedian.toFixed(1).padStart(8)}  gMFI=${a.peGMFI.toFixed(1).padStart(8)}  rCV=${a.peRCV.toFixed(1)}%`,
+            `  ${a.name.padEnd(16)} count=${String(a.count).padStart(5)}  median=${fmtVal(a.peMedian).padStart(8)}  gMFI=${fmtVal(a.peGMFI).padStart(8)}  rCV=${fmtVal(a.peRCV)}%`,
         ),
+        ...res.warnings.map((w) => `  [WARN] ${w}`),
       ].join('\n');
-      emitOutput(parsed, { sampleName: ds.sampleName, ...res }, human);
+      emitOutput(parsed, { sampleName: ds.sampleName, fitQuality, ...res }, human);
       return EXIT_OK;
     }
 
@@ -2090,13 +2625,58 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
-      const rawDs = loadDatasetFile(positionals[0]);
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const ds = rawDs;
-      const evalDs = maybeCompensateDataset(rawDs, ws, rawFlag);
       const outPath = strFlag(flags, 'out');
       const maxEvents = numFlag(flags, 'max-events');
+
+      if (to === 'acs') {
+        const acsFiles: Record<string, Uint8Array> = {};
+        const firstLower = positionals[0].toLowerCase();
+        if (firstLower.endsWith('.acs') && positionals.length === 1) {
+          const srcAcs = parseAcs(readFileBytesZeroCopy(positionals[0]));
+          // Preserve all non-TOC, non-hidden archive files (all FCS files, WSP, Gating-ML, attachments)
+          for (const [k, entryBytes] of Object.entries(srcAcs.files)) {
+            const base = path.basename(k);
+            if (/^toc\d*\.xml$/i.test(base) || base === '.DS_Store') continue;
+            acsFiles[k] = entryBytes;
+          }
+          if (hasExistingWs || ws.gates.length > 0) {
+            acsFiles['gating.xml'] = new TextEncoder().encode(writeGatingMl(ws.gates, ws.transforms));
+            acsFiles['workspace.flowcyto.json'] = new TextEncoder().encode(serializeWorkspaceJson(ws));
+          }
+        } else {
+          const disambiguated = disambiguateSampleFiles(positionals);
+          const usedAcsNames = new Set<string>();
+          for (const { fp, safeStem } of disambiguated) {
+            const entryDs = loadDatasetFile(fp);
+            let fcsEntryName = sanitizeAcsFcsName(
+              positionals.length > 1 ? `${safeStem}.fcs` : entryDs.sampleName,
+            );
+            if (usedAcsNames.has(fcsEntryName)) {
+              fcsEntryName = sanitizeAcsFcsName(`${safeStem}.fcs`);
+            }
+            usedAcsNames.add(fcsEntryName);
+            acsFiles[fcsEntryName] = writeFcs(entryDs, { version: 'FCS3.1' });
+          }
+          acsFiles['gating.xml'] = new TextEncoder().encode(writeGatingMl(ws.gates, ws.transforms));
+          acsFiles['workspace.flowcyto.json'] = new TextEncoder().encode(serializeWorkspaceJson(ws));
+        }
+        const acsBytes = writeAcs(acsFiles);
+        if (outPath) writeCliOutputFile(outPath, acsBytes);
+        emitOutput(parsed, { to, byteLength: acsBytes.length, outputFile: outPath ?? null }, `Wrote .acs (${acsBytes.length} bytes)`);
+        return EXIT_OK;
+      }
+
+      const rawDs = loadDatasetFile(positionals[0]);
+      const ds = rawDs;
+      const evalDs = maybeCompensateDataset(rawDs, ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
 
       if (to === 'fcs31') {
         const bytes = writeFcs(ds, { version: 'FCS3.1' });
@@ -2130,7 +2710,7 @@ export async function runCli(argv: string[]): Promise<number> {
         return EXIT_OK;
       }
       if (to === 'wsp') {
-        const activeComp = ws.compensationMatrices.at(-1);
+        const activeComp = selectCompMatrixForDataset(ds, ws, path.basename(positionals[0])) ?? ws.compensationMatrices.at(-1);
         const wspSpillover = activeComp
           ? { channels: activeComp.channels, matrix: activeComp.spillover, sourceKeyword: 'computed' as const }
           : ds.spillover;
@@ -2147,38 +2727,213 @@ export async function runCli(argv: string[]): Promise<number> {
         emitOutput(parsed, { to, outputFile: outPath ?? null, byteLength: xml.length }, outPath ? `Wrote Gating-ML to ${outPath}` : xml);
         return EXIT_OK;
       }
-      if (to === 'acs') {
-        const fcsEntryName = sanitizeAcsFcsName(ds.sampleName);
-        const acsBytes = writeAcs({
-          [fcsEntryName]: writeFcs(ds, { version: 'FCS3.1' }),
-          'gating.xml': new TextEncoder().encode(writeGatingMl(ws.gates, ws.transforms)),
-          'workspace.flowcyto.json': new TextEncoder().encode(serializeWorkspaceJson(ws)),
-        });
-        if (outPath) writeCliOutputFile(outPath, acsBytes);
-        emitOutput(parsed, { to, byteLength: acsBytes.length, outputFile: outPath ?? null }, `Wrote .acs (${acsBytes.length} bytes)`);
-        return EXIT_OK;
-      }
       throw new CliError(`Unsupported --to format "${to}"`, EXIT_USAGE);
     }
 
     case 'migrate': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto migrate <input.wsp|matrix.csv> [--out workspace.flowcyto.json]', EXIT_USAGE);
+        throw new CliError('Usage: flowcyto migrate <input.wsp|input.xit|input.acs|matrix.csv> [--out workspace.flowcyto.json]', EXIT_USAGE);
       }
       const inPath = path.resolve(positionals[0]);
       if (!fs.existsSync(inPath)) {
         throw new CliError(`Input file not found: ${positionals[0]}`, EXIT_ERROR);
       }
-      const content = fs.readFileSync(inPath, 'utf8');
-      const report = migrateWorkspace({
-        fileName: path.basename(inPath),
-        content,
-        sourceType: strFlag(flags, 'type') as any,
-      });
+      const fileName = path.basename(inPath);
+      const lowerName = fileName.toLowerCase();
+      const contentBytes = readFileBytesZeroCopy(inPath);
+      const explicitType = strFlag(flags, 'type');
+      const isZipMagic =
+        contentBytes.length >= 4 &&
+        contentBytes[0] === 0x50 &&
+        contentBytes[1] === 0x4b &&
+        contentBytes[2] === 0x03 &&
+        contentBytes[3] === 0x04;
+      const isXitFile =
+        lowerName.endsWith('.xit') ||
+        lowerName.endsWith('.xitm') ||
+        lowerName.endsWith('.xitc') ||
+        explicitType === 'xit';
+      const isAcsFile = lowerName.endsWith('.acs') || explicitType === 'acs';
+
+      let report: {
+        sourceType: string;
+        workspace: FlowCytoWorkspace;
+        importedGates: number;
+        importedMatrices: number;
+        importedSamples: number;
+        warnings: string[];
+        sampleGates?: Record<string, GateNode[]>;
+      };
+
+      if (isAcsFile) {
+        const acs = parseAcs(contentBytes);
+        const warnings: string[] = [];
+        let workspace = createEmptyWorkspace(`Migrated from ${fileName}`);
+        let sampleGates: Record<string, GateNode[]> | undefined;
+        let hasEmbeddedFlowCytoWs = false;
+
+        // 1. Prefer embedded workspace.flowcyto.json if present
+        for (const [entryKey, entryBytes] of Object.entries(acs.files)) {
+          const lowerKey = entryKey.toLowerCase();
+          if (lowerKey.endsWith('.flowcyto.json') || lowerKey.endsWith('.flowcyto')) {
+            try {
+              const text = new TextDecoder('utf-8').decode(entryBytes);
+              workspace = parseWorkspaceJson(text);
+              hasEmbeddedFlowCytoWs = true;
+              break;
+            } catch (err) {
+              warnings.push(
+                `Failed to parse embedded workspace "${entryKey}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+
+        // 2. Import embedded .wsp, .xit, or Gating-ML .xml (skipping TOC*.xml and non-gating XMLs)
+        for (const [entryKey, entryBytes] of Object.entries(acs.files)) {
+          const lowerKey = entryKey.toLowerCase();
+          const baseKey = path.basename(lowerKey);
+          if (/^toc\d*\.xml$/i.test(baseKey) || baseKey === '.ds_store') continue;
+          if (lowerKey.endsWith('.wsp')) {
+            try {
+              const text = new TextDecoder('utf-8').decode(entryBytes);
+              const sub = migrateWorkspace({
+                fileName: path.basename(entryKey),
+                content: text,
+                contentBytes: entryBytes,
+                sourceType: 'wsp',
+              });
+              if (!hasEmbeddedFlowCytoWs && workspace.gates.length === 0 && sub.workspace.gates.length > 0) {
+                workspace.gates = sub.workspace.gates;
+                workspace.transforms = { ...workspace.transforms, ...sub.workspace.transforms };
+              }
+              for (const m of sub.workspace.compensationMatrices) {
+                if (!workspace.compensationMatrices.some((existing) => existing.id === m.id)) {
+                  workspace.compensationMatrices.push(m);
+                }
+              }
+              if (sub.sampleGates && Object.keys(sub.sampleGates).length > 0) {
+                sampleGates = { ...(sampleGates ?? {}), ...sub.sampleGates };
+              }
+              warnings.push(...sub.warnings);
+            } catch (err) {
+              warnings.push(
+                `Skipped embedded WSP "${entryKey}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          } else if (lowerKey.endsWith('.xit') || lowerKey.endsWith('.xitm') || lowerKey.endsWith('.xitc')) {
+            try {
+              const sub = migrateWorkspace({
+                fileName: path.basename(entryKey),
+                content: '',
+                contentBytes: entryBytes,
+                sourceType: 'xit',
+              });
+              if (!hasEmbeddedFlowCytoWs && workspace.gates.length === 0 && sub.workspace.gates.length > 0) {
+                workspace.gates = sub.workspace.gates;
+                workspace.transforms = { ...workspace.transforms, ...sub.workspace.transforms };
+              }
+              for (const m of sub.workspace.compensationMatrices) {
+                if (!workspace.compensationMatrices.some((existing) => existing.id === m.id)) {
+                  workspace.compensationMatrices.push(m);
+                }
+              }
+              warnings.push(...sub.warnings);
+            } catch (err) {
+              warnings.push(
+                `Skipped embedded XIT "${entryKey}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          } else if (lowerKey.endsWith('.xml') || lowerKey.endsWith('.gatingml')) {
+            const text = new TextDecoder('utf-8').decode(entryBytes);
+            if (!text.includes('Gating-ML') && !text.includes('<gating:')) continue;
+            try {
+              const sub = migrateWorkspace({
+                fileName: path.basename(entryKey),
+                content: text,
+                contentBytes: entryBytes,
+                sourceType: 'gatingml',
+              });
+              if (!hasEmbeddedFlowCytoWs && workspace.gates.length === 0 && sub.workspace.gates.length > 0) {
+                workspace.gates = sub.workspace.gates;
+                workspace.transforms = { ...workspace.transforms, ...sub.workspace.transforms };
+              }
+              for (const m of sub.workspace.compensationMatrices) {
+                if (!workspace.compensationMatrices.some((existing) => existing.id === m.id)) {
+                  workspace.compensationMatrices.push(m);
+                }
+              }
+              warnings.push(...sub.warnings);
+            } catch (err) {
+              warnings.push(
+                `Skipped embedded Gating-ML "${entryKey}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+
+        // 3. Index all FCS files inside the ACS archive safely (skipping any corrupt entry with warning)
+        const fcsKeys = listAcsFcsKeys(acs);
+        for (const fcsKey of fcsKeys) {
+          try {
+            const ds = parseHeader(acs.files[fcsKey], path.basename(fcsKey));
+            if (!workspace.samples.some((s) => s.id === fcsKey || s.filePath === fcsKey)) {
+              workspace.samples.push({
+                id: fcsKey,
+                name: ds.sampleName,
+                filePath: fcsKey,
+                groupId: 'all_samples',
+                modality: ds.modality,
+                eventCount: ds.eventCount,
+              });
+            }
+          } catch (err) {
+            warnings.push(
+              `Skipped unreadable FCS entry "${fcsKey}" inside ACS: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+
+        report = {
+          sourceType: 'acs',
+          workspace,
+          importedGates: workspace.gates.length,
+          importedMatrices: workspace.compensationMatrices.length,
+          importedSamples: workspace.samples.length,
+          warnings,
+          ...(sampleGates ? { sampleGates } : {}),
+        };
+      } else {
+        const content = isXitFile || isZipMagic
+          ? ''
+          : Buffer.from(contentBytes.buffer, contentBytes.byteOffset, contentBytes.byteLength).toString('utf8');
+        report = migrateWorkspace({
+          fileName,
+          content,
+          contentBytes,
+          sourceType: explicitType as any,
+        });
+      }
+
+      if (report.sampleGates && Object.keys(report.sampleGates).length > 0) {
+        recordCliProvenance(
+          report.workspace,
+          'migrate',
+          `Preserved per-sample gate overrides for ${Object.keys(report.sampleGates).length} sample(s)`,
+          { sampleGates: report.sampleGates },
+        );
+      }
+
       const outPath = strFlag(flags, 'out');
       if (outPath) {
         fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-        fs.writeFileSync(path.resolve(outPath), serializeWorkspaceJson(report.workspace), 'utf8');
+        let serialized = serializeWorkspaceJson(report.workspace);
+        if (report.sampleGates && Object.keys(report.sampleGates).length > 0) {
+          const parsedOut = JSON.parse(serialized) as Record<string, unknown>;
+          parsedOut.sampleGates = report.sampleGates;
+          serialized = JSON.stringify(parsedOut, null, 2) + '\n';
+        }
+        fs.writeFileSync(path.resolve(outPath), serialized, 'utf8');
       }
       emitOutput(
         parsed,
@@ -2187,6 +2942,7 @@ export async function runCli(argv: string[]): Promise<number> {
           importedGates: report.importedGates,
           importedMatrices: report.importedMatrices,
           importedSamples: report.importedSamples,
+          ...(report.sampleGates ? { sampleGates: report.sampleGates } : {}),
           outputFile: outPath ?? null,
           warnings: report.warnings,
         },
@@ -2227,12 +2983,13 @@ export async function runCli(argv: string[]): Promise<number> {
         const wsA = readWsOrEmpty(aPath);
         const wsB = readWsOrEmpty(bPath);
         const diff = diffWorkspaces(wsA, wsB);
+        const pathPrefix = logicalPath ? `${logicalPath}: ` : '';
         emitOutput(
           parsed,
           diff,
           diff.equal
-            ? 'Workspaces are semantically identical.'
-            : `Workspace diff: +${diff.addedGates.length} gates, -${diff.removedGates.length} gates, ~${diff.modifiedGates.length} modified`,
+            ? `${pathPrefix}Workspaces are semantically identical.`
+            : `${pathPrefix}Workspace diff: +${diff.addedGates.length} gates, -${diff.removedGates.length} gates, ~${diff.modifiedGates.length} modified`,
         );
         return EXIT_OK;
       }
@@ -2315,7 +3072,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (positionals.length === 0) {
         throw new CliError('Usage: flowcyto analyze <files...> [--template <id>] [--min-good 0.85] [--raw]', EXIT_USAGE);
       }
-      const files = positionals.flatMap(listFcsFiles);
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for analyze', EXIT_USAGE);
       }
@@ -2326,6 +3083,9 @@ export async function runCli(argv: string[]): Promise<number> {
         datasets.set(key, loadDatasetFile(fp));
         filePathByKey.set(key, path.resolve(fp));
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const minGood = numFlag(flags, 'min-good', 0.85) ?? 0.85;
       if (minGood < 0 || minGood > 1) {
@@ -2341,6 +3101,7 @@ export async function runCli(argv: string[]): Promise<number> {
         applyToWorkspace: true,
         channels,
         rawFlag,
+        hasExplicitWorkspace: hasExistingWs,
       });
       recordCliProvenance(
         ws,
@@ -2379,21 +3140,30 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
-      const files = positionals.flatMap(listFcsFiles);
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
       if (files.length < 2) {
         throw new CliError('compare requires at least 2 FCS/LMD files', EXIT_USAGE);
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
+      const excludeQc = !Boolean(flags['no-exclude-qc']);
       const disambiguated = disambiguateSampleFiles(files);
       const loadedAll = disambiguated.map(({ fp, key }) => {
         const rawDs = loadDatasetFile(fp);
-        const ds = maybeCompensateDataset(rawDs, ws, rawFlag);
+        const ds = maybeCompensateDataset(rawDs, ws, rawFlag, {
+          hasExplicitWorkspace: hasExistingWs,
+          sampleKey: key,
+        });
+        const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
         return {
           id: key,
           fp: path.resolve(fp),
           role: classifySampleRole(rawDs),
           dataset: ds,
+          rootMask,
         };
       });
 
@@ -2423,8 +3193,8 @@ export async function runCli(argv: string[]): Promise<number> {
             matchSimplePattern(item.fp, p),
         );
 
-      let baseline: Array<{ id: string; dataset: FcsDataset }>;
-      let treatment: Array<{ id: string; dataset: FcsDataset }>;
+      let baseline: Array<{ id: string; dataset: FcsDataset; rootMask?: Uint8Array }>;
+      let treatment: Array<{ id: string; dataset: FcsDataset; rootMask?: Uint8Array }>;
 
       if (basePat?.length || treatPat?.length) {
         const searchPool = loadedAll;
@@ -2461,22 +3231,20 @@ export async function runCli(argv: string[]): Promise<number> {
             EXIT_USAGE,
           );
         }
-        baseline = matchedBase.map(({ id, dataset }) => ({ id, dataset }));
-        treatment = matchedTreat.map(({ id, dataset }) => ({ id, dataset }));
+        baseline = matchedBase.map(({ id, dataset, rootMask }) => ({ id, dataset, rootMask }));
+        treatment = matchedTreat.map(({ id, dataset, rootMask }) => ({ id, dataset, rootMask }));
       } else {
-        if (pool.length < 2) {
-          throw new CliError(
-            'compare requires at least 2 biological FCS/LMD samples (controls are excluded unless explicitly matched via --baseline/--treatment)',
-            EXIT_USAGE,
-          );
-        }
-        const mid = Math.ceil(pool.length / 2);
-        baseline = pool.slice(0, mid).map(({ id, dataset }) => ({ id, dataset }));
-        treatment = pool.slice(mid).map(({ id, dataset }) => ({ id, dataset }));
+        throw new CliError(
+          `compare requires explicit cohort group patterns (--baseline <pattern> and/or --treatment <pattern>) to avoid an arbitrary 50/50 split (available samples: ${pool.map((s) => s.id).join(', ')})`,
+          EXIT_USAGE,
+        );
       }
 
       if (ws.gates.length === 0) {
-        ws.gates = proposeGatingStrategy(baseline[0].dataset, { transforms: ws.transforms }).map((p) => p.gate);
+        ws.gates = proposeGatingStrategy(baseline[0].dataset, {
+          transforms: ws.transforms,
+          rootMask: baseline[0].rootMask,
+        }).map((p) => p.gate);
       }
       const chArg = strFlag(flags, 'channels');
       const cmp = compareSamples({
@@ -2486,6 +3254,7 @@ export async function runCli(argv: string[]): Promise<number> {
         transforms: ws.transforms,
         channels: chArg ? chArg.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
         minAbsDeltaPct: numFlag(flags, 'min-delta-pct', 0),
+        excludeQc,
       });
       emitOutput(
         parsed,
@@ -2508,7 +3277,7 @@ export async function runCli(argv: string[]): Promise<number> {
       let controls: Record<string, FcsDataset> | undefined;
       let unstained: FcsDataset | undefined;
       let fmoChannels: string[] | undefined;
-      let comp = ws.compensationMatrices.at(-1);
+      let comp = selectCompMatrixForDataset(rawDs, ws, path.basename(positionals[0]));
 
       if (controlsDir) {
         const loadedCtrls = loadControlsFromDir(controlsDir, rawDs, positionals[0]);
@@ -2527,14 +3296,16 @@ export async function runCli(argv: string[]): Promise<number> {
         }
       }
 
+      const qc = runTimeSeriesQc(rawDs);
       const diag = sanitizeDiagnostics(
         diagnosePanel(rawDs, {
           controls,
           unstained,
           fmoChannels,
           comp,
-          model: ws.unmixingModels.at(-1),
+          model: selectUnmixModelForDataset(rawDs, ws, path.basename(positionals[0])) ?? ws.unmixingModels.at(-1),
           transforms: ws.transforms,
+          qc,
         }),
       );
       emitOutput(
@@ -2565,7 +3336,7 @@ export async function runCli(argv: string[]): Promise<number> {
           );
         }
       }
-      const fileArgs = positionals.slice(1).flatMap(listFcsFiles);
+      const fileArgs = positionals.slice(1).flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
       if (fileArgs.length === 0) {
         throw new CliError('notion command requires at least one FCS/LMD input file', EXIT_USAGE);
       }
@@ -2574,11 +3345,15 @@ export async function runCli(argv: string[]): Promise<number> {
       for (const { fp, key } of disambiguated) {
         datasets.set(key, loadDatasetFile(fp));
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
       const { res: analysis, evalDatasets, effectiveComp } = runAnalyzeStudySafe(datasets, ws, {
         applyToWorkspace: true,
         rawFlag,
+        hasExplicitWorkspace: hasExistingWs,
       });
       const primaryDs = datasets.get(analysis.primarySampleId)!;
       const evalDs = evalDatasets.get(analysis.primarySampleId) ?? primaryDs;
@@ -2713,47 +3488,35 @@ export async function runCli(argv: string[]): Promise<number> {
           EXIT_USAGE,
         );
       }
-      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const { workspace: ws, loadedFromDisk: hasExistingWs } = loadExistingWorkspaceOrThrow(
+        parsed.workspacePath,
+      );
       const rawFlag = Boolean(flags.raw);
       const excludeQc = Boolean(flags['exclude-qc']);
       const repeats = numFlag(flags, 'repeats', 2) ?? 2;
       if (!Number.isInteger(repeats) || repeats < 2 || repeats > 10) {
         throw new CliError('--repeats must be an integer between 2 and 10', EXIT_USAGE);
       }
-      const files = positionals.flatMap(listFcsFiles);
+      const scanRecursive = flags['no-recursive'] ? false : true;
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: scanRecursive }));
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for verify', EXIT_USAGE);
       }
       const results = files.map((fp) => {
-        const fileBytes = new Uint8Array(fs.readFileSync(fp));
-        const rawDs = loadDatasetFile(fp);
-        const wsComp = ws.compensationMatrices.at(-1);
-        const wsUnmix = ws.unmixingModels.at(-1);
-        let ds: FcsDataset = rawDs;
-        let activeComp: CompensationMatrix | undefined;
-        let activeUnmix = wsUnmix;
-        if (!rawFlag && !isDatasetAlreadyCompensated(rawDs)) {
-          if (wsUnmix && rawDs.modality === 'spectral') {
-            ds = unmixSpectral(rawDs, wsUnmix).dataset;
-          } else if (wsComp && rawDs.modality === 'conventional' && canApplyCompMatrix(rawDs, wsComp)) {
-            ds = applyCompensation(rawDs, wsComp);
-            activeComp = wsComp;
-          } else if (!parsed.workspacePath && rawDs.spillover && rawDs.modality === 'conventional') {
-            activeComp = buildCompensationMatrix(
-              rawDs.spillover,
-              `embedded_${rawDs.sampleName}`,
-              `${rawDs.sampleName} Embedded`,
-            );
-            ds = applyCompensation(rawDs, activeComp);
-          }
-        } else if (!rawFlag && isDatasetAlreadyCompensated(rawDs)) {
-          activeComp = wsComp;
-        }
-        if (rawFlag) activeUnmix = undefined;
+        const { dataset: rawDs, fileBytes } = loadDatasetFileWithBytes(fp);
+        const prep = prepareDatasetForEvaluation(rawDs, ws, {
+          rawFlag,
+          hasExplicitWorkspace: hasExistingWs,
+          sampleKey: path.basename(fp),
+        });
+        const ds = prep.dataset;
+        const activeComp = !rawFlag && prep.compensated ? prep.compMatrix : undefined;
+        const activeUnmix = !rawFlag && prep.unmixed ? prep.unmixingModel : undefined;
         const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
         return {
           file: path.basename(fp),
-          compensated: !rawFlag && ds !== rawDs,
+          compensated: !rawFlag && ds !== rawDs && prep.compensated,
+          unmixed: !rawFlag && prep.unmixed,
           ...verifyGatingReproducibility({
             dataset: ds,
             rawDataset: rawDs,

@@ -941,7 +941,9 @@ export function runGitInit(targetDir: string): {
   const existingAttr = fs.existsSync(attrPath) ? fs.readFileSync(attrPath, 'utf8') : '';
   const requiredLines = [
     '*.fcs diff=flowcyto-fcs',
+    '*.FCS diff=flowcyto-fcs',
     '*.lmd diff=flowcyto-fcs',
+    '*.LMD diff=flowcyto-fcs',
     '*.flowcyto.json diff=flowcyto-workspace',
     '*.flowcyto diff=flowcyto-workspace',
   ];
@@ -963,7 +965,7 @@ export function runGitInit(targetDir: string): {
     if (!nextCfg.includes('[diff "flowcyto-fcs"]')) {
       nextCfg =
         nextCfg.trimEnd() +
-        '\n\n[diff "flowcyto-fcs"]\n\ttextconv = flowcyto inspect --json --\n';
+        '\n\n[diff "flowcyto-fcs"]\n\ttextconv = flowcyto inspect --json --textconv --\n';
     }
     if (!nextCfg.includes('[diff "flowcyto-workspace"]')) {
       nextCfg =
