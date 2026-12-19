@@ -48,7 +48,7 @@ html[data-font-preset='publication'] {
   --grid: rgba(0, 0, 0, 0.045);
   --bar: rgba(24, 24, 27, 0.42);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --sidebar: clamp(238px, 18.5vw, 290px);
+  --sidebar: clamp(254px, 19.5vw, 296px);
   --gap: clamp(8px, 0.85vw, 14px);
   --pad: clamp(12px, 1.25vw, 22px);
   --z-plot-overlay: 10;
@@ -445,11 +445,16 @@ aside {
   flex-direction: column;
   border-width: 0 1px 0 0;
   min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
 }
 .workspace-head {
-  padding: 10px 12px;
+  padding: 10px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   border-bottom: 1px solid var(--line);
 }
 .importBtn {
@@ -521,7 +526,10 @@ aside {
 }
 .samples > .row,
 .populations > .row {
-  margin: 0 6px 6px;
+  margin: 0 4px 6px;
+  min-width: 0;
+  overflow: hidden;
+  gap: 4px;
 }
 .sample,
 .population,
@@ -2015,7 +2023,7 @@ table[data-testid='batch-table'] thead th:first-child {
 @media (max-width: 1170px) {
   .app {
     min-width: 0;
-    --sidebar: 230px;
+    --sidebar: 244px;
   }
   nav svg,
   .cmdTrigger span,
@@ -2481,18 +2489,22 @@ input[type='number'],
 }
 .wsActionRow {
   display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: 5px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 4px;
+  min-width: 0;
 }
 .wsActionBtn {
   min-height: 27px;
-  padding: 4px 8px;
+  min-width: 0;
+  padding: 4px 6px;
   font-size: 11.5px;
   font-weight: 550;
-  gap: 5px;
+  gap: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .wsSaveAsBtn {
-  padding: 4px 7px;
+  padding: 4px 6px;
   color: var(--muted);
 }
 .wsSavedHint {
@@ -2529,10 +2541,11 @@ input[type='number'],
   font-size: 11px;
   font-weight: 600;
   color: var(--ink);
-  padding: 2px 7px;
-  gap: 4px;
+  padding: 2px 5px;
+  gap: 3px;
   border: 1px solid var(--edge);
   background: var(--elev);
+  flex-shrink: 0;
 }
 .addSampleBtn:hover:not(:disabled) {
   border-color: var(--soft);

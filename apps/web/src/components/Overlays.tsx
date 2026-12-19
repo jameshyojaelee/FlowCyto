@@ -465,7 +465,7 @@ export function Overlays() {
                 s.gates,
                 proposals.map((p) => p.gate),
               );
-              await run('validate', s.data, merged);
+              await run('validate', s.data, merged, s.study.workspace.transforms);
               if (getState().study !== originStudy) return;
               s.commit(merged);
               s.select(s.gateId, merged);

@@ -283,4 +283,133 @@ describe('sample display name customization', () => {
     expect(restored.samples.map((s) => s.name)).toEqual(['Vehicle', 'Drug 10uM']);
     expect(restored.samples[1].customName).toBe('Drug 10uM');
   });
+
+  it('handles real BD FACSDiva $SRC fallback, boilerplate/well/UUID-suffix opacity, @SAMPLEID2 fallthrough, paths, and keyword filtering', () => {
+    // Expanded isOpaqueSampleName
+    for (const opaque of [
+      'NA',
+      'N/A',
+      'Default',
+      'Default Patient ID',
+      'Group',
+      'Group2',
+      'Plate 1',
+      ',',
+      'Tube_001',
+      'Tube_025',
+      'Tube_999',
+      'A1',
+      'B11',
+      'G07',
+      'F9',
+      '90947109-7c5c-4a4a-bb5f-3051e84ec8fb_2.fcs',
+      '0877408774.B08',
+      '0877408774.F06',
+    ]) {
+      expect(isOpaqueSampleName(opaque), `expected opaque: ${opaque}`).toBe(true);
+    }
+
+    const baseSample = jobs.fixture('pbmc').samples[0];
+    const mkSample = (keywords: Record<string, string>, fileName?: string) => ({
+      fileName,
+      raw: {
+        ...baseSample.raw,
+        sampleName: keywords.$FIL ?? 'Untitled.fcs',
+        keywords: { $FIL: '100001.fcs', ...keywords },
+      },
+    });
+
+    // BD FACSDiva: no SPECIMEN NAME, uses $SRC + TUBE NAME
+    const diva = mkSample({ $FIL: '124500.fcs', $SRC: 'CZTbx21 d3 post ACT_006', 'TUBE NAME': 'tumor_005' }, '124500.fcs');
+    expect(resolveSampleName(diva, { mode: 'specimen_tube' }, true)).toBe('CZTbx21 d3 post ACT_006 · tumor_005');
+    expect(resolveSampleName(diva, { mode: 'auto' }, true)).toBe('CZTbx21 d3 post ACT_006 · tumor_005');
+    expect(resolveSampleName(diva, { mode: 'template', template: '{SPECIMEN NAME} · {TUBE NAME}' }, true)).toBe(
+      'CZTbx21 d3 post ACT_006 · tumor_005',
+    );
+
+    // BD FACSDiva with opaque _001 tube name falls back to $SRC cleanly
+    const divaOpaqueTube = mkSample({ $FIL: '124500.fcs', $SRC: 'PE', 'TUBE NAME': '_001' }, '124500.fcs');
+    expect(resolveSampleName(divaOpaqueTube, { mode: 'specimen_tube' }, true)).toBe('PE');
+    expect(resolveSampleName(divaOpaqueTube, { mode: 'auto' }, true)).toBe('PE');
+
+    // Beckman Gallios: opaque @SAMPLEID1 falls through to @SAMPLEID2
+    const gallios = mkSample(
+      { $FIL: '00052340.LMD', '@SAMPLEID1': '00052331', '@SAMPLEID2': 'sample_11mem' },
+      '00052340.LMD',
+    );
+    expect(resolveSampleName(gallios, { mode: 'auto' }, true)).toBe('sample_11mem');
+    expect(resolveSampleName(gallios, { mode: 'smno' }, true)).toBe('sample_11mem');
+
+    // DxFLEX UUID-with-suffix falls back to $FIL; Tyto .mqd strips cleanly
+    const dxflex = mkSample(
+      { $FIL: '20210210_LPS5_Iso.fcs' },
+      '90947109-7c5c-4a4a-bb5f-3051e84ec8fb_2.fcs',
+    );
+    expect(resolveSampleName(dxflex, { mode: 'auto' }, true)).toBe('20210210_LPS5_Iso');
+
+    const tyto = mkSample(
+      { $FIL: 'adm2024-06-26_platelets_cd61pe.004.mqd' },
+      '100001.fcs',
+    );
+    expect(resolveSampleName(tyto, { mode: 'fil' }, true)).toBe('adm2024-06-26_platelets_cd61pe.004');
+    expect(resolveSampleName(tyto, { mode: 'auto' }, true)).toBe('adm2024-06-26_platelets_cd61pe.004');
+
+    // Windows & POSIX paths in $FIL are stripped cleanly
+    const winFil = mkSample({ $FIL: 'D:\\Tu R\\control-3-normal,30k.fcs' }, '100001.fcs');
+    expect(resolveSampleName(winFil, { mode: 'fil' }, true)).toBe('control-3-normal,30k');
+    const posixFil = mkSample({ $FIL: '/data/runs/exp1/donor_wt.fcs' }, '100001.fcs');
+    expect(resolveSampleName(posixFil, { mode: 'fil' }, true)).toBe('donor_wt');
+
+    // Sony bare comma $SRC and Attune NA $SRC do not render junk
+    const sony = mkSample({ $FIL: 'B11 PE WLSM.fcs', $SMNO: 'B11', $CELLS: 'PE', $SRC: ', ' }, '100001.fcs');
+    expect(resolveSampleName(sony, { mode: 'auto' }, true)).toBe('PE');
+    expect(resolveSampleName(sony, { mode: 'src' }, true)).toBe('100001');
+
+    // listDisplayableKeywords: no FILENAME double-count, >80 char $FIL retained, priority keywords & register noise filtered
+    const longAuroraFil =
+      'Anna tumor 17 markers complete-Plate_001-Reference Group-B6 CD11c AF660 (Beads).fcs';
+    const noisySample = mkSample(
+      {
+        $FIL: longAuroraFil,
+        FILENAME: '/home/user/124500.fcs',
+        TUBENAME: 'CD11c AF660',
+        $SRC: 'Reference Group',
+        $CELLS: 'PBMC',
+        $PROJ: 'Tumor17',
+        $PLATENAME: 'Plate_001',
+        '@TESTNAME': 'LymphoPanel',
+        // Vendor hardware register noise
+        CH1AATFL: '100',
+        COMP12: '0.01',
+        '@MB_P1_BASE': '50',
+        '@ABSCALFACTOR': '1.2',
+        '#BDACCURIDECADES1': '4',
+        '#FLOWRATE': '100',
+        'BD$WORD0': '0',
+        flowCore_$P1Rmax: '262144',
+        '12345': '999',
+      },
+      'sample1.fcs',
+    );
+    const discovered = listDisplayableKeywords([noisySample]);
+    const byKey = new Map(discovered.map((d) => [d.key, d]));
+    expect(byKey.get('FILENAME')?.count).toBe(1);
+    expect(byKey.get('$FIL')?.example).toBe(longAuroraFil);
+    for (const expected of ['TUBENAME', '$SRC', '$CELLS', '$PROJ', '$PLATENAME', '@TESTNAME']) {
+      expect(byKey.has(expected), `missing expected keyword: ${expected}`).toBe(true);
+    }
+    for (const noise of [
+      'CH1AATFL',
+      'COMP12',
+      '@MB_P1_BASE',
+      '@ABSCALFACTOR',
+      '#BDACCURIDECADES1',
+      '#FLOWRATE',
+      'BD$WORD0',
+      'flowCore_$P1Rmax',
+      '12345',
+    ]) {
+      expect(byKey.has(noise), `noise keyword leaked: ${noise}`).toBe(false);
+    }
+  });
 });

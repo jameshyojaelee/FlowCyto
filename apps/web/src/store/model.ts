@@ -36,6 +36,7 @@ export type Sample = {
   data: Data;
   name: string;
   fileName?: string;
+  filePath?: string;
   customName?: string;
   role: NonNullable<c.WorkspaceSampleRef['role']>;
   qc: c.QcResult;
@@ -113,17 +114,21 @@ export function snapshot(
     gates: samples[index].gates,
     compensationMatrices: comp ? [comp] : [],
     unmixingModels: model ? [model] : [],
-    samples: samples.map(({ raw, data, qc, role }, i) => ({
-      id: String(i),
-      name: raw.sampleName,
-      groupId: workspace.groups[0]?.id ?? 'all_samples',
-      modality: data.modality,
-      role,
-      eventCount: data.eventCount,
-      qcPassed: qc.passed,
-      qcGoodFraction: qc.goodEventFraction,
-      compensationId: comp?.id,
-      unmixingId: model?.id,
-    })),
+    samples: samples.map(({ raw, data, qc, role, filePath, fileName }, i) => {
+      const resolvedPath = filePath ?? workspace.samples[i]?.filePath ?? fileName;
+      return {
+        id: String(i),
+        name: raw.sampleName,
+        ...(resolvedPath ? { filePath: resolvedPath } : {}),
+        groupId: workspace.groups[0]?.id ?? 'all_samples',
+        modality: data.modality,
+        role,
+        eventCount: data.eventCount,
+        qcPassed: qc.passed,
+        qcGoodFraction: qc.goodEventFraction,
+        compensationId: comp?.id,
+        unmixingId: model?.id,
+      };
+    }),
   };
 }

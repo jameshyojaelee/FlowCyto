@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import * as c from '@flowcyto/cyto-core';
 import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { jobs } from '../src/workers/engine';
-import { viewFor } from '../src/store/workspaceStore';
+import { viewFor, adaptViewForSample } from '../src/store/workspaceStore';
 import { linked, partition, replaceGate, quadrantLabels, mergeGates } from '../src/store/gates';
 import { snapshot, viewKey } from '../src/store/model';
 import { move } from '../src/components/plots/GateOverlay';
@@ -97,7 +97,15 @@ describe('studio worker kernels', () => {
       0,
     );
     expect(lmd.study.samples[0].data.version).toBe('FCS3.0');
-    expect(lmd.study.samples).toHaveLength(2);
+    expect(lmd.study.samples).toHaveLength(1);
+    // 3-dataset LMD skips the FCS 2.0 compat copy and deduplicates genuine extra datasets cleanly
+    const lmdMulti = jobs.migrate(
+      [{ name: 'multi.lmd', bytes: c.writeLmd([small, small], { includeFcs20Header: true }) }],
+      study,
+      0,
+    );
+    expect(lmdMulti.study.samples).toHaveLength(2);
+    expect(lmdMulti.study.samples.map((s) => s.fileName)).toEqual(['multi.lmd', 'multi #2.lmd']);
     const acs = jobs.migrate(
       [{ name: 'sample.acs', bytes: c.writeAcs({ 'sample.fcs': c.writeFcs(small) }) }],
       study,
@@ -287,5 +295,186 @@ describe('studio worker kernels', () => {
     // Original compensated study remains untouched
     expect(localComp.comp).toBeDefined();
     expect(localComp.samples).toHaveLength(1);
+  });
+
+  it('handles mixed-panel ACS, non-gating XML, corrupt FCS, colliding basenames, ZIP order, and singular spillover gracefully', () => {
+    const small = c.parseFcs(Object.values(generatePbmcStarterBundle(120).files)[0]);
+    const validFcs = c.writeFcs(small);
+    // Create a concatenated FJComp-* dataset whose channel names do not match the comp matrix
+    const concatDs: c.FcsDataset = {
+      ...small,
+      sampleName: 'concat_1.fcs',
+      channels: small.channels.map((ch, idx) =>
+        idx >= 2 ? { ...ch, name: `FJComp-${ch.name}`, label: `FJComp-${ch.name}` } : ch,
+      ),
+    };
+    const concatFcs = c.writeFcs(concatDs);
+    const wsp = c.writeWsp({
+      samples: [
+        {
+          name: 'valid.fcs',
+          gates: gates.slice(0, 2),
+          spillover: study.comp
+            ? { channels: study.comp.channels, matrix: study.comp.spillover }
+            : study.samples[0].raw.spillover,
+          transforms: study.workspace.transforms,
+        },
+      ],
+    });
+    const acsMixed = c.writeAcs({
+      'data/original/tube.fcs': validFcs,
+      'data/preprocessed/tube.fcs': validFcs,
+      'concat_1.fcs': concatFcs,
+      'corrupt_tube.fcs': new Uint8Array([0x46, 0x43, 0x53, 0x33, 0x2e, 0x30]),
+      'metadata.xml': new TextEncoder().encode('<ExperimentMetadata><Note>hello</Note></ExperimentMetadata>'),
+      'study.wsp': new TextEncoder().encode(wsp),
+    });
+    const mig = jobs.migrate([{ name: 'mixed.acs', bytes: acsMixed }], study, 0, undefined, 'replace');
+    expect(mig.study.samples).toHaveLength(3);
+    expect(mig.study.samples.map((s) => s.fileName)).toEqual([
+      'original - tube.fcs',
+      'preprocessed - tube.fcs',
+      'concat_1.fcs',
+    ]);
+    // Compensation applied to matching tubes, skipped safely on FJComp-* concat tube
+    expect(mig.study.samples[0].data).not.toBe(mig.study.samples[0].raw);
+    expect(mig.study.samples[2].data).toBe(mig.study.samples[2].raw);
+    expect(mig.warnings.some((w) => /Skipped compensation.*concat_1/i.test(w))).toBe(true);
+    expect(mig.warnings.some((w) => /Skipped non-gating XML/i.test(w))).toBe(true);
+    expect(mig.warnings.some((w) => /corrupt_tube\.fcs/i.test(w))).toBe(true);
+
+    // ZIP entry order: workspace.flowcyto.json BEFORE gating.xml must preserve comp matrices
+    const wsWithComp = snapshot(
+      { ...study, fixture: 'local', samples: [{ ...study.samples[0], raw: small, data: small, fileName: 'a.fcs' }] },
+      0,
+    );
+    // Strip studioKey so it takes the non-restored workspace merge path too
+    const wsPlain = {
+      ...wsWithComp,
+      provenance: [],
+      gates: gates.slice(0, 2),
+    };
+    const gatingXml = c.writeGatingMl(gates.slice(0, 2));
+    const acsOrdered = c.writeAcs({
+      '01_workspace.flowcyto.json': new TextEncoder().encode(c.serializeWorkspaceJson(wsPlain)),
+      '02_gating.xml': new TextEncoder().encode(gatingXml),
+      'a.fcs': validFcs,
+    });
+    const ordMig = jobs.migrate([{ name: 'ordered.acs', bytes: acsOrdered }], study, 0, undefined, 'replace');
+    expect(ordMig.study.comp).toBeDefined();
+    expect(ordMig.study.workspace.compensationMatrices.length).toBeGreaterThan(0);
+
+    // Singular spillover matrix in saved workspace warns instead of crashing import
+    const singularWs = {
+      ...wsPlain,
+      compensationMatrices: [
+        {
+          id: 'sing',
+          name: 'Singular',
+          channels: ['FITC-A', 'PE-A'],
+          spillover: [
+            [1, 1],
+            [1, 1],
+          ],
+          inverse: [
+            [1, 0],
+            [0, 1],
+          ],
+          conditionNumber: 1,
+        },
+      ],
+    };
+    const singMig = jobs.migrate(
+      [
+        { name: 'a.fcs', bytes: validFcs },
+        { name: 'sing.flowcyto.json', bytes: new TextEncoder().encode(c.serializeWorkspaceJson(singularWs)) },
+      ],
+      study,
+      0,
+      undefined,
+      'replace',
+    );
+    expect(singMig.study.comp).toBeUndefined();
+    expect(singMig.study.samples[0].gates.length).toBe(2);
+    expect(singMig.warnings.some((w) => /Skipped invalid compensation matrix/i.test(w))).toBe(true);
+  });
+
+  it('matches core evaluateGateDag with workspace.transforms, $TIMESTEP linear scaling, raw QC, filePath snapshot, and heterogeneous-range axis adaptation', () => {
+    // 1. workspace.transforms parity
+    const wsTransforms: Record<string, c.TransformSpec> = {
+      'APC-A': { type: 'linear', min: 0, max: 262144 },
+    };
+    const rangeGate: c.GateNode = {
+      id: 'g_ws_tx',
+      parentId: null,
+      name: 'APC+ ws tx',
+      type: 'range',
+      xChannel: 'APC-A',
+      min: 0.05,
+      max: 0.95,
+    };
+    const studioEv = jobs.evaluate(data, [rangeGate], undefined, wsTransforms);
+    const coreEv = c.evaluateGateDag(data, [rangeGate], { transforms: wsTransforms });
+    expect(studioEv.counts.get('g_ws_tx')).toBe(coreEv.counts.get('g_ws_tx'));
+    // Must differ from default Logicle transform
+    const defaultEv = jobs.evaluate(data, [rangeGate]);
+    expect(studioEv.counts.get('g_ws_tx')).not.toBe(defaultEv.counts.get('g_ws_tx'));
+
+    // 2. $TIMESTEP linear scaling parity (e.g. FlowKit Time flin max=72s with $TIMESTEP=0.01)
+    const timeValues = new Float32Array(200);
+    for (let i = 0; i < 200; i++) timeValues[i] = i * 30; // 0..5970 ticks -> 0..59.7s
+    const timeDs: c.FcsDataset = {
+      ...data,
+      eventCount: 200,
+      timestep: 0.01,
+      channels: [
+        { ...data.channels[0], index: 1, name: 'Time', stain: '', label: 'Time', range: 262144, isScatterOrTime: true },
+        { ...data.channels[0], index: 2 },
+      ],
+      columns: [timeValues, data.columns[0].subarray(0, 200)],
+    };
+    const timeGate: c.GateNode = {
+      id: 'g_time',
+      parentId: null,
+      name: 'Time',
+      type: 'range',
+      xChannel: 'Time',
+      xTransform: { type: 'linear', min: 0, max: 72 },
+      min: 0.1,
+      max: 0.9,
+    };
+    expect(jobs.evaluate(timeDs, [timeGate]).counts.get('g_time')).toBe(
+      c.evaluateGateDag(timeDs, [timeGate]).counts.get('g_time'),
+    );
+    expect(jobs.evaluate(timeDs, [timeGate]).counts.get('g_time')).toBeGreaterThan(100);
+
+    // 3. Raw QC parity: sample.qc matches runTimeSeriesQc(sample.raw)
+    expect(study.samples[0].qc.goodEvents).toBe(c.runTimeSeriesQc(study.samples[0].raw).goodEvents);
+
+    // 4. snapshot() preserves samples[].filePath when present
+    const withPathStudy = {
+      ...study,
+      samples: study.samples.map((s, i) => (i === 0 ? { ...s, filePath: '/abs/data/donor1.fcs' } : s)),
+    };
+    const snap = snapshot(withPathStudy, 0);
+    expect(snap.samples[0].filePath).toBe('/abs/data/donor1.fcs');
+
+    // 5. adaptViewForSample resets axis range when switching 10-bit (1024) -> 18-bit (262144)
+    const ds10bit: c.FcsDataset = {
+      ...data,
+      channels: data.channels.map((ch) => ({ ...ch, range: 1024 })),
+    };
+    const ds18bit: c.FcsDataset = {
+      ...data,
+      channels: data.channels.map((ch) => ({ ...ch, range: 262144 })),
+    };
+    const v10 = viewFor(ds10bit);
+    expect(v10.tx).toMatchObject({ type: 'linear', max: 1024 });
+    const adapted = adaptViewForSample(v10, ds10bit, ds18bit);
+    expect(adapted.tx).toMatchObject({ type: 'linear', max: 262144 });
+    expect(adapted.ty).toMatchObject({ type: 'linear', max: 262144 });
+    // Preserves custom transform when ranges match
+    const custom18: typeof v10 = { ...adapted, tx: { type: 'arcsinh', cofactor: 150, min: -100, max: 262144 } };
+    expect(adaptViewForSample(custom18, ds18bit, ds18bit)).toBe(custom18);
   });
 });

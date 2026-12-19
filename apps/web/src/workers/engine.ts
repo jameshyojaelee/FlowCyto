@@ -121,6 +121,9 @@ function spectral(
     includeAutofluorescence: af,
   });
 }
+function canApplyCompensation(ds: Data, comp: CompensationMatrix): boolean {
+  return comp.channels.every((ch) => c.resolveChannelIndex(ds, ch) >= 0);
+}
 function calculate(
   raw: Data[],
   fixture: Study['fixture'],
@@ -130,13 +133,50 @@ function calculate(
   skipStarter = false,
   fileNames?: Map<Data, string>,
   sampleNaming?: SampleNameConfig,
+  options?: {
+    strictPanel?: boolean;
+    warnings?: string[];
+    filePaths?: Map<Data, string>;
+  },
 ) {
   const study: Study = { fixture, comp, model, samples: [], workspace, sampleNaming };
   let starter: Gate[] = [];
+  const strictPanel = !!options?.strictPanel;
   study.samples = raw.map((ds, i) => {
-    const unmix = model ? c.unmixSpectral(ds, model) : undefined;
-    const data = unmix?.dataset ?? (comp ? c.applyCompensation(ds, comp) : ds);
     const fileName = fileNames?.get(ds);
+    const filePath = options?.filePaths?.get(ds);
+    const displayLabel = fileName || ds.sampleName || `Sample ${i + 1}`;
+    let unmix: ReturnType<typeof c.unmixSpectral> | undefined;
+    let data = ds;
+    if (model) {
+      if (strictPanel) {
+        unmix = c.unmixSpectral(ds, model);
+        data = unmix.dataset;
+      } else {
+        try {
+          unmix = c.unmixSpectral(ds, model);
+          data = unmix.dataset;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          options?.warnings?.push(`Skipped spectral unmixing for "${displayLabel}" (${msg}).`);
+        }
+      }
+    } else if (comp) {
+      if (strictPanel) {
+        data = c.applyCompensation(ds, comp);
+      } else if (canApplyCompensation(ds, comp)) {
+        try {
+          data = c.applyCompensation(ds, comp);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          options?.warnings?.push(`Skipped compensation for "${displayLabel}" (${msg}).`);
+        }
+      } else {
+        options?.warnings?.push(
+          `Skipped compensation for "${displayLabel}" (panel channels do not match compensation matrix).`,
+        );
+      }
+    }
     const role = classifyRole(ds, fileName);
     if (!i && !skipStarter && fixture !== 'local' && !workspace.gates.length) {
       starter = c.proposeGatingStrategy(data).map((p) => p.gate);
@@ -158,17 +198,29 @@ function calculate(
         starter = starter.map((g) => ({ ...g, name: names[g.id] ?? g.name }));
       }
     }
-    const gates = fixture === 'local' || workspace.gates.length ? workspace.gates : starter;
-    if (gates.length && fixture === 'local') evaluate(data, gates);
+    let gates = fixture === 'local' || workspace.gates.length ? workspace.gates : starter;
+    if (gates.length && fixture === 'local') {
+      if (strictPanel) {
+        evaluate(data, gates, undefined, workspace.transforms);
+      } else {
+        try {
+          evaluate(data, gates, undefined, workspace.transforms);
+        } catch {
+          gates = [];
+          options?.warnings?.push(`Skipped workspace gates for "${displayLabel}" (incompatible channels).`);
+        }
+      }
+    }
     return {
       raw: ds,
       data,
       fileName,
+      filePath,
       eventKey: fixture === 'local' ? eventKey(ds) : undefined,
       residual: unmix?.meanRmsResidual,
       role,
       name: resolveSampleName({ raw: ds, fileName }, sampleNaming, fixture === 'local'),
-      qc: c.runTimeSeriesQc(data),
+      qc: c.runTimeSeriesQc(ds),
       gates,
     };
   });
@@ -231,6 +283,7 @@ function correct(
     true,
     oldFileNames,
     study.sampleNaming,
+    { strictPanel: true },
   );
   next.samples.forEach((s, i) => {
     const old = study.samples[i];
@@ -241,12 +294,13 @@ function correct(
         eventKey: old.eventKey ?? s.eventKey,
         role: old.role,
         fileName: old.fileName,
+        filePath: old.filePath,
         customName: old.customName,
         name: old.name,
       },
       old.derived,
     );
-    c.evaluateGateDag(rebuilt.data, rebuilt.gates);
+    evaluate(rebuilt.data, rebuilt.gates, undefined, study.workspace.transforms);
     next.samples[i] = rebuilt;
   });
   return {
@@ -257,7 +311,7 @@ function correct(
     views: study.views,
   };
 }
-type Upload = { name: string; bytes: Uint8Array };
+type Upload = { name: string; bytes: Uint8Array; path?: string };
 const SUPPORTED_EXT = /\.(fcs|lmd|acs|wsp|xit|xitm|xitc|xml|csv|tsv|mtx|json|flowcyto)$/i;
 function ensureSampleName(ds: Data, fileName: string): Data {
   const base = fileName.split(/[\\/]/).at(-1) || 'Untitled.fcs';
@@ -268,6 +322,63 @@ function ensureSampleName(ds: Data, fileName: string): Data {
     keywords: { ...ds.keywords, $FIL: ds.keywords.$FIL?.trim() || base },
   };
 }
+function workspaceFormatPriority(fileName: string): number {
+  if (/\.(flowcyto\.json|flowcyto|json)$/i.test(fileName)) return 3;
+  if (/\.(wsp|xit|xitm|xitc)$/i.test(fileName)) return 2;
+  if (/\.xml$/i.test(fileName)) return 1;
+  return 0;
+}
+function isMacOsArchiveJunk(entryPath: string): boolean {
+  const base = entryPath.split('/').pop() ?? entryPath;
+  return /(?:^|\/)__MACOSX\//.test(entryPath) || base.startsWith('._') || base === '.DS_Store';
+}
+function disambiguateFileNames(
+  raw: Data[],
+  fileNames: Map<Data, string>,
+  entryPaths: Map<Data, string>,
+) {
+  const groups = new Map<string, Data[]>();
+  for (const ds of raw) {
+    const name = fileNames.get(ds);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    const list = groups.get(key) ?? [];
+    list.push(ds);
+    groups.set(key, list);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const used = new Set<string>();
+    for (let i = 0; i < group.length; i++) {
+      const ds = group[i];
+      const base = fileNames.get(ds)!;
+      const fullPath = entryPaths.get(ds) ?? '';
+      const segments = fullPath.split(/[\\/]/).filter(Boolean);
+      const dirSegments = segments.slice(0, -1);
+      let candidate = '';
+      for (let depth = 1; depth <= dirSegments.length; depth++) {
+        const prefix = dirSegments.slice(-depth).join(' - ');
+        const tryName = `${prefix} - ${base}`;
+        if (!used.has(tryName.toLowerCase())) {
+          candidate = tryName;
+          break;
+        }
+      }
+      if (!candidate) {
+        const extMatch = base.match(/\.(fcs|lmd)$/i);
+        const ext = extMatch ? extMatch[0] : '';
+        const stem = ext ? base.slice(0, -ext.length) : base;
+        let idx = i + 1;
+        do {
+          candidate = `${stem} #${idx}${ext}`;
+          idx++;
+        } while (used.has(candidate.toLowerCase()));
+      }
+      used.add(candidate.toLowerCase());
+      fileNames.set(ds, candidate);
+    }
+  }
+}
 function migrate(
   files: Upload[],
   study: Study,
@@ -277,11 +388,48 @@ function migrate(
 ) {
   const raw: Data[] = [];
   const fileNames = new Map<Data, string>();
+  const filePaths = new Map<Data, string>();
+  const entryPaths = new Map<Data, string>();
   const warnings: string[] = [];
   const failedFiles: Array<{ name: string; reason: string }> = [];
   let workspace: c.FlowCytoWorkspace | undefined;
   let workspaceFileName = '';
-  function read({ name, bytes }: Upload) {
+  let workspacePriority = -1;
+
+  function mergeWorkspaceCandidate(candidate: c.FlowCytoWorkspace, fileName: string) {
+    const priority = workspaceFormatPriority(fileName);
+    if (!workspace || priority > workspacePriority) {
+      if (workspace) {
+        if (!candidate.compensationMatrices.length && workspace.compensationMatrices.length) {
+          candidate = { ...candidate, compensationMatrices: workspace.compensationMatrices };
+        }
+        if (!candidate.gates.length && workspace.gates.length) {
+          candidate = { ...candidate, gates: workspace.gates };
+        }
+        if (!Object.keys(candidate.transforms).length && Object.keys(workspace.transforms).length) {
+          candidate = { ...candidate, transforms: workspace.transforms };
+        }
+      }
+      workspace = candidate;
+      workspaceFileName = fileName;
+      workspacePriority = priority;
+      return;
+    }
+    // Lower or equal priority: never overwrite higher-priority workspace/matrices; only fill missing parts
+    let next = workspace;
+    if (!next.compensationMatrices.length && candidate.compensationMatrices.length) {
+      next = { ...next, compensationMatrices: candidate.compensationMatrices };
+    }
+    if (!next.gates.length && candidate.gates.length) {
+      next = { ...next, gates: candidate.gates };
+    }
+    if (!Object.keys(next.transforms).length && Object.keys(candidate.transforms).length) {
+      next = { ...next, transforms: candidate.transforms };
+    }
+    workspace = next;
+  }
+
+  function read({ name, bytes, path }: Upload, inAcs = false) {
     const baseName = name.split(/[\\/]/).at(-1) || name;
     if (!sourceType && !SUPPORTED_EXT.test(baseName)) {
       throw Error(
@@ -298,21 +446,28 @@ function migrate(
             failedFiles.push({ name: baseName, reason: '0 events or no channels' });
           } else {
             fileNames.set(ds, list.length === 1 ? baseName : `${stem} #${idx + 1}.fcs`);
+            if (path) filePaths.set(ds, path);
+            if (inAcs || name !== baseName) entryPaths.set(ds, name);
             raw.push(ds);
           }
         });
       } else if (/\.lmd$/i.test(baseName)) {
         const archive = c.parseLmd(bytes);
-        const list = [
-          archive.primary,
-          ...archive.datasets.filter((_, i) => i !== archive.primaryIndex),
-        ].map((ds) => ensureSampleName(ds, baseName));
+        // Load primary FCS 3.0+ dataset; skip Beckman's shifted legacy FCS 2.0 compatibility copy by default.
+        const extras = archive.datasets.filter((ds, i) => {
+          if (i === archive.primaryIndex) return false;
+          if (archive.primary.version !== 'FCS2.0' && ds.version === 'FCS2.0') return false;
+          return true;
+        });
+        const list = [archive.primary, ...extras].map((ds) => ensureSampleName(ds, baseName));
         const stem = baseName.replace(/\.lmd$/i, '');
         list.forEach((ds, idx) => {
           if (!ds.eventCount || !ds.channels.length) {
             failedFiles.push({ name: baseName, reason: '0 events or no channels' });
           } else {
-            fileNames.set(ds, idx === 0 ? baseName : `${stem} (${ds.version}).lmd`);
+            fileNames.set(ds, idx === 0 ? baseName : `${stem} #${idx + 1}.lmd`);
+            if (path) filePaths.set(ds, path);
+            if (inAcs || name !== baseName) entryPaths.set(ds, name);
             raw.push(ds);
           }
         });
@@ -321,17 +476,15 @@ function migrate(
         const acsFcsSet = new Set(c.listAcsFcsKeys(archive));
         for (const [entryPath, content] of Object.entries(archive.files)) {
           const entryBase = entryPath.split('/').pop() ?? entryPath;
-          if (entryPath.startsWith('__MACOSX/') || entryBase.startsWith('._') || entryBase === '.DS_Store') {
-            continue;
-          }
+          if (isMacOsArchiveJunk(entryPath)) continue;
           if (acsFcsSet.has(entryPath)) {
             const nameWithExt = /\.fcs$/i.test(entryBase) ? entryPath : `${entryPath}.fcs`;
-            read({ name: nameWithExt, bytes: content });
+            read({ name: nameWithExt, bytes: content }, true);
           } else if (
             /\.(lmd|wsp|xit|xitm|xitc|flowcyto\.json|flowcyto|xml)$/i.test(entryPath) &&
             !/toc\d*\.xml$/i.test(entryBase)
           ) {
-            read({ name: entryPath, bytes: content });
+            read({ name: entryPath, bytes: content }, true);
           }
         }
       } else if (/\.(xit|xitm|xitc)$/i.test(baseName) || sourceType === 'xit' || c.isXitBytes(bytes)) {
@@ -342,14 +495,13 @@ function migrate(
           contentBytes: bytes,
         });
         warnings.push(...report.warnings);
-        workspace = report.workspace;
-        workspaceFileName = baseName;
+        mergeWorkspaceCandidate(report.workspace, baseName);
       } else {
         const content = new TextDecoder().decode(bytes);
         if (/\.(json|flowcyto)$/i.test(baseName)) {
           try {
-            workspace = c.parseWorkspaceJson(content);
-            workspaceFileName = baseName;
+            const parsedWs = c.parseWorkspaceJson(content);
+            mergeWorkspaceCandidate(parsedWs, baseName);
           } catch {
             throw Error(`"${baseName}" is not a valid FlowCyto workspace file.`);
           }
@@ -360,20 +512,22 @@ function migrate(
             content,
           });
           warnings.push(...report.warnings);
-          workspace = report.workspace;
-          workspaceFileName = baseName;
+          mergeWorkspaceCandidate(report.workspace, baseName);
         }
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (/\.(fcs|lmd)$/i.test(baseName) && files.length > 1) {
+      if (/\.(fcs|lmd)$/i.test(baseName) && (files.length > 1 || inAcs)) {
         failedFiles.push({ name: baseName, reason: msg });
+      } else if (inAcs && /\.xml$/i.test(baseName)) {
+        warnings.push(`Skipped non-gating XML "${baseName}" inside archive (${msg}).`);
       } else {
         throw Error(msg.includes(baseName) ? msg : `Could not read "${baseName}": ${msg}`);
       }
     }
   }
-  files.forEach(read);
+  files.forEach((f) => read(f, false));
+  disambiguateFileNames(raw, fileNames, entryPaths);
   if (failedFiles.length) {
     if (!raw.length && !workspace) {
       const details = failedFiles.map((f) => `"${f.name}" (${f.reason})`).join('; ');
@@ -397,10 +551,19 @@ function migrate(
     }
   }
   if (workspace) {
-    // Migration reports may contain a placeholder identity inverse.
-    workspace.compensationMatrices = workspace.compensationMatrices.map((m) =>
-      c.buildCompensationMatrix({ channels: m.channels, matrix: m.spillover }, m.id, m.name),
-    );
+    // Migration reports may contain a placeholder identity inverse; skip singular/invalid matrices cleanly.
+    const validMatrices: CompensationMatrix[] = [];
+    for (const m of workspace.compensationMatrices) {
+      try {
+        validMatrices.push(
+          c.buildCompensationMatrix({ channels: m.channels, matrix: m.spillover }, m.id, m.name),
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        warnings.push(`Skipped invalid compensation matrix "${m.name || m.id}": ${msg}`);
+      }
+    }
+    workspace.compensationMatrices = validMatrices;
     const saved = studioState(workspace);
     if (saved) {
       const comp = workspace.compensationMatrices[0],
@@ -411,8 +574,10 @@ function migrate(
         );
       }
       const existingFileNames = new Map<Data, string>();
+      const existingFilePaths = new Map<Data, string>();
       for (const s of study.samples) {
         if (s.fileName) existingFileNames.set(s.raw, s.fileName);
+        if (s.filePath) existingFilePaths.set(s.raw, s.filePath);
       }
       const base =
         !raw.length && saved.fixture !== 'local'
@@ -425,6 +590,8 @@ function migrate(
               undefined,
               false,
               raw.length ? fileNames : existingFileNames,
+              undefined,
+              { warnings, filePaths: raw.length ? filePaths : existingFilePaths },
             );
       return { study: restoreStudio(base, workspace, saved), warnings, current: saved.index };
     }
@@ -449,7 +616,7 @@ function migrate(
       const correction = workspace?.unmixingModels[0] ?? workspace?.compensationMatrices[0];
       const next = correction ? correct(study, correction) : { ...study, samples: [...study.samples] };
       if (workspace?.gates.length) {
-        evaluate(next.samples[current].data, workspace.gates);
+        evaluate(next.samples[current].data, workspace.gates, undefined, workspace.transforms);
         next.samples[current] = { ...next.samples[current], gates: workspace.gates };
       }
       if (!workspace?.gates.length && !correction)
@@ -490,6 +657,7 @@ function migrate(
         false,
         fileNames,
         study.sampleNaming,
+        { strictPanel: true, filePaths },
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -511,12 +679,13 @@ function migrate(
         false,
         fileNames,
         study.sampleNaming,
+        { filePaths },
       );
     }
     const appended = loaded.samples.map((s) => {
       if (!activeGates.length) return s;
       try {
-        evaluate(s.data, activeGates);
+        evaluate(s.data, activeGates, undefined, study.workspace.transforms);
         return { ...s, gates: activeGates };
       } catch {
         return { ...s, gates: [] };
@@ -547,15 +716,55 @@ function migrate(
     workspace,
     false,
     fileNames,
+    undefined,
+    { warnings, filePaths },
   );
-  if (!loaded.comp && raw.some((x) => x.spillover))
-    warnings.push('Raw events. Review embedded spillover in Compensation.');
+  if (!loaded.comp && raw.some((x) => x.spillover)) {
+    const hasInvertibleSpill = raw.some((x) => {
+      if (!x.spillover) return false;
+      try {
+        c.buildCompensationMatrix(x.spillover);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    warnings.push(
+      hasInvertibleSpill
+        ? 'Raw events. Review embedded spillover in Compensation.'
+        : 'Raw events. Embedded spillover matrix is singular and cannot be inverted.',
+    );
+  }
   return { study: loaded, warnings, current: 0 };
 }
 
 // Evaluate display-space gates against cached transformed columns during pointer drags.
 const cache = new WeakMap<Data, Map<string, Float32Array>>();
-function column(ds: Data, name: string, t: TransformSpec) {
+function shouldApplyTimestepScaling(
+  ds: Data,
+  ch: c.ChannelMeta,
+  rawCol: Float32Array,
+  tx: TransformSpec,
+): boolean {
+  if (
+    !/^(?:time|hdr-?t)$/i.test(ch.name.trim()) ||
+    typeof ds.timestep !== 'number' ||
+    !Number.isFinite(ds.timestep) ||
+    ds.timestep <= 0 ||
+    ds.timestep === 1 ||
+    tx.type !== 'linear' ||
+    typeof tx.max !== 'number' ||
+    tx.max <= 0
+  ) {
+    return false;
+  }
+  let maxVal = -Infinity;
+  for (let i = 0; i < rawCol.length; i++) {
+    if (rawCol[i] > maxVal) maxVal = rawCol[i];
+  }
+  return maxVal > tx.max * 2 && maxVal * ds.timestep <= tx.max * 2;
+}
+function column(ds: Data, name: string, t: TransformSpec, timeScaled = false) {
   const idx = c.resolveChannelIndex(ds, name);
   if (idx < 0) throw Error('Unknown channel: ' + name);
   let map = cache.get(ds);
@@ -563,14 +772,26 @@ function column(ds: Data, name: string, t: TransformSpec) {
     map = new Map();
     cache.set(ds, map);
   }
-  const key = idx + JSON.stringify(t);
+  const key = idx + (timeScaled ? ':ts:' : ':') + JSON.stringify(t);
   if (!map.has(key)) {
     if (map.size >= 32) map.delete(map.keys().next().value!);
-    map.set(key, c.transformColumn(ds.columns[idx], t));
+    let sourceCol = ds.columns[idx];
+    if (timeScaled && typeof ds.timestep === 'number' && ds.timestep > 0) {
+      const scaled = new Float32Array(sourceCol.length);
+      const ts = ds.timestep;
+      for (let i = 0; i < sourceCol.length; i++) scaled[i] = sourceCol[i] * ts;
+      sourceCol = scaled;
+    }
+    map.set(key, c.transformColumn(sourceCol, t));
   }
   return map.get(key)!;
 }
-function evaluate(data: Data, gates: Gate[], rootMask?: Uint8Array) {
+function evaluate(
+  data: Data,
+  gates: Gate[],
+  rootMask?: Uint8Array,
+  transforms?: Record<string, TransformSpec>,
+) {
   const ids = new Set(gates.map((g) => g.id));
   if (ids.size !== gates.length || ids.has('root') || gates.some((g) => g.parentId && !ids.has(g.parentId)))
     throw Error('Invalid gate IDs or parents');
@@ -581,13 +802,22 @@ function evaluate(data: Data, gates: Gate[], rootMask?: Uint8Array) {
     const idx = c.resolveChannelIndex(data, name),
       ch = data.channels[idx];
     if (!ch) throw Error('Unknown channel: ' + name);
-    const tx = spec ?? c.defaultTransformForChannel(ch, data.modality);
-    const key = idx + ':' + (raw ? 'raw' : JSON.stringify(tx));
+    const wsTx =
+      transforms && Object.hasOwn(transforms, ch.name)
+        ? transforms[ch.name]
+        : transforms && Object.hasOwn(transforms, name)
+          ? transforms[name]
+          : undefined;
+    const explicitOrWs = spec ?? wsTx;
+    const tx = explicitOrWs ?? c.defaultTransformForChannel(ch, data.modality);
+    const timeScaled =
+      !raw && !!explicitOrWs && shouldApplyTimestepScaling(data, ch, data.columns[idx], tx);
+    const key = idx + ':' + (raw ? 'raw' : (timeScaled ? 'ts:' : '') + JSON.stringify(tx));
     if (!names.has(key)) {
       const alias = 'axis_' + channels.length;
       names.set(key, alias);
       channels.push({ ...ch, index: channels.length + 1, name: alias, stain: alias, label: alias });
-      columns.push(raw ? data.columns[idx] : column(data, name, tx));
+      columns.push(raw ? data.columns[idx] : column(data, name, tx, timeScaled));
     }
     return names.get(key)!;
   }
@@ -680,13 +910,14 @@ function fmoCheck(
   gates: Gate[],
   parentId?: string | null,
   rootMask?: Uint8Array,
+  transforms?: Record<string, TransformSpec>,
 ) {
   const chIdx = c.resolveChannelIndex(fmoDs, channel);
   if (chIdx < 0) return undefined;
   let mask: Uint8Array | undefined = rootMask;
   if (parentId && parentId !== 'root' && gates.some((g) => g.id === parentId)) {
     try {
-      const ev = evaluate(fmoDs, gates, rootMask);
+      const ev = evaluate(fmoDs, gates, rootMask, transforms);
       mask = ev.masks.get(parentId) ?? rootMask;
     } catch {
       mask = rootMask;
@@ -704,10 +935,16 @@ function fmoCheck(
   const thresholdRaw = vals[Math.min(vals.length - 1, Math.floor(0.99 * (vals.length - 1)))];
   return { thresholdRaw, eventCount: vals.length };
 }
-function stats(ds: Data, gates: Gate[], channel: string, rootMask?: Uint8Array) {
-  const evaluation = evaluate(ds, gates, rootMask);
+function stats(
+  ds: Data,
+  gates: Gate[],
+  channel: string,
+  rootMask?: Uint8Array,
+  transforms?: Record<string, TransformSpec>,
+) {
+  const evaluation = evaluate(ds, gates, rootMask, transforms);
   const rows = c
-    .computePopulationStats(ds, gates, { channels: [channel], evaluation, rootMask })
+    .computePopulationStats(ds, gates, { channels: [channel], evaluation, rootMask, transforms })
     .map((row) => {
       const mask = evaluation.masks.get(row.gateId),
         parent = row.parentId ? evaluation.masks.get(row.parentId) : rootMask;
@@ -838,7 +1075,8 @@ function repl(study: Study, index: number, cmd: string, exclude = false) {
     const stats = c.computePopulationStats(data, gates, {
       channels: input.channels,
       rootMask,
-      evaluation: evaluate(data, gates, rootMask),
+      transforms: study.workspace.transforms,
+      evaluation: evaluate(data, gates, rootMask, study.workspace.transforms),
     });
     const format = input.format ?? 'json',
       sampleName = sample.name;
@@ -956,7 +1194,7 @@ function notionReport(
   const gates = sample.gates;
   const exclude = !!options.exclude;
   const rootMask = exclude ? sample.qc.mask : undefined;
-  const ev = evaluate(ds, gates, rootMask);
+  const ev = evaluate(ds, gates, rootMask, study.workspace.transforms);
   const popStats = c.computePopulationStats(ds, gates, {
     evaluation: ev,
     transforms: study.workspace.transforms,
@@ -1094,8 +1332,8 @@ export const jobs = {
       refs = controls(raw, studyFileNames(study.samples)).singleStains;
     return c.computeSpilloverSpreadingMatrix(Object.keys(refs).length ? refs : raw[0], comp);
   },
-  validate: (ds: Data, gates: Gate[]) => {
-    evaluate(ds, gates);
+  validate: (ds: Data, gates: Gate[], transforms?: Record<string, TransformSpec>) => {
+    evaluate(ds, gates, undefined, transforms);
     return gates;
   },
 };

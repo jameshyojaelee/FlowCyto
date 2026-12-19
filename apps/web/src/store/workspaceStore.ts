@@ -90,6 +90,63 @@ function useFontPreset(): [FontPreset, (preset: FontPreset) => void] {
   };
   return [preset, setPreset];
 }
+function transformScaleTop(spec: c.TransformSpec): number | undefined {
+  if (spec.type === 'linear' || spec.type === 'arcsinh') {
+    return typeof spec.max === 'number' && Number.isFinite(spec.max) && spec.max > 0 ? spec.max : undefined;
+  }
+  if (spec.type === 'logicle') {
+    return typeof spec.T === 'number' && Number.isFinite(spec.T) && spec.T > 0 ? spec.T : undefined;
+  }
+  if (spec.type === 'log10') {
+    return typeof spec.maxDecade === 'number' && Number.isFinite(spec.maxDecade)
+      ? 10 ** spec.maxDecade
+      : undefined;
+  }
+  return undefined;
+}
+export function adaptViewForSample(
+  prevView: View,
+  prevDs: c.FcsDataset,
+  targetDs: c.FcsDataset,
+): View {
+  const adaptAxis = (axisName: string, currentSpec: c.TransformSpec): c.TransformSpec => {
+    const targetIdx = c.resolveChannelIndex(targetDs, axisName);
+    if (targetIdx < 0) return currentSpec;
+    const targetCh = targetDs.channels[targetIdx];
+    const targetDefault = c.defaultTransformForChannel(targetCh, targetDs.modality, targetDs.columns[targetIdx]);
+    if (prevDs.modality !== targetDs.modality) return targetDefault;
+    const prevIdx = c.resolveChannelIndex(prevDs, axisName);
+    const prevCh = prevIdx >= 0 ? prevDs.channels[prevIdx] : undefined;
+    const prevDefault = prevCh
+      ? c.defaultTransformForChannel(prevCh, prevDs.modality, prevDs.columns[prevIdx])
+      : undefined;
+    const prevTop = prevDefault ? transformScaleTop(prevDefault) : undefined;
+    const targetTop = transformScaleTop(targetDefault);
+    const curTop = transformScaleTop(currentSpec);
+    if (prevTop && targetTop) {
+      const ratio = Math.max(prevTop, targetTop) / Math.min(prevTop, targetTop);
+      if (ratio > 1.5) {
+        if (currentSpec.type === targetDefault.type) return targetDefault;
+        if (currentSpec.type === 'linear') return { ...currentSpec, min: 0, max: targetTop };
+        if (currentSpec.type === 'logicle') return { ...currentSpec, T: targetTop };
+        if (currentSpec.type === 'arcsinh') return { ...currentSpec, max: targetTop };
+        if (currentSpec.type === 'log10') return { ...currentSpec, maxDecade: Math.log10(Math.max(10, targetTop)) };
+        return targetDefault;
+      }
+    }
+    if (curTop && targetTop && currentSpec.type === targetDefault.type) {
+      const ratio = Math.max(curTop, targetTop) / Math.min(curTop, targetTop);
+      if (ratio > 2 && (!prevTop || Math.abs(curTop - prevTop) / prevTop < 0.1)) {
+        return targetDefault;
+      }
+    }
+    return currentSpec;
+  };
+  const tx = adaptAxis(prevView.x, prevView.tx);
+  const ty = adaptAxis(prevView.y, prevView.ty);
+  if (tx === prevView.tx && ty === prevView.ty) return prevView;
+  return { ...prevView, tx, ty };
+}
 export function viewFor(ds: c.FcsDataset, g?: c.GateNode): View {
   const a = ds.channels;
   const axis = (q?: string) => (q ? a[c.resolveChannelIndex(ds, q)] : undefined);
@@ -339,7 +396,7 @@ export function useWorkspace() {
   }>(undefined);
   const result = useResult(
     async () => {
-      const ev = await run('evaluate', data, gates, root);
+      const ev = await run('evaluate', data, gates, root, study.workspace.transforms);
       const prev = evaluated.current;
       const nodes = new Map(gates.map((g) => [g.id, g]));
       if (prev?.data === data && prev.root === root) {
@@ -359,7 +416,7 @@ export function useWorkspace() {
       }
       return { data, root, nodes, ev };
     },
-    [data, gates, root],
+    [data, gates, root, study.workspace.transforms],
     true,
   );
   useEffect(() => {
@@ -435,12 +492,14 @@ export function useWorkspace() {
       switching &&
       selected === gateId &&
       [view.x, view.y].every((n) => target.data.channels.some((c) => c.name === n));
+    const pinnedView = pinned ? adaptViewForSample(view, data, target.data) : undefined;
     setFocus({
       index: i,
       gateId: selected,
-      view: preserveView && pinned
-        ? view
-        : savedView(next, i, selected) ?? (pinned ? view : id ? viewFor(target.data, node) : fallback.view),
+      view:
+        preserveView && pinnedView
+          ? pinnedView
+          : savedView(next, i, selected) ?? (pinnedView ?? (id ? viewFor(target.data, node) : fallback.view)),
       drilled: switching && preserveView ? drilled : false,
     });
     setTool('select');
@@ -858,7 +917,7 @@ export function useWorkspace() {
       const originIndex = activeIndexRef.current;
       const list = await run('template', data, id);
       if (!list.length) throw Error('Template has no matching channels');
-      await run('validate', data, list);
+      await run('validate', data, list, study.workspace.transforms);
       if (getState().study !== origin || activeIndexRef.current !== originIndex) return;
       commit(list);
       select(list[0].id, list);
@@ -1056,7 +1115,7 @@ export function useWorkspace() {
       if (ws?.schemaVersion) base = { ...base, workspace: c.parseWorkspaceJson(ws) };
     }
     const ds = base.samples[target].data;
-    await run('validate', ds, merged);
+    await run('validate', ds, merged, base.workspace.transforms);
     if (getState().study !== study) throw Error('Workspace changed during bridge update. Retry.');
     if (type === 'gate:propose') {
       setProposal({

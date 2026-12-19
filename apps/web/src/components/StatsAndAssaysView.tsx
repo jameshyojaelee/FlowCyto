@@ -139,8 +139,8 @@ export function StatsAndAssaysView() {
     : (data.channels[0]?.name ?? s.view.x);
   const [sort, order] = useState({ i: -1, d: 1 });
   const { value, error } = useResult(
-    () => run('stats', data, gates, activeChannel, root),
-    [data, gates, activeChannel, root],
+    () => run('stats', data, gates, activeChannel, root, study.workspace.transforms),
+    [data, gates, activeChannel, root, study.workspace.transforms],
   );
   const rows = value?.rows ?? [];
   const table = rows.map((r) => {

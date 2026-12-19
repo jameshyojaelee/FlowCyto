@@ -110,7 +110,7 @@ export async function saveWorkspaceToPath(path: string, content: string): Promis
 }
 export async function openedFile({ name, path }: OpenedFile) {
   const bytes = await invoke<number[] | ArrayBuffer>('read_opened_file', { path });
-  return { name, bytes: new Uint8Array(bytes) };
+  return { name, path, bytes: new Uint8Array(bytes) };
 }
 export function watchFiles(load: (entries: OpenedFile[]) => void, warn: (message: string) => void) {
   const native = window.__TAURI__!;

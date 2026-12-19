@@ -110,12 +110,13 @@ export function restoreStudio(
     remaining.delete(sample);
     const next = attach(sample, saved.derived?.[Number(ref.id)] ?? []);
     if (ref.role) next.role = ref.role;
+    if (ref.filePath && !next.filePath) next.filePath = ref.filePath;
     const savedCustom = saved.customSampleNames?.[Number(ref.id)];
     next.customName = typeof savedCustom === 'string' && savedCustom.trim() ? savedCustom.trim() : undefined;
     next.name = resolveSampleName(next, sampleNaming, study.fixture === 'local');
     const rawGates = ref.id === String(index) ? ws.gates : (saved.sampleGates?.[ref.id] ?? []);
     next.gates = rawGates.map((g) => c.GateNodeSchema.parse(g));
-    c.evaluateGateDag(next.data, next.gates);
+    c.evaluateGateDag(next.data, next.gates, { transforms: ws.transforms });
     return next;
   });
   if (remaining.size) throw Error('Unexpected samples. Include only the original event files.');

@@ -7,6 +7,7 @@ import {
   getKeywordCI,
   listDisplayableKeywords,
   resolveSampleName,
+  stripFileName,
 } from '../store/sampleNaming';
 import { Icon, Modal } from './UI';
 
@@ -15,8 +16,24 @@ export function SampleNamesModal({ close }: { close: () => void }) {
   const isLocal = s.study.fixture === 'local';
   const initialConfig: SampleNameConfig = s.study.sampleNaming ?? DEFAULT_SAMPLE_NAME_CONFIG;
 
+  const keywords = useMemo(() => listDisplayableKeywords(s.study.samples), [s.study.samples]);
+  const defaultTemplate = useMemo(() => {
+    const findKey = (...candidates: string[]) =>
+      candidates
+        .map((cand) => keywords.find((kw) => kw.key.toLowerCase() === cand.toLowerCase())?.key)
+        .find(Boolean);
+    const specKey = findKey('SPECIMEN NAME', 'SPECIMEN_NAME', 'GROUPNAME', 'GROUP NAME', '$SRC');
+    const tubeKey = findKey('TUBE NAME', 'TUBENAME', 'TUBE_NAME', '$SMNO', 'SAMPLE ID', '@SAMPLEID1', '$CELLS');
+    if (specKey && tubeKey && specKey.toLowerCase() !== tubeKey.toLowerCase()) {
+      return `{${specKey}} · {${tubeKey}}`;
+    }
+    if (tubeKey) return `{${tubeKey}}`;
+    if (specKey) return `{${specKey}}`;
+    return '{$SRC} · {TUBE NAME}';
+  }, [keywords]);
+
   const [mode, setMode] = useState<SampleNameMode>(initialConfig.mode);
-  const [template, setTemplate] = useState(initialConfig.template ?? '{SPECIMEN NAME} · {TUBE NAME}');
+  const [template, setTemplate] = useState(initialConfig.template ?? defaultTemplate);
   const [savedTemplate, setSavedTemplate] = useState<string | undefined>(initialConfig.template);
   const [keepExtension, setKeepExtension] = useState(!!initialConfig.keepExtension);
   const [stripPrefix, setStripPrefix] = useState(initialConfig.stripPrefix ?? '');
@@ -41,7 +58,6 @@ export function SampleNamesModal({ close }: { close: () => void }) {
     [mode, template, savedTemplate, keepExtension, stripPrefix, stripSuffix],
   );
 
-  const keywords = useMemo(() => listDisplayableKeywords(s.study.samples), [s.study.samples]);
   const visibleKeywords = showAllKeywords ? keywords : keywords.slice(0, 18);
 
   const previews = useMemo(
@@ -96,7 +112,7 @@ export function SampleNamesModal({ close }: { close: () => void }) {
 
   const resetAll = () => {
     setMode('auto');
-    setTemplate('{SPECIMEN NAME} · {TUBE NAME}');
+    setTemplate(defaultTemplate);
     setSavedTemplate(undefined);
     setKeepExtension(false);
     setStripPrefix('');
@@ -150,7 +166,7 @@ export function SampleNamesModal({ close }: { close: () => void }) {
               type="text"
               data-testid="sample-name-template"
               aria-label="Sample name template"
-              placeholder="e.g. {SPECIMEN NAME} · {TUBE NAME}"
+              placeholder={`e.g. ${defaultTemplate}`}
               value={template}
               onChange={(e) => {
                 setTemplate(e.target.value);
@@ -240,7 +256,8 @@ export function SampleNamesModal({ close }: { close: () => void }) {
             </thead>
             <tbody>
               {previews.map(({ sample, finalName, hasOverride }, i) => {
-                const fil = getKeywordCI(sample.raw.keywords, '$FIL') ?? sample.raw.sampleName;
+                const filRaw = getKeywordCI(sample.raw.keywords, '$FIL') ?? sample.raw.sampleName;
+                const fil = stripFileName(filRaw, true) || filRaw;
                 const showFilDiff = sample.fileName && sample.fileName !== fil;
                 const isDup = duplicateNames.has(finalName);
                 return (

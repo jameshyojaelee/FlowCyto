@@ -10,7 +10,7 @@ export const SAMPLE_NAME_MODES: ReadonlyArray<{
   {
     id: 'auto',
     label: 'Smart Auto',
-    description: 'Uses disk filename; falls back to Tube / Specimen / $SMNO / $SRC when filename is numeric.',
+    description: 'Uses disk filename; falls back to Tube / Specimen ($SRC) / $SMNO / $CELLS when filename is numeric or boilerplate.',
   },
   {
     id: 'filename',
@@ -25,17 +25,17 @@ export const SAMPLE_NAME_MODES: ReadonlyArray<{
   {
     id: 'tube',
     label: 'Tube Name',
-    description: 'TUBE NAME keyword (BD FACSDiva, CytoFLEX, Cytek, Attune, Sony).',
+    description: 'TUBE NAME / TUBENAME keyword (BD FACSDiva, CytoFLEX, Cytek, Attune, Sony).',
   },
   {
     id: 'specimen_tube',
     label: 'Specimen · Tube',
-    description: 'Combines SPECIMEN / GROUP NAME and TUBE NAME keywords.',
+    description: 'Combines SPECIMEN / GROUP NAME / $SRC and TUBE NAME keywords.',
   },
   {
     id: 'smno',
     label: 'Sample ID ($SMNO)',
-    description: '$SMNO, SAMPLE ID, SAMPLE NAME, or Beckman @SAMPLEID1 keyword.',
+    description: '$SMNO, SAMPLE ID, SAMPLE NAME, or Beckman @SAMPLEID1/@SAMPLEID2 keyword.',
   },
   {
     id: 'src',
@@ -50,7 +50,7 @@ export const SAMPLE_NAME_MODES: ReadonlyArray<{
   {
     id: 'template',
     label: 'Custom Template',
-    description: 'Combine any FCS keywords with {KEYWORD} tokens (e.g. {SPECIMEN NAME} · {TUBE NAME}).',
+    description: 'Combine any FCS keywords with {KEYWORD} tokens (e.g. {$SRC} · {TUBE NAME}).',
   },
 ];
 
@@ -61,26 +61,38 @@ const PRIORITY_KEYWORDS = [
   '$FIL',
   'TUBE NAME',
   'TUBE_NAME',
+  'TUBENAME',
   'SPECIMEN NAME',
   'SPECIMEN_NAME',
+  'SPECIMENNAME',
   'GROUP NAME',
+  'GROUP_NAME',
   'GROUPNAME',
+  '$SRC',
   '$SMNO',
   'SAMPLE ID',
   'SAMPLE_ID',
+  'SAMPLEID',
   'SAMPLE NAME',
   'SAMPLE_NAME',
+  'SAMPLENAME',
   '@SAMPLEID1',
   '@SAMPLEID2',
+  '#SAMPLE',
+  '$CELLS',
   'SAMPLE',
-  '$SRC',
   'WELL ID',
   '$WELLID',
   'WELL_ID',
   'WELL NAME',
-  'EXPERIMENT NAME',
+  '$PLATENAME',
   'PLATE NAME',
+  'EXPERIMENT NAME',
+  '$PROJ',
+  '@TESTNAME',
+  '@TUBENO',
   'PATIENT ID',
+  '$LOCATIONID',
   '$DATE',
   '$BTIM',
   '$CYT',
@@ -89,7 +101,7 @@ const PRIORITY_KEYWORDS = [
 ];
 
 const IGNORED_KEYWORD_RE =
-  /^(?:\$P\d+|P\d+(?:DISPLAY|BS|MS)$|\$(?:BEGIN|END)(?:ANALYSIS|DATA|STEXT)$|\$(?:BYTEORD|DATATYPE|MODE|NEXTDATA|PAR|TOT|SPILL|SPILLOVER|TIMESTEP|UNICODE|ABRT|LOST|TR|GATING|SYS)$|SPILL(?:OVER)?$|APPLY COMPENSATION|AUTOBS|CST\b|LASER|WINDOW EXTENSION|FSC ASF|THRESHOLD|EXPORT TIME|GUID$|CYTNUM$|CREATOR$)/i;
+  /^(?:\$P\d+|P\d+(?:DISPLAY|BS|MS|[A-Z0-9_]*)$|\$(?:BEGIN|END)(?:ANALYSIS|DATA|STEXT)$|\$(?:BYTEORD|DATATYPE|MODE|NEXTDATA|PAR|TOT|SPILL|SPILLOVER|TIMESTEP|UNICODE|ABRT|LOST|TR|GATING|SYS)$|\$DFC\d+TO\d+$|SPILL(?:OVER)?$|APPLY COMPENSATION|AUTOBS|CST\b|LASER|WINDOW EXTENSION|FSC ASF|THRESHOLD|EXPORT TIME|GUID$|CYTNUM$|CREATOR$|BD\$|CELLQUEST|flowCore_|FCSversion$|transformation$|originalGUID$|CH\d+[A-Z0-9_]*$|COMP(?:_|\d|[A-Z0-9_]*$)|AHCOMP|CGID$|CGNM$|TBID$|USRCTOT$|FILVER$|CYTEXPERT|SORTSTATS$|@(?!SAMPLEID|TESTNAME|TUBENO|PANEL|COMMENT|WORKLIST|RACK|POS|PATIENT)|#(?!SAMPLE(?:[\s_-]*(?:ID|NAME))?$)|\d+$)/i;
 
 const SPECIMEN_KEYS = ['SPECIMEN NAME', 'SPECIMEN_NAME', 'SPECIMENNAME', 'GROUP NAME', 'GROUP_NAME', 'GROUPNAME'];
 const TUBE_KEYS = ['TUBE NAME', 'TUBE_NAME', 'TUBENAME', '$TUBE'];
@@ -109,6 +121,19 @@ const SAMPLE_ID_KEYS = [
   'FJ_SAMPLE_ID',
 ];
 const WELL_KEYS = ['WELL ID', '$WELLID', 'WELL_ID', 'WELLID', 'WELL NAME', 'WELLNAME', 'WELL', 'PLATE WELL'];
+
+const CYTOMETER_EXT_RE = /\.(?:fcs|lmd|mqd|[A-H]\d{2})$/i;
+const PURE_PUNCT_OR_DIGITS_RE = /^[\d\s._\-+#(),;:|/\\]+$/;
+const BOILERPLATE_VALUE_RE =
+  /^(?:untitled|n\/?a|none|null|unknown|unassigned|default(?:\s+(?:patient\s+(?:id|name)|sample|specimen|tube|group))?)$/i;
+const GENERIC_GROUP_OR_TUBE_RE =
+  /^(?:group[\s_-]*\d*|plate[\s_-]*\d+|specimen[\s_-]*\d+|tube[\s_-]*\d+|compensation)$/i;
+const BARE_WELL_RE = /^[A-H](?:0?[1-9]|1[0-2])$/i;
+const ISO_TS_RE =
+  /^\d{4}[-_.]?\d{2}[-_.]?\d{2}[T _-]\d{2}[:\-_.]?\d{2}(?:[:\-_.]?\d{2})?(?:[._-]\d+)?Z?$/i;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:[\s._-]*\d+|\s*\(\d+\))?$/i;
+const HEX_HASH_RE = /^(?=.*\d)[0-9a-f]{16,}(?:[._-]\d+)?$/i;
 
 export function getKeywordCI(
   keywords: Record<string, string>,
@@ -130,35 +155,61 @@ export function getKeywordCI(
   return undefined;
 }
 
+function getFirstNonOpaqueKeyword(
+  keywords: Record<string, string>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = getKeywordCI(keywords, key);
+    if (val && !isOpaqueSampleName(val)) return val;
+  }
+  return undefined;
+}
+
+function isHardJunkValue(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return true;
+  if (PURE_PUNCT_OR_DIGITS_RE.test(s)) return true;
+  if (BOILERPLATE_VALUE_RE.test(s)) return true;
+  return false;
+}
+
 export function stripFileName(raw: string, keepExtension = false): string {
-  const base = raw.split(/[\\/]/).at(-1)?.trim() ?? '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const base = trimmed.split(/[\\/]/).at(-1)?.trim() ?? '';
   if (!base) return '';
-  return keepExtension ? base : base.replace(/\.(fcs|lmd)$/i, '');
+  return keepExtension ? base : base.replace(CYTOMETER_EXT_RE, '');
 }
 
 /**
  * Detect instrument-generated numeric IDs, timestamps (including ISO-8601),
- * or UUID/hex hashes (e.g. "142857", "00001_002", "20260412T143005Z", "a1b2c3d4-...").
+ * UUID/hex hashes (with optional suffix), generic boilerplate placeholders,
+ * bare plate wells, and non-.fcs/.lmd cytometer extensions (.B08, .mqd, .F06).
  */
 export function isOpaqueSampleName(name: string): boolean {
-  const s = stripFileName(name, false).trim();
-  if (!s || /^untitled$/i.test(s)) return true;
-  if (/^[\d\s._\-+#()]+$/.test(s)) return true;
-  if (/^\d{4}[-_.]?\d{2}[-_.]?\d{2}[T _-]\d{2}[:\-_.]?\d{2}(?:[:\-_.]?\d{2})?(?:[._-]\d+)?Z?$/i.test(s)) {
-    return true;
-  }
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
-  if (/^(?=.*\d)[0-9a-f]{16,}$/i.test(s)) return true;
+  const rawTrimmed = name.trim();
+  if (!rawTrimmed) return true;
+  if (BOILERPLATE_VALUE_RE.test(rawTrimmed)) return true;
+  const s = stripFileName(rawTrimmed, false).trim();
+  if (!s) return true;
+  if (BOILERPLATE_VALUE_RE.test(s)) return true;
+  if (PURE_PUNCT_OR_DIGITS_RE.test(s)) return true;
+  if (GENERIC_GROUP_OR_TUBE_RE.test(s)) return true;
+  if (BARE_WELL_RE.test(s)) return true;
+  if (ISO_TS_RE.test(s)) return true;
+  if (UUID_RE.test(s)) return true;
+  if (HEX_HASH_RE.test(s)) return true;
   return false;
 }
 
 function applyTrimAffixes(value: string, config?: SampleNameConfig): string {
   let out = value;
   const keepExt = !!config?.keepExtension;
-  const extMatch = keepExt ? out.match(/\.(fcs|lmd)$/i) : null;
+  const extMatch = keepExt ? out.match(CYTOMETER_EXT_RE) : null;
   const ext = extMatch ? extMatch[0] : '';
   const suffix = config?.stripSuffix;
-  const suffixIncludesExt = !!(suffix && /\.(fcs|lmd)$/i.test(suffix));
+  const suffixIncludesExt = !!(suffix && CYTOMETER_EXT_RE.test(suffix));
   if (ext && !suffixIncludesExt) {
     out = out.slice(0, out.length - ext.length);
   }
@@ -173,6 +224,14 @@ function applyTrimAffixes(value: string, config?: SampleNameConfig): string {
     if (trimmed) out = trimmed;
   }
   return ext && !suffixIncludesExt ? `${out}${ext}` : out;
+}
+
+function resolveSpecimenValue(keywords: Record<string, string>): string | undefined {
+  const explicit = getFirstNonOpaqueKeyword(keywords, SPECIMEN_KEYS);
+  if (explicit) return explicit;
+  const src = getKeywordCI(keywords, '$SRC', 'SOURCE');
+  if (src && !isOpaqueSampleName(src)) return src;
+  return getKeywordCI(keywords, ...SPECIMEN_KEYS);
 }
 
 function renderTemplate(
@@ -195,7 +254,11 @@ function renderTemplate(
       const fil = getKeywordCI(kw, '$FIL') ?? sample.raw.sampleName;
       return stripFileName(fil, keepExtension);
     }
-    return getKeywordCI(kw, token) ?? '';
+    if (upper === 'SPECIMEN NAME' || upper === 'SPECIMEN_NAME' || upper === 'SPECIMENNAME') {
+      return resolveSpecimenValue(kw) ?? '';
+    }
+    const val = getKeywordCI(kw, token) ?? '';
+    return /^[a-zA-Z]:\\|^\\\\|^\/[^\s/]+\//.test(val) ? stripFileName(val, keepExtension) : val;
   });
 
   return rendered
@@ -207,22 +270,40 @@ function renderTemplate(
 }
 
 function resolveSmartKeyword(keywords: Record<string, string>): string | undefined {
-  const specimen = getKeywordCI(keywords, ...SPECIMEN_KEYS);
+  const explicitSpec = getKeywordCI(keywords, ...SPECIMEN_KEYS);
+  const srcVal = getKeywordCI(keywords, '$SRC', 'SOURCE');
+  const specimen =
+    (explicitSpec && !isOpaqueSampleName(explicitSpec) ? explicitSpec : undefined) ??
+    (srcVal && !isOpaqueSampleName(srcVal) ? srcVal : undefined) ??
+    explicitSpec;
   const tube = getKeywordCI(keywords, ...TUBE_KEYS);
   if (specimen && tube && specimen.toLowerCase() !== tube.toLowerCase()) {
-    if (!isOpaqueSampleName(specimen) || !isOpaqueSampleName(tube)) {
+    const specOk = !isOpaqueSampleName(specimen);
+    const tubeOk = !isOpaqueSampleName(tube);
+    if (specOk && tubeOk) {
       return `${specimen} · ${tube}`;
     }
+    if (specOk && !isHardJunkValue(tube)) {
+      return `${specimen} · ${tube}`;
+    }
+    if (specOk) {
+      return specimen;
+    }
+    if (tubeOk) {
+      return tube;
+    }
   }
-  const candidates = [
+
+  const orderedCandidates: Array<string | undefined> = [
     tube,
-    specimen,
-    getKeywordCI(keywords, ...SAMPLE_ID_KEYS),
+    explicitSpec,
+    ...SAMPLE_ID_KEYS.map((k) => getKeywordCI(keywords, k)),
     getKeywordCI(keywords, '$SMNO'),
-    getKeywordCI(keywords, '$SRC', 'SOURCE'),
-    getKeywordCI(keywords, ...WELL_KEYS),
+    getKeywordCI(keywords, '$CELLS'),
+    srcVal,
+    ...WELL_KEYS.map((k) => getKeywordCI(keywords, k)),
   ];
-  for (const cand of candidates) {
+  for (const cand of orderedCandidates) {
     if (cand && !isOpaqueSampleName(cand)) return cand;
   }
   return undefined;
@@ -242,12 +323,12 @@ export function resolveSampleName(
   if (!isLocal && cfg.mode === 'auto') {
     const base = stripFileName(sample.raw.sampleName, false);
     const pretty = base.replace(/^PBMC_/, '').replaceAll('_', ' ').replace('Donor1', 'Donor 1') || 'Untitled';
-    const withExt = keepExt && !/\.(fcs|lmd)$/i.test(pretty) ? `${pretty}.fcs` : pretty;
+    const withExt = keepExt && !CYTOMETER_EXT_RE.test(pretty) ? `${pretty}.fcs` : pretty;
     return applyTrimAffixes(withExt, cfg) || withExt || 'Untitled';
   }
 
   const kw = sample.raw.keywords;
-  const srcExt = sample.fileName?.match(/\.(fcs|lmd)$/i)?.[0] ?? '.fcs';
+  const srcExt = sample.fileName?.match(CYTOMETER_EXT_RE)?.[0] ?? '.fcs';
   const diskName = sample.fileName ? stripFileName(sample.fileName, keepExt) : '';
   const filRaw = getKeywordCI(kw, '$FIL') ?? sample.raw.sampleName;
   const filName = stripFileName(filRaw, keepExt);
@@ -261,7 +342,7 @@ export function resolveSampleName(
       } else {
         const meta = resolveSmartKeyword(kw);
         if (meta) {
-          resolved = keepExt && !/\.(fcs|lmd)$/i.test(meta) ? `${meta}${srcExt}` : meta;
+          resolved = keepExt && !CYTOMETER_EXT_RE.test(meta) ? `${meta}${srcExt}` : meta;
         } else if (filName && !isOpaqueSampleName(filName)) {
           resolved = filName;
         } else {
@@ -276,28 +357,38 @@ export function resolveSampleName(
     case 'fil':
       resolved = filName || fallback;
       break;
-    case 'tube':
+    case 'tube': {
       resolved =
+        getFirstNonOpaqueKeyword(kw, TUBE_KEYS) ??
+        getFirstNonOpaqueKeyword(kw, ['$SMNO', ...SAMPLE_ID_KEYS]) ??
         getKeywordCI(kw, ...TUBE_KEYS) ??
         getKeywordCI(kw, '$SMNO', ...SAMPLE_ID_KEYS) ??
         fallback;
       break;
+    }
     case 'specimen_tube': {
-      const spec = getKeywordCI(kw, ...SPECIMEN_KEYS);
-      const tube = getKeywordCI(kw, ...TUBE_KEYS);
+      const spec = resolveSpecimenValue(kw);
+      const rawTube = getKeywordCI(kw, ...TUBE_KEYS);
+      const tube = rawTube && !isHardJunkValue(rawTube) ? rawTube : undefined;
       if (spec && tube && spec.toLowerCase() !== tube.toLowerCase()) {
         resolved = `${spec} · ${tube}`;
       } else {
-        resolved = tube ?? spec ?? fallback;
+        resolved = (spec && !isOpaqueSampleName(spec) ? spec : undefined) ?? tube ?? spec ?? fallback;
       }
       break;
     }
-    case 'smno':
-      resolved = getKeywordCI(kw, '$SMNO', ...SAMPLE_ID_KEYS) ?? fallback;
+    case 'smno': {
+      resolved =
+        getFirstNonOpaqueKeyword(kw, ['$SMNO', ...SAMPLE_ID_KEYS]) ??
+        getKeywordCI(kw, '$SMNO', ...SAMPLE_ID_KEYS) ??
+        fallback;
       break;
-    case 'src':
-      resolved = getKeywordCI(kw, '$SRC', 'SOURCE') ?? fallback;
+    }
+    case 'src': {
+      const src = getKeywordCI(kw, '$SRC', 'SOURCE');
+      resolved = src && !isHardJunkValue(src) ? src : fallback;
       break;
+    }
     case 'well':
       resolved = getKeywordCI(kw, ...WELL_KEYS) ?? fallback;
       break;
@@ -343,17 +434,27 @@ export function listDisplayableKeywords(
   }
 
   for (const s of samples) {
+    const seenInSample = new Set<string>();
     for (const [k, rawVal] of Object.entries(s.raw.keywords)) {
       const key = k.trim();
       const val = rawVal?.trim();
-      if (!key || !val || val.length > 80) continue;
+      if (!key || !val || val.length > 200) continue;
+      if (/[\r\n\t]|<\/?[a-z]/i.test(val) || /[<>]/.test(key)) continue;
       if (IGNORED_KEYWORD_RE.test(key)) continue;
       const lower = key.toLowerCase();
+      // Avoid double-counting synthetic FILENAME with embedded flowCore FILENAME keyword
+      if (lower === 'filename') continue;
+      if (seenInSample.has(lower)) continue;
+      seenInSample.add(lower);
+      const displayExample =
+        lower === '$fil' || /^[a-zA-Z]:\\|^\\\\|^\/[^\s/]+\//.test(val)
+          ? stripFileName(val, true)
+          : val;
       const existing = byLower.get(lower);
       if (existing) {
         existing.count++;
       } else {
-        byLower.set(lower, { key, count: 1, example: val });
+        byLower.set(lower, { key, count: 1, example: displayExample });
       }
     }
   }

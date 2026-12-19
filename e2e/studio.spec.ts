@@ -75,6 +75,25 @@ for (const [width, height] of [
           nodes.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.outerHTML.split('>')[0]),
         );
       expect(overflow).toEqual([]);
+      if (width === 1280) {
+        // Verify <aside>, .workspace-head, and .samples > .row do not overflow under wider Linux fonts
+        const styleHandle = await page.addStyleTag({
+          content: 'aside, aside * { font-family: "DejaVu Sans", "Arial", sans-serif !important; }',
+        });
+        const linuxSidebarOverflow = await page
+          .locator('aside, .workspace-head, .wsActionRow, .samples > .row')
+          .evaluateAll((nodes) =>
+            nodes
+              .filter((el) => el.scrollWidth > el.clientWidth)
+              .map((el) => ({
+                tag: el.outerHTML.split('>')[0],
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+              })),
+          );
+        expect(linuxSidebarOverflow).toEqual([]);
+        await styleHandle.evaluate((el) => el.remove());
+      }
       for (const key of [
         'fixture-switcher',
         'tab-highdim',
