@@ -36,6 +36,7 @@ export interface NotionComparisonShift {
   deltaPctParent: number;
   log2FoldChange: number | null;
   pValue: number | null;
+  qValue?: number | null;
 }
 
 export interface NotionReportInput {
@@ -306,6 +307,10 @@ export function buildNotionEmbedUrl(
   return url.toString();
 }
 
+function escapeMdCell(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 /** Export a clean, Notion-pasteable Markdown Electronic Lab Notebook report. */
 export function exportNotionMarkdown(input: NotionReportInput): string {
   const dateIso = (input.createdAt ?? new Date().toISOString()).slice(0, 10);
@@ -328,12 +333,12 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     '',
     '| Field | Value |',
     '| :--- | :--- |',
-    `| Sample | ${input.sampleName} |`,
-    `| Modality | ${input.modality} |`,
-    `| Instrument | ${input.instrument ?? 'Standard Cytometer'} |`,
+    `| Sample | ${escapeMdCell(input.sampleName)} |`,
+    `| Modality | ${escapeMdCell(input.modality)} |`,
+    `| Instrument | ${escapeMdCell(input.instrument ?? 'Standard Cytometer')} |`,
     `| Total Events | ${input.eventCount.toLocaleString()} |`,
     `| QC Status | ${qcStatus} (${qcPct} retained) |`,
-    `| Correction | ${correction} |`,
+    `| Correction | ${escapeMdCell(correction)} |`,
     `| Gate Count | ${input.gates.length} |`,
     `| Date | ${dateIso} |`,
     '',
@@ -346,7 +351,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
 
   const summaryCols = pickSummaryChannels(input.stats);
   if (input.stats.length > 0) {
-    const colHeaders = summaryCols.map((c) => `${c} MFI`);
+    const colHeaders = summaryCols.map((c) => `${escapeMdCell(c)} MFI`);
     lines.push(
       '## Population Statistics',
       '',
@@ -359,7 +364,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
         return ch ? formatNum(ch.mean, 1) : '—';
       });
       lines.push(
-        `| ${row.gateName} | ${row.count.toLocaleString()} | ${formatNum(row.pctParent, 1)}% | ${formatNum(row.pctTotal, 1)}% |${mfiVals.length ? ' ' + mfiVals.join(' | ') + ' |' : ''}`,
+        `| ${escapeMdCell(row.gateName)} | ${row.count.toLocaleString()} | ${formatNum(row.pctParent, 1)}% | ${formatNum(row.pctTotal, 1)}% |${mfiVals.length ? ' ' + mfiVals.join(' | ') + ' |' : ''}`,
       );
     }
     lines.push('');
@@ -374,7 +379,7 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     );
     for (const row of input.fmoChecks) {
       lines.push(
-        `| ${row.gateName ?? row.gateId ?? 'Gate'} | ${row.channel} | ${formatNum(row.fmoLeakagePct, 2)}% | <= ${formatNum(row.maxAllowedPct ?? 1.0, 2)}% | ${row.passed ? 'PASS' : 'WARN'} |`,
+        `| ${escapeMdCell(row.gateName ?? row.gateId ?? 'Gate')} | ${escapeMdCell(row.channel)} | ${formatNum(row.fmoLeakagePct, 2)}% | <= ${formatNum(row.maxAllowedPct ?? 1.0, 2)}% | ${row.passed ? 'PASS' : 'WARN'} |`,
       );
     }
     lines.push('');
@@ -384,15 +389,15 @@ export function exportNotionMarkdown(input: NotionReportInput): string {
     lines.push(
       '## Cohort Comparison',
       '',
-      `Baseline (${input.comparison.baselineNames.join(', ')}) vs Treatment (${input.comparison.treatmentNames.join(', ')})`,
+      `Baseline (${input.comparison.baselineNames.map(escapeMdCell).join(', ')}) vs Treatment (${input.comparison.treatmentNames.map(escapeMdCell).join(', ')})`,
       '',
-      '| Population | Baseline Mean % | Treatment Mean % | Δ (% Parent) | log2 FC | p-value |',
-      '| :--- | ---: | ---: | ---: | ---: | ---: |',
+      '| Population | Baseline Mean % | Treatment Mean % | Δ (% Parent) | log2 FC | p-value | q-value |',
+      '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |',
     );
     for (const sh of input.comparison.topShifts) {
       const sign = sh.deltaPctParent >= 0 ? '+' : '';
       lines.push(
-        `| ${sh.gateName} | ${formatNum(sh.baselineMeanPct, 2)}% | ${formatNum(sh.treatmentMeanPct, 2)}% | ${sign}${formatNum(sh.deltaPctParent, 2)}% | ${sh.log2FoldChange === null ? '—' : formatNum(sh.log2FoldChange, 2)} | ${sh.pValue === null ? '—' : sh.pValue.toExponential(2)} |`,
+        `| ${escapeMdCell(sh.gateName)} | ${formatNum(sh.baselineMeanPct, 2)}% | ${formatNum(sh.treatmentMeanPct, 2)}% | ${sign}${formatNum(sh.deltaPctParent, 2)}% | ${sh.log2FoldChange === null ? '—' : formatNum(sh.log2FoldChange, 2)} | ${sh.pValue === null ? '—' : sh.pValue.toExponential(2)} | ${sh.qValue === null || sh.qValue === undefined ? '—' : sh.qValue.toExponential(2)} |`,
       );
     }
     lines.push('');
@@ -556,7 +561,7 @@ export function buildNotionBlockTree(
         `Baseline (${input.comparison.baselineNames.join(', ')}) vs Treatment (${input.comparison.treatmentNames.join(', ')})`,
       ),
       ...tableBlocks(
-        ['Population', 'Baseline %', 'Treatment %', 'Δ (% Parent)', 'log2 FC', 'p-value'],
+        ['Population', 'Baseline %', 'Treatment %', 'Δ (% Parent)', 'log2 FC', 'p-value', 'q-value'],
         input.comparison.topShifts.map((sh) => [
           sh.gateName,
           `${formatNum(sh.baselineMeanPct, 2)}%`,
@@ -564,6 +569,7 @@ export function buildNotionBlockTree(
           `${sh.deltaPctParent >= 0 ? '+' : ''}${formatNum(sh.deltaPctParent, 2)}%`,
           sh.log2FoldChange === null ? '—' : formatNum(sh.log2FoldChange, 2),
           sh.pValue === null ? '—' : sh.pValue.toExponential(2),
+          sh.qValue === null || sh.qValue === undefined ? '—' : sh.qValue.toExponential(2),
         ]),
       ),
     );

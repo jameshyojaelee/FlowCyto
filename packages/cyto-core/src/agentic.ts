@@ -186,15 +186,34 @@ function benjaminiHochberg(pValues: ReadonlyArray<number | null>): Array<number 
   return out;
 }
 
-/** Infer sample biological vs control role from $SRC keyword and sample filename. */
+const SINGLE_DYE_ONLY_RE =
+  /^(?:[A-H]\d{1,2}[\s_-]+)?(?:fitc|pe(?:[\s_-]*(?:cy5(?:\.5)?|cy7|dazzle[\s_-]*594|cf594|txred|texas[\s_-]*red|fire[\s_-]*\d+|vio\d+))?|apc(?:[\s_-]*(?:cy7|h7|r700|fire[\s_-]*\d+|vio\d+))?|percp(?:[\s_-]*(?:cy5(?:\.5)?|efluor[\s_-]*710|vio\d+))?|bv\d{3}|buv\d{3}|bb\d{3}|by\d{3}|ry\d{3}|rb\d{3}|af[\s_-]*\d{3}|alexa[\s_-]*fluor[\s_-]*\d{3}|pacific[\s_-]*(?:blue|orange)|spark[\s_-]*(?:uv|violet|blue|yg|red|nir)[\s_-]*\d{3}|cfluor[\s_-]*[a-z]+\d{3}|novafluor[\s_-]*(?:blue|yellow|red|violet)?[\s_-]*\d{3}|super[\s_-]*bright[\s_-]*\d{3}|efluor[\s_-]*\d{3}|vio(?:blue|green|bright)?[\s_-]*\d{2,3}|dapi|7[\s_-]*aad|zombie[\s_-]*(?:uv|violet|aqua|green|yellow|red|nir)|live[\s/_-]*dead[\s_-]*(?:uv|blue|violet|aqua|green|yellow|red|far[\s_-]*red|near[\s_-]*ir)|aqua[\s_-]*amine|fvs\d{3}|sytox[\s_-]*(?:blue|green|red|aadv)|draq[57]|kiravia[\s_-]*blue[\s_-]*520|real(?:blue|yellow)[\s_-]*\d{3}|starbright[\s_-]*(?:uv|violet|blue|yellow|red)[\s_-]*\d{3})(?:[\s_-]*\((?:beads?|cells?)\)|[\s_-]+(?:beads?|cells?|ctrl|control|ref|scc))?$/i;
+
+/** Infer sample biological vs control role from $SRC / group keywords and sample filename. */
 export function classifySampleRole(dataset: FcsDataset): SampleRole {
-  const src = dataset.keywords.$SRC ?? '';
-  const name = `${dataset.sampleName} ${src}`;
+  const kw = dataset.keywords ?? {};
+  const src = kw.$SRC ?? '';
+  const groupName = kw['GROUP NAME'] ?? kw['$GROUP'] ?? '';
+  const tubeName = kw['TUBE NAME'] ?? kw.$SMNO ?? '';
+  const name = `${dataset.sampleName} ${src} ${groupName} ${tubeName}`;
   if (/unstained/i.test(name)) return 'unstained';
-  if (/single[\s_-]*stain|comp_|spectral_ref_/i.test(name) || /^Single Stain Control/i.test(src)) {
+  if (/\bFMO\b|^FMO[_-]/i.test(name)) return 'fmo';
+  if (
+    /single[\s_-]*stain|single[\s_-]*color|reference[\s_-]*group|ref[\s_-]*group|spectral[\s_-]*ref|unmix(?:ing)?[\s_-]*(?:ref|ctrl|control)|(?:^|[\s_/\\-])comp(?:ensation)?(?:[\s_-]+(?:beads?|ctrl|control))?(?:[\s_-]|$)|(?:^|[\s_/\\-])scc(?:[\s_-]|$)/i.test(
+      name,
+    ) ||
+    /^Single Stain Control/i.test(src)
+  ) {
     return 'single_stain';
   }
-  if (/\bFMO\b|^FMO[_-]/i.test(name)) return 'fmo';
+  const stem = dataset.sampleName
+    .split(/[/\\]/)
+    .pop()!
+    .replace(/\.(?:fcs|lmd)$/i, '')
+    .trim();
+  if (stem.length > 0 && SINGLE_DYE_ONLY_RE.test(stem)) {
+    return 'single_stain';
+  }
   return 'sample';
 }
 
@@ -316,6 +335,15 @@ export function diagnosePanel(
     });
   }
 
+  if (dataset.eventCount === 0) {
+    issues.push({
+      severity: 'error',
+      category: 'qc',
+      message: 'Dataset contains 0 events.',
+      recommendation: 'Verify FCS acquisition, export, or upstream gating filter.',
+    });
+  }
+
   const n = Math.max(1, dataset.eventCount);
   const checkUpperAdc = dataset.modality !== 'cytof';
   for (const ch of dataset.channels) {
@@ -325,15 +353,38 @@ export function diagnosePanel(
     const upper = hasValidRange ? ch.range * 0.995 : Infinity;
     let lo = 0;
     let hi = 0;
+    let nonFinite = 0;
     for (let i = 0; i < col.length; i++) {
       const v = col[i];
-      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(v)) {
+        nonFinite++;
+        continue;
+      }
       if (v <= 0 && ch.isScatterOrTime) lo++;
       else if (v >= upper) hi++;
     }
     const edgeLowPct = Number(((lo / n) * 100).toFixed(2));
     const edgeHighPct = Number(((hi / n) * 100).toFixed(2));
     marginReport.push({ channel: ch.name, stain: ch.stain, range: ch.range, edgeLowPct, edgeHighPct });
+
+    if (col.length > 0 && nonFinite === col.length) {
+      issues.push({
+        severity: 'error',
+        category: 'qc',
+        channel: ch.name,
+        message: `Channel ${ch.name} contains 100% non-finite (NaN/Infinity) values.`,
+        recommendation: 'Inspect FCS binary encoding, $PnE/$PnG keywords, or upstream compensation/transformation.',
+      });
+    } else if (col.length > 0 && nonFinite / col.length > 0.05) {
+      const nfPct = ((nonFinite / col.length) * 100).toFixed(1);
+      issues.push({
+        severity: 'warn',
+        category: 'qc',
+        channel: ch.name,
+        message: `Channel ${ch.name} contains ${nfPct}% non-finite (NaN/Infinity) values.`,
+        recommendation: 'Inspect or exclude non-finite events before downstream analysis.',
+      });
+    }
 
     if (hasValidRange && edgeHighPct > marginThresholdPct) {
       issues.push({
@@ -419,7 +470,10 @@ export function diagnosePanel(
 
   for (const ch of dataset.channels) {
     if (ch.isScatterOrTime || NON_MARGIN_META_RE.test(ch.name.trim())) continue;
-    const tx = options.transforms?.[ch.name] ?? defaultTransformForChannel(ch, dataset.modality);
+    const tx =
+      (options.transforms && Object.prototype.hasOwnProperty.call(options.transforms, ch.name)
+        ? options.transforms[ch.name]
+        : undefined) ?? defaultTransformForChannel(ch, dataset.modality);
     if (dataset.modality === 'cytof' && tx.type !== 'arcsinh') {
       issues.push({
         severity: 'warn',
@@ -439,22 +493,25 @@ export function diagnosePanel(
     }
   }
 
-  const fmoSet = new Set((options.fmoChannels ?? []).map((c) => c.toLowerCase()));
-  for (const ch of dataset.channels) {
-    if (ch.isScatterOrTime || NON_MARGIN_META_RE.test(ch.name.trim())) continue;
-    const markerLabel = `${ch.stain} ${ch.name}`;
-    if (
-      DIM_ACTIVATION_MARKER_RE.test(markerLabel) &&
-      !fmoSet.has(ch.name.toLowerCase()) &&
-      !fmoSet.has(ch.stain.toLowerCase())
-    ) {
-      issues.push({
-        severity: 'info',
-        category: 'controls',
-        channel: ch.name,
-        message: `No FMO control provided for continuum/activation marker ${ch.stain || ch.name}`,
-        recommendation: 'Include an FMO control tube to validate positive threshold leakage <= 1%.',
-      });
+  // Fluorescence Minus One (FMO) controls apply to optical fluorescence/spectral spillover spreading, not CyTOF
+  if (dataset.modality !== 'cytof') {
+    const fmoSet = new Set((options.fmoChannels ?? []).map((c) => c.toLowerCase()));
+    for (const ch of dataset.channels) {
+      if (ch.isScatterOrTime || NON_MARGIN_META_RE.test(ch.name.trim())) continue;
+      const markerLabel = `${ch.stain} ${ch.name}`;
+      if (
+        DIM_ACTIVATION_MARKER_RE.test(markerLabel) &&
+        !fmoSet.has(ch.name.toLowerCase()) &&
+        !fmoSet.has(ch.stain.toLowerCase())
+      ) {
+        issues.push({
+          severity: 'info',
+          category: 'controls',
+          channel: ch.name,
+          message: `No FMO control provided for continuum/activation marker ${ch.stain || ch.name}`,
+          recommendation: 'Include an FMO control tube to validate positive threshold leakage <= 1%.',
+        });
+      }
     }
   }
 
@@ -793,7 +850,7 @@ export function analyzeStudy(options: {
 
   // Compensate FMO & unstained controls safely BEFORE auto-gating and FMO boundary checks
   const fmoChannels: string[] = [];
-  const fmoDatasets: Record<string, FcsDataset> = {};
+  const fmoDatasets: Record<string, FcsDataset> = Object.create(null);
   const compUnstained = unstainedEntry
     ? ensureCompensated(unstainedEntry.dataset, activeComp)
     : undefined;

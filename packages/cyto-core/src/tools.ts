@@ -6,7 +6,7 @@ import {
   analyzeMultiplexBeads,
   analyzeProliferation,
 } from './assays.js';
-import { writeAcs } from './codecs/acs.js';
+import { listAcsFcsKeys, parseAcs, writeAcs } from './codecs/acs.js';
 import {
   exportEventsCsv,
   exportPlotPdf,
@@ -18,7 +18,7 @@ import {
   renderAsciiPlot,
 } from './codecs/export.js';
 import { writeFcs } from './codecs/fcs.js';
-import { writeGatingMl } from './codecs/gatingml.js';
+import { parseGatingMl, writeGatingMl } from './codecs/gatingml.js';
 import { migrateWorkspace } from './codecs/matrices.js';
 import {
   buildNotionBlockTree,
@@ -30,9 +30,12 @@ import {
   diffFcsHeaders,
   diffWorkspaces,
   GateNodeSchema,
+  parseWorkspaceJson,
+  serializeWorkspaceJson,
   TransformSpecSchema,
 } from './codecs/workspace.js';
-import { writeWsp } from './codecs/wsp.js';
+import { parseWsp, writeWsp } from './codecs/wsp.js';
+import { isXitBytes } from './codecs/xit.js';
 import {
   applyCompensation,
   buildCompensationMatrix,
@@ -247,12 +250,28 @@ export const TOOL_SCHEMAS = {
     to: z.enum(['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs']),
     maxEvents: z.number().int().positive().optional(),
   }),
-  migrate: z.object({
-    sourceType: z.enum(['wsp', 'xit', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express']).optional(),
-    fileName: z.string().optional(),
-    content: z.string().min(1),
-    applyToWorkspace: z.boolean().optional(),
-  }),
+  migrate: z
+    .object({
+      sourceType: z
+        .enum(['wsp', 'xit', 'acs', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'])
+        .optional(),
+      fileName: z.string().optional(),
+      content: z.string().optional(),
+      contentBytes: z
+        .union([z.instanceof(Uint8Array), z.array(z.number().int().min(0).max(255))])
+        .optional(),
+      contentBase64: z.string().optional(),
+      applyToWorkspace: z.boolean().optional(),
+    })
+    .refine(
+      (v) =>
+        Boolean(
+          (typeof v.content === 'string' && v.content.length > 0) ||
+            (v.contentBytes && v.contentBytes.length > 0) ||
+            (typeof v.contentBase64 === 'string' && v.contentBase64.length > 0),
+        ),
+      { message: 'migrate requires content, contentBytes, or contentBase64' },
+    ),
   diff: z.object({
     kind: z.enum(['fcs', 'workspace']),
     leftId: z.string().min(1),
@@ -466,14 +485,32 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
     inputSchema: TOOL_SCHEMAS.gate,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
+      if (input.action === 'check_fmo') {
+        const fmoDs = getDataset(ctx, input.fmoSampleId);
+        const targetGate =
+          (input.gate as GateNode | undefined) ??
+          ctx.workspace.gates.find((g) => g.id === input.gateId);
+        if (!targetGate) throw new Error('check_fmo requires gate or gateId');
+        return checkFmoBoundary({
+          fmoDataset: fmoDs,
+          gate: targetGate,
+          allGates: ctx.workspace.gates,
+          maxAllowedPct: input.maxFmoLeakagePct,
+          transforms: ctx.workspace.transforms,
+        });
+      }
+
+      let candidateGates = ctx.workspace.gates;
+      let provenanceSummary: string | null = null;
+
       if (input.action === 'add' || input.action === 'update') {
         if (!input.gate) throw new Error('gate action add/update requires a gate definition');
         const g = input.gate as GateNode;
-        ctx.workspace.gates = [
+        candidateGates = [
           ...ctx.workspace.gates.filter((existing) => existing.id !== g.id),
           g,
         ];
-        recordProvenance(ctx, 'gate', `${input.action} gate "${g.name}" (${g.id})`);
+        provenanceSummary = `${input.action} gate "${g.name}" (${g.id})`;
       } else if (input.action === 'remove') {
         if (!input.gateId) throw new Error('gate action remove requires gateId');
         const removed = new Set<string>([input.gateId]);
@@ -490,32 +527,21 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             }
           }
         }
-        ctx.workspace.gates = ctx.workspace.gates.filter((g) => !removed.has(g.id));
-        recordProvenance(
-          ctx,
-          'gate',
+        candidateGates = ctx.workspace.gates.filter((g) => !removed.has(g.id));
+        provenanceSummary =
           removed.size > 1
             ? `Removed gate "${input.gateId}" and ${removed.size - 1} dependent gate(s)`
-            : `Removed gate "${input.gateId}"`,
-        );
-      } else if (input.action === 'check_fmo') {
-        const fmoDs = getDataset(ctx, input.fmoSampleId);
-        const targetGate =
-          (input.gate as GateNode | undefined) ??
-          ctx.workspace.gates.find((g) => g.id === input.gateId);
-        if (!targetGate) throw new Error('check_fmo requires gate or gateId');
-        return checkFmoBoundary({
-          fmoDataset: fmoDs,
-          gate: targetGate,
-          allGates: ctx.workspace.gates,
-          maxAllowedPct: input.maxFmoLeakagePct,
-          transforms: ctx.workspace.transforms,
-        });
+            : `Removed gate "${input.gateId}"`;
       }
 
-      const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+      // Validate DAG against candidateGates BEFORE mutating ctx.workspace so failed adds/updates never poison session state
+      const ev = evaluateGateDag(ds, candidateGates, {
         transforms: ctx.workspace.transforms,
       });
+      if (provenanceSummary !== null) {
+        ctx.workspace.gates = candidateGates;
+        recordProvenance(ctx, 'gate', provenanceSummary);
+      }
       return {
         order: ev.order,
         counts: Object.fromEntries(ev.counts.entries()),
@@ -849,10 +875,28 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
           );
           const fcsEntryName = sanitizeAcsFcsName(ds.sampleName);
-          const bytes = writeAcs({
+          const hasWorkspaceState =
+            ctx.workspace.gates.length > 0 ||
+            ctx.workspace.compensationMatrices.length > 0 ||
+            ctx.workspace.unmixingModels.length > 0 ||
+            ctx.workspace.layouts.length > 0 ||
+            ctx.workspace.samples.length > 0 ||
+            ctx.workspace.provenance.length > 0 ||
+            Object.keys(ctx.workspace.transforms).length > 0;
+          const entries: Record<string, Uint8Array> = {
             [fcsEntryName]: fcsBytes,
             'gating.xml': gmlBytes,
-          });
+          };
+          if (hasWorkspaceState) {
+            let wsJson: string;
+            try {
+              wsJson = serializeWorkspaceJson(ctx.workspace);
+            } catch {
+              wsJson = JSON.stringify(ctx.workspace, null, 2) + '\n';
+            }
+            entries['workspace.flowcyto.json'] = new TextEncoder().encode(wsJson);
+          }
+          const bytes = writeAcs(entries);
           return { format: 'acs', byteLength: bytes.length, bytes };
         }
         default:
@@ -864,13 +908,160 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   migrate: {
     name: 'migrate',
     description:
-      'Migrate FlowJo .wsp, Gating-ML 2.0, FCS Express, Cytobank, or OMIQ artifacts into a canonical .flowcyto.json workspace.',
+      'Migrate FlowJo .wsp, CytExpert .xit, ISAC .acs, Gating-ML 2.0, FCS Express, Cytobank, or OMIQ artifacts into a canonical .flowcyto.json workspace.',
     inputSchema: TOOL_SCHEMAS.migrate,
     execute(input, ctx) {
+      let bytes: Uint8Array | undefined;
+      if (input.contentBytes instanceof Uint8Array) {
+        bytes = input.contentBytes;
+      } else if (Array.isArray(input.contentBytes)) {
+        bytes = Uint8Array.from(input.contentBytes);
+      } else if (typeof input.contentBase64 === 'string' && input.contentBase64.length > 0) {
+        const cleaned = input.contentBase64.replace(/\s+/g, '');
+        if (typeof Buffer !== 'undefined') {
+          bytes = new Uint8Array(Buffer.from(cleaned, 'base64'));
+        } else {
+          const bin = atob(cleaned);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        }
+      }
+
+      const fileName = input.fileName ?? 'imported';
+      const lowerName = fileName.toLowerCase();
+      const isAcsInput =
+        input.sourceType === 'acs' ||
+        lowerName.endsWith('.acs') ||
+        (Boolean(bytes && bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) &&
+          !lowerName.endsWith('.xit') &&
+          !lowerName.endsWith('.xitm') &&
+          !lowerName.endsWith('.xitc') &&
+          !(bytes && isXitBytes(bytes)) &&
+          input.sourceType !== 'xit');
+
+      if (isAcsInput) {
+        if (!bytes || bytes.length === 0) {
+          throw new Error(`ACS archive "${fileName}" requires binary bytes (pass contentBytes or contentBase64).`);
+        }
+        const archive = parseAcs(bytes);
+        const warnings: string[] = [];
+        const decoder = new TextDecoder('utf-8');
+        const now = new Date().toISOString();
+        let workspace: FlowCytoWorkspace = {
+          schemaVersion: '1.0.0',
+          id: `ws_${Date.now().toString(36)}`,
+          name: `Migrated from ${fileName}`,
+          createdAt: now,
+          updatedAt: now,
+          description: `Migrated from ACS archive (${fileName})`,
+          groups: [{ id: 'all_samples', name: 'All Samples', color: '#3b82f6' }],
+          samples: [],
+          gates: [],
+          compensationMatrices: [],
+          unmixingModels: [],
+          layouts: [],
+          transforms: {},
+          provenance: [
+            {
+              timestamp: now,
+              tool: 'migrate',
+              actor: 'ai',
+              summary: `Migrated ACS archive "${fileName}"`,
+            },
+          ],
+        };
+
+        const entries = Object.entries(archive.files);
+        const wsEntry = entries.find(([k]) => /\.flowcyto\.json$/i.test(k));
+        const wspEntry = entries.find(([k]) => /\.wsp$/i.test(k));
+        const gmlEntries = entries.filter(([k]) => /\.xml$/i.test(k) && !/^toc\d*\.xml$/i.test(k.split('/').pop() ?? k));
+
+        if (wspEntry) {
+          try {
+            const wsp = parseWsp(decoder.decode(wspEntry[1]));
+            workspace.gates = wsp.gates;
+            workspace.transforms = { ...workspace.transforms, ...wsp.transforms };
+            for (const m of wsp.spilloverMatrices) {
+              try {
+                workspace.compensationMatrices.push(buildCompensationMatrix(m.spillover, m.id, m.name));
+              } catch (err) {
+                warnings.push(`Skipped uninvertible matrix "${m.name}": ${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
+          } catch (err) {
+            warnings.push(`Could not parse WSP "${wspEntry[0]}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        for (const [k, data] of gmlEntries) {
+          if (workspace.gates.length > 0) break;
+          const xmlText = decoder.decode(data);
+          if (!xmlText.includes('Gating-ML') && !xmlText.includes('Gate')) continue;
+          try {
+            const gml = parseGatingMl(xmlText);
+            workspace.gates = gml.gates;
+            workspace.transforms = { ...workspace.transforms, ...gml.transforms };
+          } catch (err) {
+            warnings.push(`Skipped XML "${k}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (wsEntry) {
+          try {
+            const parsedWs = parseWorkspaceJson(decoder.decode(wsEntry[1]));
+            workspace = {
+              ...parsedWs,
+              gates: parsedWs.gates.length > 0 ? parsedWs.gates : workspace.gates,
+              compensationMatrices:
+                parsedWs.compensationMatrices.length > 0
+                  ? parsedWs.compensationMatrices
+                  : workspace.compensationMatrices,
+              transforms: { ...workspace.transforms, ...parsedWs.transforms },
+            };
+          } catch (err) {
+            warnings.push(`Could not parse workspace JSON "${wsEntry[0]}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+
+        const fcsKeys = listAcsFcsKeys(archive);
+        if (workspace.samples.length === 0) {
+          for (let i = 0; i < fcsKeys.length; i++) {
+            const key = fcsKeys[i];
+            const base = key.split('/').pop() ?? key;
+            workspace.samples.push({
+              id: `acs_sample_${i + 1}`,
+              name: base,
+              filePath: key,
+              groupId: workspace.groups[0]?.id ?? 'all_samples',
+              modality: 'conventional',
+            });
+          }
+        }
+
+        const report = {
+          sourceType: 'acs' as const,
+          workspace,
+          importedGates: workspace.gates.length,
+          importedMatrices: workspace.compensationMatrices.length,
+          importedSamples: workspace.samples.length,
+          warnings,
+        };
+        if (input.applyToWorkspace) {
+          ctx.workspace.gates = workspace.gates;
+          ctx.workspace.compensationMatrices.push(...workspace.compensationMatrices);
+          Object.assign(ctx.workspace.transforms, workspace.transforms);
+          recordProvenance(
+            ctx,
+            'migrate',
+            `Migrated acs: ${report.importedGates} gates, ${report.importedMatrices} matrices, ${report.importedSamples} samples`,
+          );
+        }
+        return report;
+      }
+
       const report = migrateWorkspace({
-        sourceType: input.sourceType,
+        sourceType: input.sourceType === 'acs' ? undefined : input.sourceType,
         fileName: input.fileName,
-        content: input.content,
+        content: input.content ?? '',
+        contentBytes: bytes,
       });
       if (input.applyToWorkspace) {
         ctx.workspace.gates = report.workspace.gates;

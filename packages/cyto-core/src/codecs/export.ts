@@ -167,7 +167,7 @@ ${yColsXml}
   return `<?xml version="1.0" encoding="UTF-8"?>
 <GraphPadPrismFile xmlns="http://graphpad.com/prism/Prism.htm" PrismXMLVersion="5.00">
   <Created>
-    <OriginalVersion CreatedByProgram="FlowCyto" CreatedByVersion="0.1.0"/>
+    <OriginalVersion CreatedByProgram="FlowCyto" CreatedByVersion="0.1.13"/>
   </Created>
   <TableSequence Selected="1">
 ${seqXml}
@@ -289,7 +289,7 @@ ${subCols.join('\n')}
   return `<?xml version="1.0" encoding="UTF-8"?>
 <GraphPadPrismFile xmlns="http://graphpad.com/prism/Prism.htm" PrismXMLVersion="5.00">
   <Created>
-    <OriginalVersion CreatedByProgram="FlowCyto" CreatedByVersion="0.1.0"/>
+    <OriginalVersion CreatedByProgram="FlowCyto" CreatedByVersion="0.1.13"/>
   </Created>
   <TableSequence Selected="1">
     <Ref ID="Table0" Selected="1"/>

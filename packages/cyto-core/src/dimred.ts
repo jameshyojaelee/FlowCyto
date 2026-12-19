@@ -138,7 +138,57 @@ export function subsampleIndices(
 }
 
 const DIMRED_EXCLUDE_META_RE =
-  /^(?:time|hdr-?t|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|event[\s_-]*length|index|sample[\s_-]*id|center|offset|width|residual|tof|barcode|cluster_)/i;
+  /^(?:time|hdr-?t|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|event[\s_-]*length|cell[\s_-]*length|bead[\s_-]*dist|file[\s_-]*num(?:ber)?|index|sample[\s_-]*id|center|offset|width|residual|tof|barcode|cluster_)/i;
+
+const DIMRED_CYTOF_BARCODE_RE =
+  /(?:^|[^a-z0-9])(?:bc\d+|barcode\w*|pd10[24568](?:d[id])?|pd110(?:d[id])?|10[24568]pd|110pd)(?:$|[^a-z0-9])/i;
+
+const DIMRED_CYTOF_DNA_CONTAM_RE =
+  /(?:^|[^a-z0-9])(?:ir191(?:d[id])?|191ir|ir193(?:d[id])?|193ir|dna(?:[\s_-]*[12])?|ba138(?:d[id])?|138ba|bckg\d*(?:d[id])?|190bckg|xe131(?:d[id])?|131xe|pb208(?:d[id])?|208pb)(?:$|[^a-z0-9])/i;
+
+const DIMRED_CYTOF_BEAD_ISOTOPE_RE =
+  /(?:^|[^a-z0-9])(?:ce140(?:d[id])?|140ce|ce142(?:d[id])?|142ce|eu151(?:d[id])?|151eu|eu153(?:d[id])?|153eu|ho165(?:d[id])?|165ho|lu175(?:d[id])?|175lu)(?:$|[^a-z0-9])/i;
+
+const DIMRED_BIO_MARKER_STAIN_RE =
+  /(?:^|[^a-z0-9])(?:cd\d+|hla[\s_-]*dr|foxp3|ccr\d+|cxcr\d+|il[\s_-]*\d+|ifn|tnf|pd[\s_-]*1|ctla|tim[\s_-]*3|lag[\s_-]*3|ki[\s_-]*67|igm|igd|igg|tcr|bcr|ps6|perk|pstat|pplc|pnfkb|akt|mapk|s6|erk|stat|nfkb|creb|zap|slp|gata|tbet|ror|bcl|granz|perf|ic[o0]s|klrg|nkg|siglec|ly6|f4\/80|mhc|b220|thy1|nk1)/i;
+
+function isExcludedTechnicalDimredChannel(
+  ch: FcsDataset['channels'][number],
+  modality: string,
+): boolean {
+  const name = ch.name.trim();
+  const stain = ch.stain.trim();
+  const combined = `${name} ${stain}`;
+  if (ch.isScatterOrTime || DIMRED_EXCLUDE_META_RE.test(name)) return true;
+  if (/(?:^|[^a-z0-9])(?:cell[\s_-]*length|event[\s_-]*length|bead[\s_-]*dist|file[\s_-]*num(?:ber)?|center|offset|width|residual)(?:$|[^a-z0-9])/i.test(combined)) {
+    return true;
+  }
+  if (DIMRED_CYTOF_BARCODE_RE.test(combined) && !DIMRED_BIO_MARKER_STAIN_RE.test(stain)) {
+    return true;
+  }
+  if (
+    /(?:^|[^a-z0-9])(?:ir191|191ir|ir193|193ir|ba138|138ba|bckg|190bckg|xe131|131xe|pb208|208pb)(?:$|[^a-z0-9])/i.test(
+      combined,
+    ) ||
+    (modality === 'cytof' && DIMRED_CYTOF_DNA_CONTAM_RE.test(combined))
+  ) {
+    return true;
+  }
+  if (DIMRED_CYTOF_BEAD_ISOTOPE_RE.test(combined)) {
+    // Ce140/Ce142 are EQ calibration beads; Eu151/Eu153/Ho165/Lu175 are beads unless conjugated to a biological marker
+    if (/(?:ce14[02]|14[02]ce)/i.test(combined) && !DIMRED_BIO_MARKER_STAIN_RE.test(stain)) {
+      return true;
+    }
+    const stainIsBareOrBead =
+      stain.length === 0 ||
+      stain.toLowerCase() === name.toLowerCase() ||
+      /(?:^|[^a-z0-9])(?:bead\w*|eq\d*|norm\w*)(?:$|[^a-z0-9])/i.test(stain) ||
+      /^\(?[a-z]{1,2}\d{2,3}\)?d?[id]?$/i.test(stain) ||
+      /^\d{2,3}[a-z]{1,2}$/i.test(stain);
+    if (stainIsBareOrBead) return true;
+  }
+  return false;
+}
 
 /** Extract standardized (z-scored) or unscaled transformed feature matrix X[row * d + col] for selected indices. */
 function buildFeatureMatrix(
@@ -162,6 +212,18 @@ function buildFeatureMatrix(
     }
   }
   if (colIndices.length === 0) {
+    for (let i = 0; i < dataset.channels.length; i++) {
+      const ch = dataset.channels[i];
+      if (isExcludedTechnicalDimredChannel(ch, dataset.modality)) continue;
+      if (!seenIdx.has(i)) {
+        seenIdx.add(i);
+        colIndices.push(i);
+        resolvedChannels.push(ch.name);
+      }
+    }
+  }
+  if (colIndices.length === 0) {
+    // Fallback for minimal barcode/DNA-only files where all channels were technical
     for (let i = 0; i < dataset.channels.length; i++) {
       const ch = dataset.channels[i];
       if (ch.isScatterOrTime) continue;

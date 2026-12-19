@@ -23,6 +23,100 @@ export interface GateEvaluationResult {
   rootMask?: Uint8Array | null;
 }
 
+type GateExtraDim = {
+  channel: string;
+  min?: number;
+  max?: number;
+  transform?: TransformSpec;
+  boundMin?: number;
+  boundMax?: number;
+};
+
+type GateNdEllipsoid = {
+  channels: string[];
+  mean: number[];
+  covariance: number[][];
+  distanceSquare: number;
+  transforms?: Array<TransformSpec | undefined>;
+};
+
+type GateExt = GateNode & {
+  complement?: boolean;
+  halfOpenMax?: boolean;
+  compensationRef?: string;
+  extraDimensions?: GateExtraDim[];
+  ndEllipsoid?: GateNdEllipsoid;
+  refComplements?: boolean[];
+};
+
+type TransformSpecExt = TransformSpec & {
+  boundMin?: number;
+  boundMax?: number;
+};
+
+function getOwn<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function invertSquareMatrix(mat: readonly (readonly number[])[]): number[][] | null {
+  const d = mat.length;
+  if (d === 0) return null;
+  const aug: Float64Array[] = new Array(d);
+  for (let i = 0; i < d; i++) {
+    if (!mat[i] || mat[i].length !== d) return null;
+    const row = new Float64Array(2 * d);
+    for (let j = 0; j < d; j++) {
+      const v = mat[i][j];
+      if (!Number.isFinite(v)) return null;
+      row[j] = v;
+    }
+    row[d + i] = 1;
+    aug[i] = row;
+  }
+
+  for (let col = 0; col < d; col++) {
+    let pivotRow = col;
+    let pivotAbs = Math.abs(aug[col][col]);
+    for (let r = col + 1; r < d; r++) {
+      const a = Math.abs(aug[r][col]);
+      if (a > pivotAbs) {
+        pivotAbs = a;
+        pivotRow = r;
+      }
+    }
+    if (!Number.isFinite(pivotAbs) || pivotAbs <= 1e-15) return null;
+    if (pivotRow !== col) {
+      const tmp = aug[col];
+      aug[col] = aug[pivotRow];
+      aug[pivotRow] = tmp;
+    }
+    const piv = aug[col][col];
+    const rowC = aug[col];
+    for (let j = col; j < 2 * d; j++) rowC[j] /= piv;
+    for (let r = 0; r < d; r++) {
+      if (r === col) continue;
+      const factor = aug[r][col];
+      if (factor === 0) continue;
+      const rowR = aug[r];
+      for (let j = col; j < 2 * d; j++) {
+        rowR[j] -= factor * rowC[j];
+      }
+    }
+  }
+
+  const inv: number[][] = new Array(d);
+  for (let i = 0; i < d; i++) {
+    const out = new Array<number>(d);
+    for (let j = 0; j < d; j++) {
+      const v = aug[i][d + j];
+      if (!Number.isFinite(v)) return null;
+      out[j] = v;
+    }
+    inv[i] = out;
+  }
+  return inv;
+}
+
 const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Unmixed-)/i;
 
 function stripCompPrefix(name: string): string {
@@ -48,7 +142,7 @@ const CANONICAL_MARKER_RULES: ReadonlyArray<{ id: string; patterns: readonly Reg
   {
     id: 'LiveDead',
     patterns: [
-      /(?:^|[^a-z0-9])(?:live[\s/_-]*dead|viability|zombie|fvs\d*|cisplatin|pt195(?:di)?|fixable[\s_-]*viab\w*|l\/d)(?:$|[^a-z0-9])/i,
+      /(?:^|[^a-z0-9])(?:live[\s/_-]*dead|viability|zombie|fvs\d*|cisplatin|pt194(?:di)?|194pt|pt195(?:di)?|195pt|pt198(?:di)?|198pt|rh103(?:di)?|103rh|aqua[\s_-]*amine|fixable[\s_-]*aqua|near[\s_-]*ir|efluor[\s_-]*(?:780|506|450)|sytox|draq7|7[\s_-]*aad|dead|fixable[\s_-]*viab\w*|l\/d)(?:$|[^a-z0-9])/i,
     ],
   },
   { id: 'CD45RA', patterns: [/(?:^|[^a-z0-9])(?:cd45ra|ptprc[\s_-]*ra)(?:$|[^a-z0-9])/i] },
@@ -296,7 +390,9 @@ function evaluateSingleGate(
 ): { mask: Uint8Array; count: number } {
   const out = new Uint8Array(n);
   let count = 0;
+  const ext = gate as GateExt;
   const space = gate.coordinateSpace ?? 'display';
+  const halfOpen = ext.halfOpenMax === true;
 
   if (gate.type === 'boolean') {
     const refMasks = gate.refs.map((r) => {
@@ -306,12 +402,14 @@ function evaluateSingleGate(
       }
       return m;
     });
+    const refComps = ext.refComplements;
     if (gate.op === 'AND') {
       for (let i = 0; i < n; i++) {
         if (parentMask && !parentMask[i]) continue;
         let ok = 1;
         for (let r = 0; r < refMasks.length; r++) {
-          if (refMasks[r][i] === 0) {
+          const val = refComps?.[r] ? (refMasks[r][i] === 0 ? 1 : 0) : refMasks[r][i];
+          if (val === 0) {
             ok = 0;
             break;
           }
@@ -326,7 +424,8 @@ function evaluateSingleGate(
         if (parentMask && !parentMask[i]) continue;
         let ok = 0;
         for (let r = 0; r < refMasks.length; r++) {
-          if (refMasks[r][i] !== 0) {
+          const val = refComps?.[r] ? (refMasks[r][i] === 0 ? 1 : 0) : refMasks[r][i];
+          if (val !== 0) {
             ok = 1;
             break;
           }
@@ -342,7 +441,8 @@ function evaluateSingleGate(
         if (parentMask && !parentMask[i]) continue;
         let inAny = 0;
         for (let r = 0; r < refMasks.length; r++) {
-          if (refMasks[r][i] !== 0) {
+          const val = refComps?.[r] ? (refMasks[r][i] === 0 ? 1 : 0) : refMasks[r][i];
+          if (val !== 0) {
             inAny = 1;
             break;
           }
@@ -353,16 +453,64 @@ function evaluateSingleGate(
         }
       }
     }
+  } else if (ext.ndEllipsoid) {
+    const nd = ext.ndEllipsoid;
+    const d = nd.channels.length;
+    if (
+      d >= 1 &&
+      nd.mean.length === d &&
+      nd.covariance.length === d &&
+      Number.isFinite(nd.distanceSquare) &&
+      nd.distanceSquare > 0 &&
+      nd.mean.every((v) => Number.isFinite(v))
+    ) {
+      const inv = invertSquareMatrix(nd.covariance);
+      if (inv) {
+        const cols = nd.channels.map((chName, idx) =>
+          getColumn(chName, space, nd.transforms?.[idx]),
+        );
+        const dx = new Float64Array(d);
+        const distSq = nd.distanceSquare;
+        for (let i = 0; i < n; i++) {
+          if (parentMask && !parentMask[i]) continue;
+          let valid = true;
+          for (let k = 0; k < d; k++) {
+            const v = cols[k][i];
+            if (Number.isNaN(v)) {
+              valid = false;
+              break;
+            }
+            dx[k] = v - nd.mean[k];
+          }
+          if (!valid) continue;
+          let quad = 0;
+          for (let r = 0; r < d; r++) {
+            const dr = dx[r];
+            const invR = inv[r];
+            let acc = 0;
+            for (let c = 0; c < d; c++) {
+              acc += invR[c] * dx[c];
+            }
+            quad += dr * acc;
+          }
+          if (Number.isFinite(quad) && quad <= distSq) {
+            out[i] = 1;
+            count++;
+          }
+        }
+      }
+    }
   } else if (gate.type === 'range') {
     const xCol = getColumn(gate.xChannel, space, gate.xTransform);
     const lo = Math.min(gate.min, gate.max);
     const hi = Math.max(gate.min, gate.max);
     if (!Number.isNaN(lo) && !Number.isNaN(hi)) {
+      const strictHi = halfOpen && Number.isFinite(hi);
       for (let i = 0; i < n; i++) {
         if (parentMask && !parentMask[i]) continue;
         const x = xCol[i];
         if (Number.isNaN(x)) continue;
-        if (x >= lo && x <= hi) {
+        if (x >= lo && (strictHi ? x < hi : x <= hi)) {
           out[i] = 1;
           count++;
         }
@@ -381,12 +529,19 @@ function evaluateSingleGate(
       !Number.isNaN(yLo) &&
       !Number.isNaN(yHi)
     ) {
+      const strictXHi = halfOpen && Number.isFinite(xHi);
+      const strictYHi = halfOpen && Number.isFinite(yHi);
       for (let i = 0; i < n; i++) {
         if (parentMask && !parentMask[i]) continue;
         const x = xCol[i];
         const y = yCol[i];
         if (Number.isNaN(x) || Number.isNaN(y)) continue;
-        if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
+        if (
+          x >= xLo &&
+          (strictXHi ? x < xHi : x <= xHi) &&
+          y >= yLo &&
+          (strictYHi ? y < yHi : y <= yHi)
+        ) {
           out[i] = 1;
           count++;
         }
@@ -493,6 +648,55 @@ function evaluateSingleGate(
     }
   }
 
+  // Apply 3rd/4th+ dimension bounds and boundMin/boundMax clipping when present (ISAC Gating-ML 2.0)
+  if (gate.type !== 'boolean' && ext.extraDimensions && ext.extraDimensions.length > 0 && count > 0) {
+    const extraSpecs = ext.extraDimensions.map((dim) => {
+      const dimSpace: 'display' | 'raw' = dim.transform ? 'display' : space;
+      const col = getColumn(dim.channel, dimSpace, dim.transform);
+      const dMin = dim.min !== undefined ? dim.min : -Infinity;
+      const dMax = dim.max !== undefined ? dim.max : Infinity;
+      const bMin =
+        dim.boundMin !== undefined && Number.isFinite(dim.boundMin) ? dim.boundMin : -Infinity;
+      const bMax =
+        dim.boundMax !== undefined && Number.isFinite(dim.boundMax) ? dim.boundMax : Infinity;
+      const strictMax = halfOpen && Number.isFinite(dMax);
+      return { col, dMin, dMax, bMin, bMax, strictMax };
+    });
+    for (let i = 0; i < n; i++) {
+      if (out[i] === 0) continue;
+      for (let d = 0; d < extraSpecs.length; d++) {
+        const s = extraSpecs[d];
+        let v = s.col[i];
+        if (Number.isNaN(v)) {
+          out[i] = 0;
+          count--;
+          break;
+        }
+        if (v < s.bMin) v = s.bMin;
+        if (v > s.bMax) v = s.bMax;
+        if (!(v >= s.dMin && (s.strictMax ? v < s.dMax : v <= s.dMax))) {
+          out[i] = 0;
+          count--;
+          break;
+        }
+      }
+    }
+  }
+
+  // Invert gate membership within parentMask when ISAC complement flag is enabled
+  if (ext.complement === true) {
+    count = 0;
+    for (let i = 0; i < n; i++) {
+      if (parentMask && !parentMask[i]) {
+        out[i] = 0;
+        continue;
+      }
+      const next = out[i] ? 0 : 1;
+      out[i] = next;
+      if (next) count++;
+    }
+  }
+
   return { mask: out, count };
 }
 
@@ -514,10 +718,10 @@ function createColumnAccessor(
     if (space === 'raw') return rawCol;
 
     const ch: ChannelMeta = dataset.channels[idx];
-    const tx =
+    const tx: TransformSpecExt =
       explicitTransform ??
-      transforms?.[ch.name] ??
-      transforms?.[channelName] ??
+      getOwn(transforms, ch.name) ??
+      getOwn(transforms, channelName) ??
       defaultTransformForChannel(ch, dataset.modality);
     // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds
     let sourceCol = rawCol;
@@ -547,6 +751,18 @@ function createColumnAccessor(
     let cached = txCache.get(cacheKey);
     if (!cached) {
       cached = transformColumn(sourceCol, tx);
+      const hasBoundMin = typeof tx.boundMin === 'number' && Number.isFinite(tx.boundMin);
+      const hasBoundMax = typeof tx.boundMax === 'number' && Number.isFinite(tx.boundMax);
+      if (hasBoundMin || hasBoundMax) {
+        const bMin = hasBoundMin ? tx.boundMin! : -Infinity;
+        const bMax = hasBoundMax ? tx.boundMax! : Infinity;
+        for (let i = 0; i < cached.length; i++) {
+          const v = cached[i];
+          if (Number.isNaN(v)) continue;
+          if (v < bMin) cached[i] = bMin;
+          else if (v > bMax) cached[i] = bMax;
+        }
+      }
       txCache.set(cacheKey, cached);
     }
     return cached;
@@ -1328,25 +1544,71 @@ function computeControlThreshold(
   return quantileSorted(sorted, Math.max(0.5, Math.min(0.999, 1 - maxAllowedPct / 100)));
 }
 
-function isScatterOrMetaChannel(ch: ChannelMeta): boolean {
+const CYTOF_BIO_STAIN_RE =
+  /(?:^|[^a-z0-9])(?:cd\d+|hla[\s_-]*dr|foxp3|ccr\d+|cxcr\d+|il[\s_-]*\d+|ifn|tnf|pd[\s_-]*1|ctla|tim[\s_-]*3|lag[\s_-]*3|ki[\s_-]*67|igm|igd|igg|tcr|bcr|ps6|perk|pstat|pplc|pnfkb|akt|mapk|s6|erk|stat|nfkb|creb|zap|slp|gata|tbet|ror|bcl|granz|perf|ic[o0]s|klrg|nkg|siglec|ly6|f4\/80|mhc|b220|thy1|nk1)/i;
+
+function isScatterOrMetaChannel(ch: ChannelMeta, modality?: string): boolean {
   const nameLower = ch.name.trim().toLowerCase();
+  const stainTrim = ch.stain.trim();
   const combined = `${ch.name} ${ch.stain}`.toLowerCase();
   if (/^cluster_/i.test(nameLower)) return true;
-  if (/^(?:time|hdr-?t|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|index|sample[\s_-]*id|tof|barcode)/i.test(nameLower)) {
+  if (
+    /^(?:time|hdr-?t|event[\s_-]*#|event[\s_-]*num(?:ber)?|event[\s_-]*id|event[\s_-]*length|cell[\s_-]*length|bead[\s_-]*dist|file[\s_-]*num(?:ber)?|index|sample[\s_-]*id|center|offset|width|residual|tof|barcode)/i.test(
+      nameLower,
+    )
+  ) {
     return true;
   }
-  return (
-    /(?:^|[^a-z0-9])(?:fsc|ssc|fs|ss|time|hdr-?t|event[\s_-]*length|event[\s_-]*#|center|offset|width|residual|autofluorescence|tof|barcode)(?:$|[^a-z0-9])/i.test(
+  if (
+    /(?:^|[^a-z0-9])(?:fsc|ssc|fs|ss|time|hdr-?t|event[\s_-]*length|cell[\s_-]*length|bead[\s_-]*dist|file[\s_-]*num(?:ber)?|event[\s_-]*#|center|offset|width|residual|autofluorescence|tof|barcode)(?:$|[^a-z0-9])/i.test(
       combined,
     ) ||
     // Match standalone AF (autofluorescence) ONLY when NOT followed by Alexa Fluor wavelength digits (e.g. AF-488, AF 647)
     /(?:^|[^a-z0-9])af(?![\s_-]*\d{3})(?:$|[^a-z0-9])/i.test(combined)
-  );
+  ) {
+    return true;
+  }
+  // Exclude CyTOF mass-tag barcodes (BC1..BC7, Pd102..110), DNA/Iridium, Ba138/BCKG190 contaminants, and EQ calibration beads
+  if (
+    /(?:^|[^a-z0-9])(?:bc\d+|pd10[24568](?:d[id])?|pd110(?:d[id])?|10[24568]pd|110pd)(?:$|[^a-z0-9])/i.test(
+      combined,
+    ) &&
+    !CYTOF_BIO_STAIN_RE.test(stainTrim)
+  ) {
+    return true;
+  }
+  if (
+    /(?:^|[^a-z0-9])(?:ir191(?:d[id])?|191ir|ir193(?:d[id])?|193ir|ba138(?:d[id])?|138ba|bckg\d*(?:d[id])?|190bckg|xe131(?:d[id])?|131xe|pb208(?:d[id])?|208pb)(?:$|[^a-z0-9])/i.test(
+      combined,
+    ) ||
+    (modality === 'cytof' && /(?:^|[^a-z0-9])dna(?:[\s_-]*[12])?(?:$|[^a-z0-9])/i.test(combined))
+  ) {
+    return true;
+  }
+  if (
+    /(?:^|[^a-z0-9])(?:ce14[02](?:d[id])?|14[02]ce|eu15[13](?:d[id])?|15[13]eu|ho165(?:d[id])?|165ho|lu175(?:d[id])?|175lu)(?:$|[^a-z0-9])/i.test(
+      combined,
+    )
+  ) {
+    if (/(?:ce14[02]|14[02]ce)/i.test(combined) && !CYTOF_BIO_STAIN_RE.test(stainTrim)) {
+      return true;
+    }
+    const stainIsBareOrBead =
+      stainTrim.length === 0 ||
+      stainTrim.toLowerCase() === ch.name.trim().toLowerCase() ||
+      /(?:^|[^a-z0-9])(?:bead\w*|eq\d*|norm\w*)(?:$|[^a-z0-9])/i.test(stainTrim) ||
+      /^\(?[a-z]{1,2}\d{2,3}\)?d?[id]?$/i.test(stainTrim) ||
+      /^\d{2,3}[a-z]{1,2}$/i.test(stainTrim);
+    if (stainIsBareOrBead) return true;
+  }
+  return false;
 }
 
 function isViabilityChannel(ch: ChannelMeta): boolean {
   const n = (ch.stain + ' ' + ch.name).toLowerCase();
-  return /(live\/?dead|viab|zombie|fvs|cisplatin|pt195|7-?aad|fixable)/i.test(n);
+  return /(?:^|[^a-z0-9])(?:live\/?dead|viab\w*|zombie|fvs\d*|cisplatin|pt19[458](?:di)?|19[458]pt|rh103(?:di)?|103rh|aqua[\s_-]*amine|fixable[\s_-]*aqua|near[\s_-]*ir|efluor[\s_-]*(?:780|506|450)|sytox|draq7|7-?aad|dead|fixable[\s_-]*viab\w*|l\/d)(?:$|[^a-z0-9])/i.test(
+    n,
+  );
 }
 
 function slugId(label: string): string {
@@ -1447,8 +1709,8 @@ export function checkFmoBoundary(options: {
     }
     const tx =
       gateAxisTx ??
-      options.transforms?.[ch.name] ??
-      options.transforms?.[targetChannel] ??
+      getOwn(options.transforms, ch.name) ??
+      getOwn(options.transforms, targetChannel) ??
       defaultTransformForChannel(ch, fmoDataset.modality);
     const vals: number[] = [];
     for (let i = 0; i < fmoDataset.eventCount; i++) {
@@ -1499,10 +1761,53 @@ export function proposeGatingStrategy(
   if (dataset.eventCount === 0 || dataset.channels.length === 0) {
     return [];
   }
+
+  // Deterministically stride-subsample very large datasets (>200k events) to 100k events for
+  // threshold/polygon fitting, then evaluate exact final gate counts on the full dataset once at the end.
+  const SUBSAMPLE_THRESHOLD = 200_000;
+  const SUBSAMPLE_TARGET = 100_000;
+  const fullRootMask = options.rootMask ?? null;
+  let fullRootCount = dataset.eventCount;
+  if (fullRootMask) {
+    fullRootCount = 0;
+    for (let i = 0; i < dataset.eventCount; i++) if (fullRootMask[i]) fullRootCount++;
+  }
+  if (fullRootCount === 0) {
+    return [];
+  }
+
+  let workDataset = dataset;
+  let workRootMask: Uint8Array | null = fullRootMask;
+  const didSubsample = dataset.eventCount > SUBSAMPLE_THRESHOLD && fullRootCount > SUBSAMPLE_TARGET;
+  if (didSubsample) {
+    const step = dataset.eventCount / SUBSAMPLE_TARGET;
+    const sampleIdx = new Uint32Array(SUBSAMPLE_TARGET);
+    for (let k = 0; k < SUBSAMPLE_TARGET; k++) {
+      sampleIdx[k] = Math.min(dataset.eventCount - 1, Math.floor(k * step));
+    }
+    const subCols = dataset.columns.map((col) => {
+      const sub = new Float32Array(SUBSAMPLE_TARGET);
+      for (let k = 0; k < SUBSAMPLE_TARGET; k++) sub[k] = col[sampleIdx[k]];
+      return sub;
+    });
+    workDataset = {
+      ...dataset,
+      eventCount: SUBSAMPLE_TARGET,
+      columns: subCols,
+    };
+    if (fullRootMask) {
+      const subMask = new Uint8Array(SUBSAMPLE_TARGET);
+      for (let k = 0; k < SUBSAMPLE_TARGET; k++) subMask[k] = fullRootMask[sampleIdx[k]];
+      workRootMask = subMask;
+    }
+  }
+
   const proposed: ProposedGate[] = [];
   const builtGates: GateNode[] = [];
   const usedGateIds = new Set<string>();
   const coveredChannels = new Set<string>();
+  const txMemo = new Map<string, TransformSpec>();
+  const fittedCytofTransforms = new Map<string, TransformSpec>();
 
   const uniqueGateId = (base: string): string => {
     const safe = base || 'ai_gate';
@@ -1518,18 +1823,40 @@ export function proposeGatingStrategy(
   };
 
   const getCh = (query: string): ChannelMeta | undefined => {
-    const idx = resolveChannelIndex(dataset, query);
-    return idx >= 0 ? dataset.channels[idx] : undefined;
+    const idx = resolveChannelIndex(workDataset, query);
+    return idx >= 0 ? workDataset.channels[idx] : undefined;
   };
 
-  const getTx = (ch: ChannelMeta): TransformSpec =>
-    options.transforms?.[ch.name] ?? defaultTransformForChannel(ch, dataset.modality);
+  const getTx = (ch: ChannelMeta): TransformSpec => {
+    const cached = txMemo.get(ch.name);
+    if (cached) return cached;
+    const explicit = getOwn(options.transforms, ch.name);
+    if (explicit) {
+      txMemo.set(ch.name, explicit);
+      return explicit;
+    }
+    const baseTx = defaultTransformForChannel(ch, workDataset.modality);
+    if (workDataset.modality === 'cytof' && !ch.isScatterOrTime) {
+      const fittedTx = defaultTransformForChannel(
+        ch,
+        workDataset.modality,
+        workDataset.columns[ch.index - 1],
+      );
+      if (JSON.stringify(fittedTx) !== JSON.stringify(baseTx)) {
+        fittedCytofTransforms.set(ch.name, fittedTx);
+      }
+      txMemo.set(ch.name, fittedTx);
+      return fittedTx;
+    }
+    txMemo.set(ch.name, baseTx);
+    return baseTx;
+  };
 
   const fmoFor = (ch: ChannelMeta): FcsDataset | undefined => {
     if (!options.fmoDatasets) return undefined;
     const direct =
-      options.fmoDatasets[ch.name] ??
-      (ch.stain ? options.fmoDatasets[ch.stain] : undefined) ??
+      getOwn(options.fmoDatasets, ch.name) ??
+      (ch.stain ? getOwn(options.fmoDatasets, ch.stain) : undefined) ??
       Object.entries(options.fmoDatasets).find(
         ([k]) =>
           k.toLowerCase() === ch.name.toLowerCase() ||
@@ -1538,7 +1865,7 @@ export function proposeGatingStrategy(
     if (direct) return direct;
     const targetIdx = ch.index - 1;
     for (const [k, fmoDs] of Object.entries(options.fmoDatasets)) {
-      if (resolveChannelIndex(dataset, k) === targetIdx) {
+      if (resolveChannelIndex(workDataset, k) === targetIdx) {
         return fmoDs;
       }
     }
@@ -1596,7 +1923,7 @@ export function proposeGatingStrategy(
     p98: number;
     posFractionAboveCut: number;
   } => {
-    const sorted = collectTransformedSorted(dataset.columns[ch.index - 1], mask, getTx(ch));
+    const sorted = collectTransformedSorted(workDataset.columns[ch.index - 1], mask, getTx(ch));
     const p02 = quantileSorted(sorted, 0.02);
     const p50 = quantileSorted(sorted, 0.5);
     const p98 = quantileSorted(sorted, 0.98);
@@ -1628,39 +1955,87 @@ export function proposeGatingStrategy(
   };
 
   // Incremental DAG evaluation cache: O(G * N) instead of O(G^2 * N)
-  const rootMask = options.rootMask ?? null;
-  let rootCount = dataset.eventCount;
+  const rootMask = workRootMask;
+  let rootCount = workDataset.eventCount;
   if (rootMask) {
     rootCount = 0;
-    for (let i = 0; i < dataset.eventCount; i++) if (rootMask[i]) rootCount++;
+    for (let i = 0; i < workDataset.eventCount; i++) if (rootMask[i]) rootCount++;
   }
   if (rootCount === 0) {
     return [];
   }
   const incMasks = new Map<string, Uint8Array>();
   const incCounts = new Map<string, number>([['root', rootCount]]);
-  const incGetColumn = createColumnAccessor(dataset, options.transforms);
+  const incGetColumn = createColumnAccessor(workDataset, options.transforms);
+
+  const normalizeProposedGate = (g: GateNode): GateNode => {
+    let out: GateNode = g;
+    if (out.type === 'rectangle') {
+      let xMin = out.xMin;
+      let xMax = out.xMax;
+      let yMin = out.yMin;
+      let yMax = out.yMax;
+      if (Number.isFinite(xMin) && Number.isFinite(xMax) && xMin >= xMax) {
+        if (xMax >= 0.01) {
+          xMin = Number(Math.max(0, xMax - 0.01).toFixed(6));
+        } else {
+          xMax = Number(Math.min(1, xMin + 0.01).toFixed(6));
+        }
+      }
+      if (Number.isFinite(yMin) && Number.isFinite(yMax) && yMin >= yMax) {
+        if (yMax >= 0.01) {
+          yMin = Number(Math.max(0, yMax - 0.01).toFixed(6));
+        } else {
+          yMax = Number(Math.min(1, yMin + 0.01).toFixed(6));
+        }
+      }
+      if (xMin !== out.xMin || xMax !== out.xMax || yMin !== out.yMin || yMax !== out.yMax) {
+        out = { ...out, xMin, xMax, yMin, yMax };
+      }
+    } else if (out.type === 'range') {
+      let min = out.min;
+      let max = out.max;
+      if (Number.isFinite(min) && Number.isFinite(max) && min >= max) {
+        if (max >= 0.01) min = Number(Math.max(0, max - 0.01).toFixed(6));
+        else max = Number(Math.min(1, min + 0.01).toFixed(6));
+        out = { ...out, min, max };
+      }
+    }
+    if (out.type !== 'boolean' && fittedCytofTransforms.size > 0) {
+      const fx = !out.xTransform ? fittedCytofTransforms.get(out.xChannel) : undefined;
+      const fy =
+        'yChannel' in out && !out.yTransform ? fittedCytofTransforms.get(out.yChannel) : undefined;
+      if (fx || fy) {
+        out = {
+          ...out,
+          ...(fx ? { xTransform: fx } : {}),
+          ...(fy ? { yTransform: fy } : {}),
+        };
+      }
+    }
+    return out;
+  };
 
   const register = (gate: GateNode, confidence: number, rationale: string): Uint8Array => {
     const dedupId = uniqueGateId(gate.id);
-    const finalGate: GateNode = dedupId === gate.id ? gate : { ...gate, id: dedupId };
-    builtGates.push(finalGate);
-    const parentMask = finalGate.parentId ? incMasks.get(finalGate.parentId) ?? rootMask : rootMask;
+    const normalized = normalizeProposedGate(dedupId === gate.id ? gate : { ...gate, id: dedupId });
+    builtGates.push(normalized);
+    const parentMask = normalized.parentId ? incMasks.get(normalized.parentId) ?? rootMask : rootMask;
     const { mask, count } = evaluateSingleGate(
-      dataset.eventCount,
-      finalGate,
+      workDataset.eventCount,
+      normalized,
       parentMask,
       incMasks,
       incGetColumn,
     );
-    incMasks.set(finalGate.id, mask);
-    incCounts.set(finalGate.id, count);
-    const parentCount = finalGate.parentId
-      ? incCounts.get(finalGate.parentId) ?? dataset.eventCount
-      : incCounts.get('root') ?? dataset.eventCount;
+    incMasks.set(normalized.id, mask);
+    incCounts.set(normalized.id, count);
+    const parentCount = normalized.parentId
+      ? incCounts.get(normalized.parentId) ?? workDataset.eventCount
+      : incCounts.get('root') ?? workDataset.eventCount;
     proposed.push({
       gate: {
-        ...finalGate,
+        ...normalized,
         metadata: {
           confidence,
           rationale,
@@ -1673,6 +2048,26 @@ export function proposeGatingStrategy(
       estimatedPctParent: parentCount > 0 ? Number(((count / parentCount) * 100).toFixed(2)) : 0,
     });
     return mask;
+  };
+
+  const finalizeProposed = (): ProposedGate[] => {
+    if (!didSubsample || proposed.length === 0) return proposed;
+    const exactEval = evaluateGateDag(
+      dataset,
+      proposed.map((p) => p.gate),
+      { transforms: options.transforms, rootMask: fullRootMask },
+    );
+    const exactRoot = exactEval.counts.get('root') ?? dataset.eventCount;
+    for (const p of proposed) {
+      const count = exactEval.counts.get(p.gate.id) ?? 0;
+      const parentCount = p.gate.parentId
+        ? (exactEval.counts.get(p.gate.parentId) ?? exactRoot)
+        : exactRoot;
+      p.estimatedCount = count;
+      p.estimatedPctParent =
+        parentCount > 0 ? Number(((count / parentCount) * 100).toFixed(2)) : 0;
+    }
+    return proposed;
   };
 
   const discoverGenericMarkerGates = (
@@ -1697,14 +2092,14 @@ export function proposeGatingStrategy(
       score: number;
     }> = [];
 
-    for (const ch of dataset.channels) {
+    for (const ch of workDataset.channels) {
       if (coveredChannels.has(ch.name)) continue;
-      if (isScatterOrMetaChannel(ch) || isViabilityChannel(ch)) continue;
+      if (isScatterOrMetaChannel(ch, workDataset.modality) || isViabilityChannel(ch)) continue;
       // Skip duplicate -H / -W fluorescence channels when a corresponding -A channel exists
       const hwMatch = ch.name.trim().match(/^(.+)-[HW]$/i);
       if (hwMatch && areaPrefixes.has(hwMatch[1].toLowerCase())) continue;
 
-      const col = dataset.columns[ch.index - 1];
+      const col = workDataset.columns[ch.index - 1];
       const split = detectBimodalThreshold(col, parentMask, getTx(ch));
       const { threshold, anchoredBy, anchorSource } = anchoredThreshold(ch, parentId, split);
 
@@ -1840,11 +2235,54 @@ export function proposeGatingStrategy(
   // =========================================================================
   // 1. Mass Cytometry (CyTOF / Helios)
   // =========================================================================
-  if (dataset.modality === 'cytof') {
+  if (workDataset.modality === 'cytof') {
     const dna1 = getCh('Ir191Di') ?? getCh('DNA1') ?? getCh('DNA');
     const dna2 = getCh('Ir193Di') ?? getCh('DNA2');
-    const evLen = getCh('Event_length');
-    const cis = getCh('Pt195Di') ?? getCh('Live/Dead');
+    const evLen = getCh('Event_length') ?? getCh('Cell_length');
+    const findCytofViabilityChannel = (): ChannelMeta | undefined => {
+      // 1. Prefer explicit biological viability stains (e.g. 198Pt_Dead, Cisplatin, Live/Dead, Aqua Amine)
+      const explicitStainCandidates = workDataset.channels.filter((c) =>
+        /(?:^|[^a-z0-9])(?:dead|live[\s/_-]*dead|viab\w*|cisplatin|zombie|aqua[\s_-]*amine|fixable[\s_-]*aqua)(?:$|[^a-z0-9])/i.test(
+          c.stain,
+        ),
+      );
+      if (explicitStainCandidates.length === 1) return explicitStainCandidates[0];
+      if (explicitStainCandidates.length > 1) {
+        return explicitStainCandidates.reduce((best, cand) => {
+          const bestCol = workDataset.columns[best.index - 1];
+          const candCol = workDataset.columns[cand.index - 1];
+          let bestMax = 0;
+          let candMax = 0;
+          for (let i = 0; i < bestCol.length; i++) if (bestCol[i] > bestMax) bestMax = bestCol[i];
+          for (let i = 0; i < candCol.length; i++) if (candCol[i] > candMax) candMax = candCol[i];
+          return candMax > bestMax ? cand : best;
+        });
+      }
+      // 2. Prioritize Pt198Di/198Pt_Dead, Pt194, Rh103, Aqua Amine before fallback Pt195Di (often unstained on Krieg/Helios)
+      const prioritized = [
+        getCh('Pt198Di'),
+        getCh('198Pt'),
+        getCh('Pt194Di'),
+        getCh('194Pt'),
+        getCh('Rh103Di'),
+        getCh('103Rh'),
+        getCh('Aqua Amine'),
+        getCh('Live/Dead'),
+        getCh('Pt195Di'),
+      ].filter((c): c is ChannelMeta => Boolean(c));
+      if (prioritized.length === 0) return undefined;
+      // Pick the first prioritized candidate that actually carries non-trivial signal; fall back to first match
+      for (const cand of prioritized) {
+        const col = workDataset.columns[cand.index - 1];
+        let nonzero = 0;
+        for (let i = 0; i < col.length; i++) {
+          if (Number.isFinite(col[i]) && col[i] > 1e-3) nonzero++;
+        }
+        if (col.length > 0 && nonzero / col.length > 0.05) return cand;
+      }
+      return prioritized[0];
+    };
+    const cis = findCytofViabilityChannel();
     const cd45 = getCh('CD45');
     const cd3 = getCh('CD3');
     const cd19 = getCh('CD19');
@@ -1852,11 +2290,11 @@ export function proposeGatingStrategy(
     const cd8 = getCh('CD8');
 
     let lastId: string | null = null;
-    let lastMask: Uint8Array | null = options.rootMask ?? null;
+    let lastMask: Uint8Array | null = workRootMask;
 
     if (dna1 && dna2 && dna1.name !== dna2.name) {
-      const s1 = collectTransformedSorted(dataset.columns[dna1.index - 1], lastMask, getTx(dna1));
-      const s2 = collectTransformedSorted(dataset.columns[dna2.index - 1], lastMask, getTx(dna2));
+      const s1 = collectTransformedSorted(workDataset.columns[dna1.index - 1], lastMask, getTx(dna1));
+      const s2 = collectTransformedSorted(workDataset.columns[dna2.index - 1], lastMask, getTx(dna2));
       const xMin = clamp01(Math.max(0.15, quantileSorted(s1, 0.02) - 0.04));
       const xMax = clamp01(Math.min(0.99, quantileSorted(s1, 0.99) + 0.04));
       const yMin = clamp01(Math.max(0.15, quantileSorted(s2, 0.02) - 0.04));
@@ -1883,47 +2321,57 @@ export function proposeGatingStrategy(
       coveredChannels.add(dna2.name);
     }
     if (evLen && dna1) {
-      const evSplit = detectBimodalThreshold(dataset.columns[evLen.index - 1], lastMask, getTx(evLen));
+      const evSplit = detectBimodalThreshold(workDataset.columns[evLen.index - 1], lastMask, getTx(evLen));
       const evSorted = collectTransformedSorted(
-        dataset.columns[evLen.index - 1],
+        workDataset.columns[evLen.index - 1],
         lastMask,
         getTx(evLen),
       );
       const dnaSorted = collectTransformedSorted(
-        dataset.columns[dna1.index - 1],
+        workDataset.columns[dna1.index - 1],
         lastMask,
         getTx(dna1),
       );
-      const xMin = clamp01(Math.max(0.02, quantileSorted(evSorted, 0.005) - 0.02));
-      const xMax = evSplit.isBimodal
-        ? clamp01(evSplit.threshold)
-        : clamp01(Math.min(0.95, quantileSorted(evSorted, 0.92) + 0.03));
-      const yMin = clamp01(Math.max(0.15, quantileSorted(dnaSorted, 0.01) - 0.03));
-      const yMax = clamp01(Math.min(0.98, quantileSorted(dnaSorted, 0.96) + 0.03));
+      const evQ005 = quantileSorted(evSorted, 0.005);
+      const evQ92 = quantileSorted(evSorted, 0.92);
+      const evQ99 = quantileSorted(evSorted, 0.99);
+      const evSpan = Math.max(1e-4, evQ99 - evQ005);
+      // Data-adaptive Event_length / Cell_length quantiles (never hardcode xMin >= 0.02, which collapses Helios $PnR=4096 to 0 singlets)
+      const xMin = clamp01(Math.max(0, evQ005 - Math.min(0.02, evSpan * 0.1)));
+      const rawXMax =
+        evSplit.isBimodal && evSplit.threshold > xMin + evSpan * 0.15
+          ? clamp01(evSplit.threshold)
+          : clamp01(Math.min(0.95, evQ92 + Math.min(0.03, evSpan * 0.15)));
+      const xMax = clamp01(Math.max(xMin + Math.max(1e-4, evSpan * 0.1), rawXMax));
+      const dnaQ01 = quantileSorted(dnaSorted, 0.01);
+      const dnaQ96 = quantileSorted(dnaSorted, 0.96);
+      const yMin = clamp01(Math.min(dnaQ96, Math.max(0.15, dnaQ01 - 0.03)));
+      const yMax = clamp01(Math.max(yMin + 0.02, Math.min(0.98, dnaQ96 + 0.03)));
+      const prec = xMax < 0.05 ? 6 : 4;
       lastMask = register(
         {
           id: 'ai_cytof_singlets',
-          name: 'Singlets (Event_length)',
+          name: `Singlets (${evLen.name})`,
           parentId: lastId,
           type: 'rectangle',
           xChannel: evLen.name,
           yChannel: dna1.name,
-          xMin: Number(xMin.toFixed(4)),
-          xMax: Number(xMax.toFixed(4)),
+          xMin: Number(xMin.toFixed(prec)),
+          xMax: Number(xMax.toFixed(prec)),
           yMin: Number(yMin.toFixed(4)),
           yMax: Number(yMax.toFixed(4)),
           coordinateSpace: 'display',
         },
         evSplit.isBimodal ? Number(Math.min(0.95, 0.8 + 0.14 * evSplit.valleyDepth).toFixed(2)) : 0.78,
-        `Data-fitted Event_length singlet gate (x<=${xMax.toFixed(2)}) removing extended ion-cloud doublets.`,
+        `Data-fitted ${evLen.name} singlet gate (x=[${xMin.toFixed(prec)}, ${xMax.toFixed(prec)}]) removing extended ion-cloud doublets.`,
       );
       lastId = 'ai_cytof_singlets';
       coveredChannels.add(evLen.name);
     }
     if (cis && cd45) {
-      const cisSplit = detectBimodalThreshold(dataset.columns[cis.index - 1], lastMask, getTx(cis));
+      const cisSplit = detectBimodalThreshold(workDataset.columns[cis.index - 1], lastMask, getTx(cis));
       const cd45Sorted = collectTransformedSorted(
-        dataset.columns[cd45.index - 1],
+        workDataset.columns[cd45.index - 1],
         lastMask,
         getTx(cd45),
       );
@@ -1946,15 +2394,15 @@ export function proposeGatingStrategy(
           coordinateSpace: 'display',
         },
         cisSplit.isBimodal ? Number(Math.min(0.95, 0.8 + 0.14 * cisSplit.valleyDepth).toFixed(2)) : 0.76,
-        `Data-fitted Cisplatin-negative (x<=${cisMax.toFixed(2)}) CD45+ viable leukocytes.`,
+        `Data-fitted ${cis.stain || cis.name}-negative (x<=${cisMax.toFixed(2)}) CD45+ viable leukocytes.`,
       );
       lastId = 'ai_cytof_live';
       coveredChannels.add(cis.name);
       coveredChannels.add(cd45.name);
     }
     if (cd3 && cd19) {
-      const cd3Split = detectBimodalThreshold(dataset.columns[cd3.index - 1], lastMask, getTx(cd3));
-      const cd19Split = detectBimodalThreshold(dataset.columns[cd19.index - 1], lastMask, getTx(cd19));
+      const cd3Split = detectBimodalThreshold(workDataset.columns[cd3.index - 1], lastMask, getTx(cd3));
+      const cd19Split = detectBimodalThreshold(workDataset.columns[cd19.index - 1], lastMask, getTx(cd19));
       const cd3State = assessMarkerState(cd3, lastMask, cd3Split, cd3Split.threshold);
       const cd19State = assessMarkerState(cd19, lastMask, cd19Split, cd19Split.threshold);
       if (cd3State.mode !== 'unimodal_negative') {
@@ -1982,8 +2430,8 @@ export function proposeGatingStrategy(
         coveredChannels.add(cd3.name);
         coveredChannels.add(cd19.name);
         if (cd4 && cd8) {
-          const cd4Split = detectBimodalThreshold(dataset.columns[cd4.index - 1], tMask, getTx(cd4));
-          const cd8Split = detectBimodalThreshold(dataset.columns[cd8.index - 1], tMask, getTx(cd8));
+          const cd4Split = detectBimodalThreshold(workDataset.columns[cd4.index - 1], tMask, getTx(cd4));
+          const cd8Split = detectBimodalThreshold(workDataset.columns[cd8.index - 1], tMask, getTx(cd8));
           const cd4State = assessMarkerState(cd4, tMask, cd4Split, cd4Split.threshold);
           const cd8State = assessMarkerState(cd8, tMask, cd8Split, cd8Split.threshold);
           if (cd4State.mode !== 'unimodal_negative') {
@@ -2032,7 +2480,7 @@ export function proposeGatingStrategy(
     } else {
       discoverGenericMarkerGates(lastId, lastMask, dna1);
     }
-    return proposed;
+    return finalizeProposed();
   }
 
   const fscA = getCh('FSC-A');
@@ -2043,17 +2491,17 @@ export function proposeGatingStrategy(
   // =========================================================================
   // 2. Cell Cycle (DNA) & Proliferation (CFSE/CTV)
   // =========================================================================
-  if (dataset.modality === 'cell_cycle') {
+  if (workDataset.modality === 'cell_cycle') {
     const dnaA = getCh('PI-A') ?? getCh('DAPI-A') ?? getCh('DNA');
     const dnaH = getCh('PI-H') ?? getCh('DAPI-H');
     const cfse = getCh('CFSE') ?? getCh('CTV');
     let curParent: string | null = null;
-    let curMask: Uint8Array | null = options.rootMask ?? null;
+    let curMask: Uint8Array | null = workRootMask;
 
     if (fscA && sscA) {
       const fit = fitScatterCellsPolygon(
-        dataset.columns[fscA.index - 1],
-        dataset.columns[sscA.index - 1],
+        workDataset.columns[fscA.index - 1],
+        workDataset.columns[sscA.index - 1],
         curMask,
         getTx(fscA),
         getTx(sscA),
@@ -2076,8 +2524,8 @@ export function proposeGatingStrategy(
     }
     if (dnaA && dnaH && dnaA.name !== dnaH.name) {
       const fit = fitSingletDiagonalPolygon(
-        dataset.columns[dnaA.index - 1],
-        dataset.columns[dnaH.index - 1],
+        workDataset.columns[dnaA.index - 1],
+        workDataset.columns[dnaH.index - 1],
         curMask,
         getTx(dnaA),
         getTx(dnaH),
@@ -2100,7 +2548,7 @@ export function proposeGatingStrategy(
     }
     if (dnaA) {
       const dnaTx = getTx(dnaA);
-      const h = bin1D(dataset.columns[dnaA.index - 1], curMask, {
+      const h = bin1D(workDataset.columns[dnaA.index - 1], curMask, {
         bins: 128,
         transform: dnaTx,
         range: [0, 1],
@@ -2188,7 +2636,7 @@ export function proposeGatingStrategy(
       if (dnaH) coveredChannels.add(dnaH.name);
     }
     if (cfse) {
-      const sorted = collectTransformedSorted(dataset.columns[cfse.index - 1], curMask, getTx(cfse));
+      const sorted = collectTransformedSorted(workDataset.columns[cfse.index - 1], curMask, getTx(cfse));
       const p10 = quantileSorted(sorted, 0.1);
       const p50 = quantileSorted(sorted, 0.5);
       const p90 = quantileSorted(sorted, 0.9);
@@ -2215,20 +2663,20 @@ export function proposeGatingStrategy(
       coveredChannels.add(cfse.name);
     }
     discoverGenericMarkerGates(curParent, curMask, sscA, 4, true);
-    return proposed;
+    return finalizeProposed();
   }
 
   // =========================================================================
   // 3. Multiplex Cytokine Bead Assay (LEGENDplex / CBA)
   // =========================================================================
-  if (dataset.modality === 'bead') {
+  if (workDataset.modality === 'bead') {
     let curParent: string | null = null;
-    let curMask: Uint8Array | null = options.rootMask ?? null;
+    let curMask: Uint8Array | null = workRootMask;
     if (fscA && sscA) {
-      const fscSplit = detectBimodalThreshold(dataset.columns[fscA.index - 1], curMask, getTx(fscA));
+      const fscSplit = detectBimodalThreshold(workDataset.columns[fscA.index - 1], curMask, getTx(fscA));
       if (fscSplit.isBimodal) {
-        const sX = collectTransformedSorted(dataset.columns[fscA.index - 1], curMask, getTx(fscA));
-        const sY = collectTransformedSorted(dataset.columns[sscA.index - 1], curMask, getTx(sscA));
+        const sX = collectTransformedSorted(workDataset.columns[fscA.index - 1], curMask, getTx(fscA));
+        const sY = collectTransformedSorted(workDataset.columns[sscA.index - 1], curMask, getTx(sscA));
         const yMin = clamp01(Math.max(0.01, quantileSorted(sY, 0.01) - 0.02));
         const yMax = clamp01(Math.min(0.99, quantileSorted(sY, 0.99) + 0.02));
         const xLo = clamp01(Math.max(0.01, quantileSorted(sX, 0.005) - 0.02));
@@ -2270,8 +2718,8 @@ export function proposeGatingStrategy(
         );
       } else {
         const fit = fitScatterCellsPolygon(
-          dataset.columns[fscA.index - 1],
-          dataset.columns[sscA.index - 1],
+          workDataset.columns[fscA.index - 1],
+          workDataset.columns[sscA.index - 1],
           curMask,
           getTx(fscA),
           getTx(sscA),
@@ -2296,7 +2744,7 @@ export function proposeGatingStrategy(
     const apc = getCh('Bead-APC') ?? getCh('APC-A') ?? getCh('APC');
     const pe = getCh('Reporter-PE') ?? getCh('PE-A') ?? getCh('PE');
     if (apc && pe) {
-      const peSplit = detectBimodalThreshold(dataset.columns[pe.index - 1], curMask, getTx(pe));
+      const peSplit = detectBimodalThreshold(workDataset.columns[pe.index - 1], curMask, getTx(pe));
       const peState = assessMarkerState(pe, curMask, peSplit, peSplit.threshold);
       if (peState.mode !== 'unimodal_negative') {
         register(
@@ -2318,14 +2766,14 @@ export function proposeGatingStrategy(
         );
       }
     }
-    return proposed;
+    return finalizeProposed();
   }
 
   // =========================================================================
   // 4. Conventional, Spectral & Arbitrary Custom Cell Panels
   // =========================================================================
   const liveDead =
-    getCh('Live/Dead') ?? dataset.channels.find((c) => isViabilityChannel(c));
+    getCh('Live/Dead') ?? workDataset.channels.find((c) => isViabilityChannel(c));
   const cd3 = getCh('CD3');
   const cd19 = getCh('CD19');
   const cd56 = getCh('CD56');
@@ -2336,12 +2784,12 @@ export function proposeGatingStrategy(
   const ccr7 = getCh('CCR7');
 
   let curParent: string | null = null;
-  let curMask: Uint8Array | null = options.rootMask ?? null;
+  let curMask: Uint8Array | null = workRootMask;
 
   if (fscA && sscA) {
     const fit = fitScatterCellsPolygon(
-      dataset.columns[fscA.index - 1],
-      dataset.columns[sscA.index - 1],
+      workDataset.columns[fscA.index - 1],
+      workDataset.columns[sscA.index - 1],
       curMask,
       getTx(fscA),
       getTx(sscA),
@@ -2372,8 +2820,8 @@ export function proposeGatingStrategy(
   if (singletPair) {
     const [sx, sy] = singletPair;
     const fit = fitSingletDiagonalPolygon(
-      dataset.columns[sx.index - 1],
-      dataset.columns[sy.index - 1],
+      workDataset.columns[sx.index - 1],
+      workDataset.columns[sy.index - 1],
       curMask,
       getTx(sx),
       getTx(sy),
@@ -2397,12 +2845,12 @@ export function proposeGatingStrategy(
 
   if (liveDead) {
     const ldSplit = detectBimodalThreshold(
-      dataset.columns[liveDead.index - 1],
+      workDataset.columns[liveDead.index - 1],
       curMask,
       getTx(liveDead),
     );
     const ldSorted = collectTransformedSorted(
-      dataset.columns[liveDead.index - 1],
+      workDataset.columns[liveDead.index - 1],
       curMask,
       getTx(liveDead),
     );
@@ -2461,7 +2909,7 @@ export function proposeGatingStrategy(
   // Pre-check whether any immune marker has signal (avoids fabricating PBMC gates on Unstained_Control.fcs!)
   const cd14PreSplit =
     cd14 && sscA
-      ? detectBimodalThreshold(dataset.columns[cd14.index - 1], curMask, getTx(cd14))
+      ? detectBimodalThreshold(workDataset.columns[cd14.index - 1], curMask, getTx(cd14))
       : undefined;
   const cd14PreAnchor =
     cd14 && cd14PreSplit ? anchoredThreshold(cd14, curParent, cd14PreSplit) : undefined;
@@ -2471,10 +2919,10 @@ export function proposeGatingStrategy(
       : undefined;
 
   const cd3PreSplit = cd3
-    ? detectBimodalThreshold(dataset.columns[cd3.index - 1], curMask, getTx(cd3))
+    ? detectBimodalThreshold(workDataset.columns[cd3.index - 1], curMask, getTx(cd3))
     : undefined;
   const cd19PreSplit = cd19
-    ? detectBimodalThreshold(dataset.columns[cd19.index - 1], curMask, getTx(cd19))
+    ? detectBimodalThreshold(workDataset.columns[cd19.index - 1], curMask, getTx(cd19))
     : undefined;
   const cd3PreState =
     cd3 && cd3PreSplit ? assessMarkerState(cd3, curMask, cd3PreSplit, cd3PreSplit.threshold) : undefined;
@@ -2488,8 +2936,8 @@ export function proposeGatingStrategy(
 
   if (fscA && sscA && hasImmuneMarkers && hasExpressedImmuneSignal) {
     const fit = fitLymphocyteScatterPolygon(
-      dataset.columns[fscA.index - 1],
-      dataset.columns[sscA.index - 1],
+      workDataset.columns[fscA.index - 1],
+      workDataset.columns[sscA.index - 1],
       curMask,
       getTx(fscA),
       getTx(sscA),
@@ -2517,9 +2965,11 @@ export function proposeGatingStrategy(
         cd14State.mode === 'bimodal'
           ? cd14PreAnchor.threshold
           : clamp01(Math.max(0.05, cd14State.p02 - 0.04));
-      const sscSorted = collectTransformedSorted(dataset.columns[sscA.index - 1], curMask, getTx(sscA));
-      const yLo = clamp01(Math.max(0.08, quantileSorted(sscSorted, 0.12)));
-      const yHi = clamp01(Math.min(0.95, quantileSorted(sscSorted, 0.995) + 0.03));
+      const sscSorted = collectTransformedSorted(workDataset.columns[sscA.index - 1], curMask, getTx(sscA));
+      const sscP12 = quantileSorted(sscSorted, 0.12);
+      const yHi = clamp01(Math.min(0.95, Math.max(0.03, quantileSorted(sscSorted, 0.995) + 0.03)));
+      const rawYLo = Math.max(0.08, sscP12);
+      const yLo = clamp01(rawYLo < yHi - 0.01 ? rawYLo : Math.max(0, Math.min(sscP12, yHi - 0.02)));
       register(
         {
           id: 'ai_monocytes',
@@ -2544,12 +2994,12 @@ export function proposeGatingStrategy(
   let emittedCanonicalImmune = false;
   if (cd3 && cd19) {
     const cd3Split = detectBimodalThreshold(
-      dataset.columns[cd3.index - 1],
+      workDataset.columns[cd3.index - 1],
       lymphMask,
       getTx(cd3),
     );
     const cd19Split = detectBimodalThreshold(
-      dataset.columns[cd19.index - 1],
+      workDataset.columns[cd19.index - 1],
       lymphMask,
       getTx(cd19),
     );
@@ -2622,7 +3072,7 @@ export function proposeGatingStrategy(
 
     if (cd56 && cd3State.mode !== 'unimodal_positive') {
       const cd56Split = detectBimodalThreshold(
-        dataset.columns[cd56.index - 1],
+        workDataset.columns[cd56.index - 1],
         lymphMask,
         getTx(cd56),
       );
@@ -2662,12 +3112,12 @@ export function proposeGatingStrategy(
 
     if (cd4 && cd8 && tMask) {
       const cd4Split = detectBimodalThreshold(
-        dataset.columns[cd4.index - 1],
+        workDataset.columns[cd4.index - 1],
         tMask,
         getTx(cd4),
       );
       const cd8Split = detectBimodalThreshold(
-        dataset.columns[cd8.index - 1],
+        workDataset.columns[cd8.index - 1],
         tMask,
         getTx(cd8),
       );
@@ -2738,12 +3188,12 @@ export function proposeGatingStrategy(
 
       if (cd45ra && ccr7 && cd4Mask) {
         const raSplit = detectBimodalThreshold(
-          dataset.columns[cd45ra.index - 1],
+          workDataset.columns[cd45ra.index - 1],
           cd4Mask,
           getTx(cd45ra),
         );
         const ccr7Split = detectBimodalThreshold(
-          dataset.columns[ccr7.index - 1],
+          workDataset.columns[ccr7.index - 1],
           cd4Mask,
           getTx(ccr7),
         );
@@ -2796,7 +3246,7 @@ export function proposeGatingStrategy(
     discoverGenericMarkerGates(curParent, curMask, sscA);
   }
 
-  return proposed;
+  return finalizeProposed();
 }
 
 /**
@@ -3018,7 +3468,7 @@ export function applyGateTemplate(
       continue;
     }
     const xCh = dataset.channels[xIdx];
-    const xTx = options.transforms?.[xCh.name] ?? defaultTransformForChannel(xCh, dataset.modality);
+    const xTx = getOwn(options.transforms, xCh.name) ?? defaultTransformForChannel(xCh, dataset.modality);
     const parentMask =
       step.parentId && step.parentId !== 'root' ? tplMasks.get(step.parentId) ?? tplRootMask : tplRootMask;
     const parentCount =

@@ -125,8 +125,17 @@ export function analyzeCellCycle(
   }
 
   vals.sort((a, b) => a - b);
-  const xMin = vals[Math.floor(0.005 * (n - 1))];
-  const xMax = vals[Math.floor(0.995 * (n - 1))];
+  const q005 = vals[Math.floor(0.005 * (n - 1))];
+  const q50 = vals[Math.floor(0.50 * (n - 1))];
+  const q75 = vals[Math.floor(0.75 * (n - 1))];
+  const q95 = vals[Math.floor(0.95 * (n - 1))];
+  const q995 = vals[Math.floor(0.995 * (n - 1))];
+  const xMin = q005;
+  // Robustify upper histogram bound so rare polyploid/aggregate tails do not compress the 2N-4N range
+  const xMax =
+    q995 > q95 * 2.2 && q95 > q50 * 0.5
+      ? Math.min(q995, Math.max(q95 * 1.45, q75 * 2.5))
+      : q995;
   const bins = 180;
 
   // Constant or zero-spread DNA signal: single diploid G0/G1 population (100% G0/G1, 0% S, 0% G2/M)
@@ -169,10 +178,15 @@ export function analyzeCellCycle(
 
   const binWidth = Math.max(1e-6, (xMax - xMin) / bins);
   const hist = new Float64Array(bins);
+  let histTotal = 0;
   for (let i = 0; i < n; i++) {
-    const b = Math.max(0, Math.min(bins - 1, Math.floor((vals[i] - xMin) / binWidth)));
+    const v = vals[i];
+    if (v < xMin || v > xMax) continue;
+    const b = Math.max(0, Math.min(bins - 1, Math.floor((v - xMin) / binWidth)));
     hist[b]++;
+    histTotal++;
   }
+  const effectiveHistN = Math.max(1, histTotal);
 
   // Smooth histogram for peak detection
   const smooth = new Float64Array(bins);
@@ -190,16 +204,63 @@ export function analyzeCellCycle(
 
   const binCenter = (b: number) => xMin + (b + 0.5) * binWidth;
 
-  // Locate G0/G1 peak (dominant peak in lower 65% of bins)
-  let g1Bin = 0;
-  let g1PeakVal = -1;
-  const searchEnd = Math.floor(bins * 0.65);
+  // Locate G0/G1 peak while rejecting low-intensity sub-G1 debris spikes near zero
+  const searchEnd = Math.floor(bins * 0.72);
+  let globalMaxSmooth = 0;
   for (let i = 2; i < searchEnd; i++) {
-    if (smooth[i] > g1PeakVal) {
-      g1PeakVal = smooth[i];
-      g1Bin = i;
+    if (smooth[i] > globalMaxSmooth) globalMaxSmooth = smooth[i];
+  }
+
+  const candidatePeaks: number[] = [];
+  for (let i = 2; i < searchEnd - 1; i++) {
+    if (
+      smooth[i] >= smooth[i - 1] &&
+      smooth[i] >= smooth[i + 1] &&
+      smooth[i] >= globalMaxSmooth * 0.08
+    ) {
+      candidatePeaks.push(i);
     }
   }
+  if (candidatePeaks.length === 0) {
+    let bestB = 2;
+    let bestV = -1;
+    for (let i = 2; i < Math.floor(bins * 0.65); i++) {
+      if (smooth[i] > bestV) {
+        bestV = smooth[i];
+        bestB = i;
+      }
+    }
+    candidatePeaks.push(bestB);
+  }
+
+  const diploidMassForBin = (b: number): number => {
+    const mu = binCenter(b);
+    const lo = mu * 0.65;
+    const hi = mu * 2.45;
+    let mass = 0;
+    for (let j = 0; j < bins; j++) {
+      const c = binCenter(j);
+      if (c >= lo && c <= hi) mass += hist[j];
+    }
+    return mass / effectiveHistN;
+  };
+
+  // Prefer peaks above sub-G1 debris floor (q75 * 0.22) whenever they explain substantially more diploid mass
+  const debrisFloor = Math.min(q75 * 0.22, xMax * 0.14);
+  const nonDebrisPeaks = candidatePeaks.filter((b) => binCenter(b) >= debrisFloor);
+  let g1Bin = candidatePeaks[0];
+  let bestPeakScore = -1;
+  const pool = nonDebrisPeaks.length > 0 ? nonDebrisPeaks : candidatePeaks;
+  for (const b of pool) {
+    const dMass = diploidMassForBin(b);
+    const relH = globalMaxSmooth > 0 ? smooth[b] / globalMaxSmooth : 0;
+    const score = dMass * (0.55 + 0.45 * relH);
+    if (score > bestPeakScore) {
+      bestPeakScore = score;
+      g1Bin = b;
+    }
+  }
+  const g1PeakVal = smooth[g1Bin];
   let mu1 = binCenter(g1Bin);
 
   // Estimate initial sd1 from left half-width at half-maximum (uncontaminated by S-phase)
@@ -226,7 +287,17 @@ export function analyzeCellCycle(
     ((rightHalf - g2Bin) * binWidth) / Math.sqrt(2 * Math.LN2),
   );
 
-  // 3-component EM on binned DNA histogram (G0/G1 Gaussian, broadened-uniform S, G2/M Gaussian)
+  // 3-component EM on diploid-window binned DNA histogram (excludes far sub-G1 debris & polyploid aggregates)
+  const emLoX = Math.max(xMin, mu1 * 0.45);
+  const emHiX = Math.min(xMax, mu1 * 2.65);
+  let emHistTotal = 0;
+  for (let b = 0; b < bins; b++) {
+    const x = binCenter(b);
+    if (x >= emLoX && x <= emHiX) emHistTotal += hist[b];
+  }
+  const useEmWindow = emHistTotal >= Math.max(20, effectiveHistN * 0.35);
+  const fitScaleN = useEmWindow ? emHistTotal : effectiveHistN;
+
   let w1 = 0.55;
   let wS = 0.25;
   let w2 = 0.20;
@@ -245,6 +316,7 @@ export function analyzeCellCycle(
       const count = hist[b];
       if (count <= 0) continue;
       const x = binCenter(b);
+      if (useEmWindow && (x < emLoX || x > emHiX)) continue;
       const p1 = w1 * gaussianPdf(x, mu1, sd1);
       const pS = wS * sPhasePdf(x, mu1, mu2, sSd);
       const p2 = w2 * gaussianPdf(x, mu2, sd2);
@@ -279,6 +351,7 @@ export function analyzeCellCycle(
       const count = hist[b];
       if (count <= 0) continue;
       const x = binCenter(b);
+      if (useEmWindow && (x < emLoX || x > emHiX)) continue;
       const p1 = w1 * gaussianPdf(x, mu1, sd1);
       const pS = wS * sPhasePdf(x, mu1, mu2, sSd);
       const p2 = w2 * gaussianPdf(x, mu2, sd2);
@@ -297,7 +370,7 @@ export function analyzeCellCycle(
   const sSdFinal = 0.5 * (sd1 + sd2);
   const fitCurve = Array.from({ length: bins }, (_, b) => {
     const x = binCenter(b);
-    const scale = n * binWidth;
+    const scale = fitScaleN * binWidth;
     const g0g1 = w1 * gaussianPdf(x, mu1, sd1) * scale;
     const s = wS * sPhasePdf(x, mu1, mu2, sSdFinal) * scale;
     const g2m = w2 * gaussianPdf(x, mu2, sd2) * scale;
@@ -524,13 +597,27 @@ export function analyzeProliferation(
 
   let g0Bin = Math.floor(bins * 0.9);
   let initMu0: number;
+  let rightEdgeSaturated = false;
   if (options.undividedPeak && options.undividedPeak > 0) {
     initMu0 = Math.log2(options.undividedPeak);
     g0Bin = Math.max(0, Math.min(bins - 1, Math.round((initMu0 - minL) / bw)));
   } else {
-    // Find rightmost prominent local peak (maximum over ±0.22 log2 units, height >= 12% of global max)
+    // Check for right-edge DAC saturation (e.g., 18-bit 262,143 ceiling) before scanning interior peaks
+    const topEdgeCount = hist[bins - 1] + hist[bins - 2];
+    const topEdgeFrac = topEdgeCount / n;
+    const nearChannelCeiling =
+      Number.isFinite(ch.range) && ch.range > 0 && Math.pow(2, maxL) >= ch.range * 0.92;
+    if (
+      (topEdgeFrac >= 0.03 || (nearChannelCeiling && topEdgeFrac >= 0.015)) &&
+      kde[bins - 1] >= maxKde * 0.2
+    ) {
+      rightEdgeSaturated = true;
+    }
+
+    // Find rightmost prominent local peak (including DAC-saturated boundary bins bins-1..bins-2)
     let found = false;
-    for (let i = bins - 3; i >= 2; i--) {
+    const startBin = rightEdgeSaturated ? bins - 1 : bins - 3;
+    for (let i = startBin; i >= 2; i--) {
       if (isLocalPeak(i)) {
         g0Bin = i;
         found = true;
@@ -547,6 +634,11 @@ export function analyzeProliferation(
       }
     }
     initMu0 = minL + (g0Bin + 0.5) * bw;
+    if (rightEdgeSaturated && g0Bin >= bins - 3) {
+      warnings.push(
+        `G0 undivided peak appears DAC-saturated at the upper intensity boundary (${Math.round(Math.pow(2, initMu0))}); proliferation metrics may be affected by right-edge clipping.`,
+      );
+    }
   }
 
   // Estimate initial sigma from right half-width at half-maximum of G0 peak (uncontaminated by divided peaks)
@@ -563,9 +655,10 @@ export function analyzeProliferation(
   for (let i = 0; i < n; i++) varL += (log2Vals[i] - meanL) ** 2;
   const sdL = Math.sqrt(varL / Math.max(1, n - 1));
 
-  // Count distinct prominent local peaks separated by >= 0.65 log2 units
+  // Count distinct prominent local peaks separated by >= 0.65 log2 units (including right-edge saturated G0)
   const peakLocs: number[] = [];
-  for (let i = bins - 3; i >= 2; i--) {
+  for (let i = bins - 1; i >= 2; i--) {
+    if (i >= bins - 2 && !rightEdgeSaturated) continue;
     if (isLocalPeak(i)) {
       const loc = minL + (i + 0.5) * bw;
       if (peakLocs.every((p) => Math.abs(p - loc) >= 0.65)) {
@@ -593,17 +686,23 @@ export function analyzeProliferation(
   cMean /= Math.max(1, coarseBins);
   let sst = 0;
   let sseSingle = 0;
+  let sseBroadSingle = 0;
   const singleSd = Math.max(0.08, Math.min(0.45, sdL));
+  const broadSd = Math.max(0.08, sdL);
   for (let cb = 0; cb < coarseBins; cb++) {
     let pred1 = 0;
+    let predBroad = 0;
     for (let k = 0; k < coarseGroup; k++) {
       const x = minL + (cb * coarseGroup + k + 0.5) * bw;
       pred1 += n * bw * gaussianPdf(x, meanL, singleSd);
+      predBroad += n * bw * gaussianPdf(x, meanL, broadSd);
     }
     sseSingle += (cObs[cb] - pred1) ** 2;
+    sseBroadSingle += (cObs[cb] - predBroad) ** 2;
     sst += (cObs[cb] - cMean) ** 2;
   }
   const r2Single = sst > 1e-12 ? 1 - sseSingle / sst : 1;
+  const r2BroadSingle = sst > 1e-12 ? 1 - sseBroadSingle / sst : 1;
   const isUnimodalUndivided =
     !options.undividedPeak &&
     peakLocs.length <= 1 &&
@@ -611,7 +710,15 @@ export function analyzeProliferation(
     sdL < 0.45 &&
     r2Single >= 0.85;
 
-  let mu0 = isUnimodalUndivided ? meanL : initMu0;
+  // Guard unstained/negative or broad featureless single-peak controls from falsely reporting "good" proliferation
+  const isLikelyUnstainedSinglePeak =
+    !options.undividedPeak &&
+    !isUnimodalUndivided &&
+    peakLocs.length <= 1 &&
+    ((Math.pow(2, initMu0) < 3500 && (!Number.isFinite(ch.range) || ch.range >= 16384)) ||
+      r2BroadSingle >= 0.85);
+
+  let mu0 = isUnimodalUndivided || isLikelyUnstainedSinglePeak ? meanL : initMu0;
   const maxGen =
     options.maxGenerations ??
     Math.max(4, Math.min(8, Math.ceil(mu0 - minL) + 1));
@@ -627,6 +734,12 @@ export function analyzeProliferation(
     }
     warnings.push(
       'Single undivided dye peak detected (no secondary halving generations); population appears undivided (~100% G0).',
+    );
+  } else if (isLikelyUnstainedSinglePeak) {
+    sigma = Math.max(0.10, Math.min(0.45, sdL));
+    weights[0] = 1;
+    warnings.push(
+      'No distinct secondary dye-dilution halving peaks detected (single broad or low-intensity unstained/negative control distribution); proliferation fit cannot be confirmed.',
     );
   } else {
     // Initialize generation weights from local KDE densities at mu0 - g (with small floor)
@@ -716,7 +829,7 @@ export function analyzeProliferation(
   }
 
   const fitQuality: AssayFitDiagnostics['fitQuality'] =
-    rSquared < 0.4 || explainedEventFraction < 0.5
+    rSquared < 0.4 || explainedEventFraction < 0.5 || isLikelyUnstainedSinglePeak
       ? 'invalid'
       : rSquared < 0.75 || warnings.length > 0
         ? 'poor'
@@ -887,21 +1000,28 @@ export function analyzeMultiplexBeads(
   }
   const warnings: string[] = [];
 
+  const isAreaChannel = (c: { name: string; stain: string }) =>
+    /-A$/i.test(c.name.trim()) || /-A$/i.test(c.stain.trim());
+  const pickAreaFirst = (pred: (c: { name: string; stain: string }) => boolean): string | undefined =>
+    dataset.channels.find((c) => isAreaChannel(c) && pred(c))?.name ??
+    dataset.channels.find(pred)?.name;
+
   const apcName =
     options.apcChannel ??
-    dataset.channels.find((c) => /^APC(?:-[AHW])?$/i.test(c.name.trim()))?.name ??
-    dataset.channels.find((c) => /\bbead\b/i.test(`${c.name} ${c.stain}`) && /apc/i.test(`${c.name} ${c.stain}`))?.name ??
-    dataset.channels.find((c) => /\bapc\b|\bbead\b/i.test(`${c.name} ${c.stain}`))?.name ??
+    pickAreaFirst((c) => /^APC(?:-[AHW])?$/i.test(c.name.trim()) || /^APC(?:-[AHW])?$/i.test(c.stain.trim())) ??
+    pickAreaFirst((c) => /\bbead\b/i.test(`${c.name} ${c.stain}`) && /apc/i.test(`${c.name} ${c.stain}`)) ??
+    pickAreaFirst((c) => /\bapc\b|\bbead\b/i.test(`${c.name} ${c.stain}`)) ??
     'APC-A';
   const peName =
     options.peChannel ??
-    dataset.channels.find((c) => /^PE(?:-[AHW])?$/i.test(c.name.trim()))?.name ??
-    dataset.channels.find((c) => /\breporter\b/i.test(`${c.name} ${c.stain}`) && /\bpe\b/i.test(`${c.name} ${c.stain}`))?.name ??
-    dataset.channels.find((c) => /\bpe\b|\breporter\b/i.test(`${c.name} ${c.stain}`))?.name ??
+    pickAreaFirst((c) => /^PE(?:-[AHW])?$/i.test(c.name.trim()) || /^PE(?:-[AHW])?$/i.test(c.stain.trim())) ??
+    pickAreaFirst((c) => /\breporter\b/i.test(`${c.name} ${c.stain}`) && /\bpe\b/i.test(`${c.name} ${c.stain}`)) ??
+    pickAreaFirst((c) => /\bpe\b|\breporter\b/i.test(`${c.name} ${c.stain}`)) ??
     'PE-A';
   const fscName =
     options.fscChannel ??
-    dataset.channels.find((c) => /^fsc/i.test(c.name))?.name ??
+    dataset.channels.find((c) => /^(?:fsc|fs)[\s_-]*a$/i.test(c.name.trim()))?.name ??
+    dataset.channels.find((c) => /^fsc/i.test(c.name.trim()))?.name ??
     dataset.channels[0].name;
 
   const apcIdx = resolveChannelIndex(dataset, apcName);
@@ -955,12 +1075,19 @@ export function analyzeMultiplexBeads(
         fscFiniteIdx.push(i);
       }
     }
+    let sortedFsc: number[] = [];
     if (fscFiniteVals.length > 0) {
-      const sortedFsc = [...fscFiniteVals].sort((a, b) => a - b);
+      sortedFsc = [...fscFiniteVals].sort((a, b) => a - b);
       fscMid = sortedFsc[Math.floor(sortedFsc.length / 2)];
     }
     if (k >= 2 && fscFiniteVals.length >= Math.max(10, k * 2)) {
-      const fscArr = Float64Array.from(fscFiniteVals);
+      // Trim [p2, p94] scatter outliers so bead aggregates do not hijack the 2D Size-Class A/B split
+      const fscLoTrim = sortedFsc[Math.floor(0.02 * (sortedFsc.length - 1))];
+      const fscHiTrim = sortedFsc[Math.floor(0.94 * (sortedFsc.length - 1))];
+      const trimmedFsc = fscFiniteVals.filter((v) => v >= fscLoTrim && v <= fscHiTrim);
+      const fscArr = Float64Array.from(
+        trimmedFsc.length >= Math.max(10, k * 2) ? trimmedFsc : fscFiniteVals,
+      );
       const km2 = run1DKMeans(fscArr, 2);
       const loId = km2.order[0];
       const hiId = km2.order[1];
@@ -1073,6 +1200,7 @@ export function analyzeMultiplexBeads(
     const peVals: number[] = [];
     const fscVals: number[] = [];
     let logPeSum = 0;
+    let posPeCount = 0;
     let nonPosPeCount = 0;
     for (let i = 0; i < n; i++) {
       if (finalAssign[i] !== rank) continue;
@@ -1080,8 +1208,12 @@ export function analyzeMultiplexBeads(
       apcVals.push(apcCol[e]);
       const pe = peCol[e];
       peVals.push(pe);
-      if (pe > 0) logPeSum += Math.log(pe);
-      else nonPosPeCount++;
+      if (pe > 0) {
+        logPeSum += Math.log(pe);
+        posPeCount++;
+      } else {
+        nonPosPeCount++;
+      }
       if (fscCol) {
         const fsc = fscCol[e];
         if (Number.isFinite(fsc)) fscVals.push(fsc);
@@ -1092,16 +1224,16 @@ export function analyzeMultiplexBeads(
     fscVals.sort((a, b) => a - b);
 
     const cnt = peVals.length;
-    const apcMedian = med(apcVals);
-    const peMedian = med(peVals);
-    const peGMFI =
-      cnt > 0 && nonPosPeCount === 0 ? Math.exp(logPeSum / cnt) : Number.NaN;
+    const apcMedian = cnt > 0 ? med(apcVals) : 0;
+    const peMedian = cnt > 0 ? med(peVals) : 0;
+    // Compute geometric MFI over positive PE events (clamped to 0 if no positive events) so 1 baseline-restored event never poisons peGMFI=NaN
+    const peGMFI = posPeCount > 0 ? Math.exp(logPeSum / posPeCount) : 0;
     const absDevs = peVals.map((v) => Math.abs(v - peMedian)).sort((a, b) => a - b);
-    const rSD = cnt > 1 ? 1.4826 * med(absDevs) : Number.NaN;
+    const rSD = cnt > 1 ? 1.4826 * med(absDevs) : 0;
     const peRCV =
-      Number.isFinite(rSD) && Number.isFinite(peMedian) && peMedian > 1e-9
+      cnt > 1 && Number.isFinite(rSD) && Number.isFinite(peMedian) && peMedian > 1e-9
         ? (rSD / peMedian) * 100
-        : Number.NaN;
+        : 0;
 
     const sizeClass: 'A' | 'B' = use2DSizeSplit
       ? clusterSizeClass[rank]
@@ -1122,7 +1254,7 @@ export function analyzeMultiplexBeads(
       warnings.push(`Bead cluster ${name} has 0 assigned events.`);
     } else if (nonPosPeCount > 0) {
       warnings.push(
-        `Bead cluster ${name} contains ${nonPosPeCount} non-positive PE event(s); peGMFI reported as NaN.`,
+        `Bead cluster ${name} contains ${nonPosPeCount} non-positive PE event(s); peGMFI computed over ${posPeCount} positive event(s).`,
       );
     }
 
@@ -1131,10 +1263,10 @@ export function analyzeMultiplexBeads(
       name,
       sizeClass,
       count: cnt,
-      apcMedian: Number.isFinite(apcMedian) ? Number(apcMedian.toFixed(1)) : Number.NaN,
-      peMedian: Number.isFinite(peMedian) ? Number(peMedian.toFixed(1)) : Number.NaN,
-      peGMFI: Number.isFinite(peGMFI) ? Number(peGMFI.toFixed(1)) : Number.NaN,
-      peRCV: Number.isFinite(peRCV) ? Number(peRCV.toFixed(2)) : Number.NaN,
+      apcMedian: Number.isFinite(apcMedian) ? Number(apcMedian.toFixed(1)) : 0,
+      peMedian: Number.isFinite(peMedian) ? Number(peMedian.toFixed(1)) : 0,
+      peGMFI: Number.isFinite(peGMFI) ? Number(peGMFI.toFixed(1)) : 0,
+      peRCV: Number.isFinite(peRCV) ? Number(peRCV.toFixed(2)) : 0,
       concentration: concentration !== undefined ? Number(concentration.toFixed(4)) : undefined,
     };
   });
