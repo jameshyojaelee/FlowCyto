@@ -143,14 +143,17 @@ async function receive(payload: WindowMessage) {
   const supersededLocal =
     !!latest && latest.senderId === senderId && payload.rev === latest.rev && payload.senderId > latest.senderId;
   latest = payload;
-  if (supersededLocal) {
+  const documentId = payload.documentId ?? payload.dataset;
+  // Notices are scoped to a document. Warn only once the incoming document is current.
+  const warnSuperseded = () => {
+    if (!supersededLocal) return;
     conflictListeners.forEach((fn) =>
       fn('Concurrent edit from another window superseded a simultaneous change.'),
     );
-  }
-  const documentId = payload.documentId ?? payload.dataset;
+  };
+  const switching = dataset !== payload.dataset;
   let base = state?.study;
-  if (dataset !== payload.dataset) {
+  if (switching) {
     if (!loading || loadingId !== payload.dataset) {
       loadingId = payload.dataset;
       loading = readStudy(payload);
@@ -159,6 +162,7 @@ async function receive(payload: WindowMessage) {
     if (state && (!state.syncing || state.documentId !== documentId)) {
       render({ ...state, documentId, syncing: true });
     }
+    warnSuperseded();
     try {
       base = await loading;
     } catch (error) {
@@ -225,6 +229,7 @@ async function receive(payload: WindowMessage) {
     disabledComp,
     axes,
   });
+  if (!switching) warnSuperseded();
 }
 
 let frame = 0,

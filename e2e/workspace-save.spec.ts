@@ -147,6 +147,24 @@ test('edits during a save stay dirty and keep the chosen file', async ({ page })
   await checkNextSave(page, 1);
 });
 
+test('a winning peer replacement keeps the conflict warning on the incoming document', async ({ page }) => {
+  await finishSave(page);
+  await expect(page.getByTestId('sidebar-saved-location')).toBeVisible();
+  await page.evaluate(() => {
+    const current = JSON.parse(localStorage.getItem('flowcyto:live-state-snapshot')!);
+    const peer = new BroadcastChannel('flowcyto-sync-v1');
+    // A peer reopens the same data and wins the tie at the current revision.
+    peer.postMessage({
+      ...current, senderId: current.senderId + '-peer', documentId: 'reopened',
+      sampleNames: ['Green square'], customNames: ['Green square'],
+    });
+    peer.close();
+  });
+  await expect(page.locator('h1')).toHaveText('Green square');
+  await expect(page.locator('.toastText')).toContainText('superseded');
+  await expect(page.getByTestId('sidebar-saved-location')).toBeHidden();
+});
+
 test('a lost pop-out transfer lets the user recover edits in a separate copy', async ({ page }) => {
   await finishSave(page);
   await expect(page.getByTestId('sidebar-saved-location')).toBeVisible();
