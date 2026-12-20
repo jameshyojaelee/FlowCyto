@@ -146,3 +146,32 @@ test('edits during a save stay dirty and keep the chosen file', async ({ page })
   await expect(page.getByTestId('sidebar-saved-location')).toBeVisible();
   await checkNextSave(page, 1);
 });
+
+test('a lost pop-out transfer lets the user recover edits in a separate copy', async ({ page }) => {
+  await finishSave(page);
+  await expect(page.getByTestId('sidebar-saved-location')).toBeVisible();
+  const [child] = await Promise.all([page.waitForEvent('popup'), page.getByTestId('popout-primary').click()]);
+  await expect(child.getByTestId('popout-graph-window')).toBeVisible();
+  await rename(page, 'Purple triangle');
+  await page.clock.install();
+  await child.evaluate(() => {
+    const post = BroadcastChannel.prototype.postMessage;
+    BroadcastChannel.prototype.postMessage = function (message) {
+      if (message.provide) document.title = 'Transfer interrupted';
+      else post.call(this, message);
+    };
+  });
+  await replace(child);
+  await expect(child).toHaveTitle('Transfer interrupted');
+  await child.close();
+  await page.clock.fastForward(11_000);
+  await expect(page.getByRole('alert')).toContainText('original workspace');
+  const copy = page.getByRole('button', { name: 'Save a copy' });
+  await expect(copy).toBeVisible();
+  await copy.click();
+  await expect(page.getByRole('status')).toContainText('drawing.flowcyto.json');
+  expect(await page.evaluate(() => (window as unknown as SaveWindow).writes)).toEqual([
+    { handle: 1, name: 'Blue rectangle' },
+    { handle: 2, name: 'Purple triangle' },
+  ]);
+});

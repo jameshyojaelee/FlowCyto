@@ -1,5 +1,6 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { serializeWorkspaceJson } from '@flowcyto/cyto-core';
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
 import '@fontsource/ibm-plex-sans/600.css';
@@ -22,7 +23,7 @@ import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { CytoPlot } from './components/plots/CytoPlot';
 import { Overlays, AiConsoleDrawer } from './components/Overlays';
-import { Icon, num, pct } from './components/UI';
+import { Icon, num, pct, save } from './components/UI';
 import './style.css';
 
 const CompensationEditor = lazy(() =>
@@ -109,6 +110,42 @@ function NotionEmbedView() {
   );
 }
 
+function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState('');
+  async function saveCopy() {
+    setSaving(true);
+    setMessage('');
+    try {
+      // The previous workspace is still in memory. Never reuse or replace either window's save target.
+      const json = serializeWorkspaceJson(s.workspace());
+      const result = await save('recovered.flowcyto.json', json, 'application/json');
+      if (result.status === 'saved') setMessage('Check ' + result.name + ' before reloading.');
+    } catch (error) {
+      setMessage('Could not save a copy: ' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="loading errorScreen" role="alert">
+      <p>{s.syncError}</p>
+      {s.dirty && (
+        <>
+          <p>Reloading will discard unsaved changes to the previous workspace.</p>
+          <button type="button" disabled={saving || s.busy} onClick={saveCopy}>
+            Save a copy
+          </button>
+          {message && <p role="status">{message}</p>}
+        </>
+      )}
+      <button type="button" className="primary" disabled={saving} onClick={() => window.location.reload()}>
+        Reload Studio
+      </button>
+    </div>
+  );
+}
+
 function Studio() {
   const s = useWorkspace();
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -158,15 +195,7 @@ function Studio() {
     };
   }, []);
 
-  if (s.syncError)
-    return (
-      <div className="loading" role="alert">
-        <p>{s.syncError}</p>
-        <button type="button" className="primary" onClick={() => window.location.reload()}>
-          Reload Studio
-        </button>
-      </div>
-    );
+  if (s.syncError) return <SyncError s={s} />;
   const Page = {
     canvas: CanvasWorkspace,
     layout: LayoutComposer,
