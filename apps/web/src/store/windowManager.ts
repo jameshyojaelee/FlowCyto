@@ -25,7 +25,12 @@ type Settings = {
   disabledComp?: Study['comp'];
   axes?: { index: number; gateId: string; view: View };
 };
-type State = Settings & { study: Study; syncing?: boolean; syncError?: string };
+type State = Settings & {
+  study: Study;
+  syncing?: boolean;
+  syncError?: string;
+  updateWaiting?: boolean;
+};
 type Snapshot = Settings &
   Pick<Study, 'fixture' | 'comp' | 'model' | 'sampleNaming'> & {
     session: string;
@@ -143,6 +148,21 @@ async function receive(payload: WindowMessage) {
   const supersededLocal =
     !!latest && latest.senderId === senderId && payload.rev === latest.rev && payload.senderId > latest.senderId;
   latest = payload;
+  // A failed transfer leaves the previous workspace as the only copy of any unsaved edits.
+  // Keep tracking revisions while the user saves a copy or decides to discard those edits.
+  if (state?.syncError && state.dirty && !state.syncing) {
+    if (!state.updateWaiting) render({ ...state, updateWaiting: true });
+    return;
+  }
+  return applySnapshot(payload, supersededLocal);
+}
+
+export function acceptWaitingUpdate() {
+  if (!state?.updateWaiting || state.syncing) return;
+  return applySnapshot(latest, false);
+}
+
+async function applySnapshot(payload: Snapshot, supersededLocal: boolean) {
   const documentId = payload.documentId ?? payload.dataset;
   // Notices are scoped to a document. Warn only once the incoming document is current.
   const warnSuperseded = () => {
@@ -169,7 +189,10 @@ async function receive(payload: WindowMessage) {
       if (latest !== payload) return;
       loading = undefined;
       if (!state) throw error;
-      render({ ...state, syncing: false, syncError: String(error) });
+      const syncError = state.updateWaiting
+        ? 'Could not load the update. Your edits are still available. ' + String(error)
+        : String(error);
+      render({ ...state, syncing: false, syncError });
       return;
     }
     if (latest !== payload) return;
