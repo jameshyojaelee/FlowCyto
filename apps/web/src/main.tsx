@@ -121,6 +121,9 @@ function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
       const json = serializeWorkspaceJson(s.workspace());
       const result = await save('recovered.flowcyto.json', json, 'application/json');
       if (result.status === 'saved') setMessage('Check ' + result.name + ' before reloading.');
+      if (result.status === 'download-requested') {
+        setMessage('Download requested. Check your downloads for ' + result.name + ' before reloading.');
+      }
     } catch (error) {
       setMessage('Could not save a copy: ' + (error instanceof Error ? error.message : String(error)));
     } finally {

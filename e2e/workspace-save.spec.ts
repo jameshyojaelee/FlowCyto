@@ -95,6 +95,47 @@ async function finishSave(page: Page) {
   await page.waitForFunction(() => (window as unknown as SaveWindow).writes.length === 1);
 }
 
+async function failNextWrite(page: Page) {
+  await page.evaluate(() => {
+    const picker = Reflect.get(window, 'showSaveFilePicker');
+    Object.assign(window, {
+      showSaveFilePicker: async () => {
+        Object.assign(window, { showSaveFilePicker: picker });
+        return {
+          name: 'full.flowcyto.json',
+          createWritable: async () => new WritableStream({
+            write() { throw new DOMException('Disk full', 'QuotaExceededError'); },
+          }).getWriter(),
+        };
+      },
+    });
+  });
+}
+
+test('a failed new file write preserves the error and unsaved changes', async ({ page }) => {
+  await finishSave(page);
+  await rename(page, 'Orange circle');
+  await failNextWrite(page);
+  const downloads: string[] = [];
+  page.on('download', (file) => downloads.push(file.suggestedFilename()));
+  await page.getByTestId('sidebar-save-as').click();
+  await expect(page.locator('.toastText')).toContainText('Disk full');
+  await expect(page.getByTestId('header-save-workspace')).toHaveAccessibleName('Save workspace (unsaved changes)');
+  expect(downloads).toEqual([]);
+  await checkNextSave(page, 1);
+});
+
+test('a download request is not confirmation of a file write', async ({ page }) => {
+  await finishSave(page);
+  await rename(page, 'Orange circle');
+  await page.evaluate(() => { Object.assign(window, { showSaveFilePicker: undefined }); });
+  const download = page.waitForEvent('download');
+  await page.getByTestId('sidebar-save-as').click();
+  expect((await download).suggestedFilename()).toBe('drawing.flowcyto.json');
+  await expect(page.locator('.toastText')).toContainText('Download requested');
+  await checkNextSave(page, 1);
+});
+
 async function checkNextSave(page: Page, handle: number) {
   const save = page.getByTestId('header-save-workspace');
   await expect(save).toHaveAccessibleName('Save workspace (unsaved changes)');
@@ -186,6 +227,19 @@ test('a lost pop-out transfer lets the user recover edits in a separate copy', a
   await expect(page.getByRole('alert')).toContainText('original workspace');
   const copy = page.getByRole('button', { name: 'Save a copy' });
   await expect(copy).toBeVisible();
+  await failNextWrite(page);
+  await copy.click();
+  await expect(page.getByRole('status')).toContainText('Disk full');
+  await page.evaluate(() => {
+    const picker = Reflect.get(window, 'showSaveFilePicker');
+    Object.assign(window, { showSaveFilePicker: undefined });
+    HTMLAnchorElement.prototype.click = () => {
+      // The browser can block the download without reporting back to the page.
+      Object.assign(window, { showSaveFilePicker: picker });
+    };
+  });
+  await copy.click();
+  await expect(page.getByRole('status')).toContainText('Download requested');
   await copy.click();
   await expect(page.getByRole('status')).toContainText('drawing.flowcyto.json');
   expect(await page.evaluate(() => (window as unknown as SaveWindow).writes)).toEqual([

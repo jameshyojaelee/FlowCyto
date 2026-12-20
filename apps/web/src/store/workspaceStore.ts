@@ -616,6 +616,10 @@ export function useWorkspace() {
         rememberWorkspace: true,
       });
       if (!stillOpen() || outcome.status === 'cancelled') return;
+      if (outcome.status === 'download-requested') {
+        notify(`Download requested for ${outcome.name}. Check your downloads before closing.`, 'warn');
+        return;
+      }
       if (outcome.path || outcome.handle) {
         rememberFile({
           documentId,
