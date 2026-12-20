@@ -1532,6 +1532,7 @@ export function useWorkspace() {
     task,
     busy: busy || shared.syncing,
     syncError: shared.syncError,
+    updateWaiting: shared.updateWaiting,
     history,
     travel,
     edit,

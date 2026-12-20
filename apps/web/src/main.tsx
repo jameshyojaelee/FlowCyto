@@ -18,7 +18,7 @@ import '@fontsource/source-code-pro/500.css';
 import '@fontsource/source-code-pro/600.css';
 import '@fontsource/source-code-pro/700.css';
 import { MOD_KEY, useStudio, useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
-import { start, popout, notionEmbed } from './store/windowManager';
+import { start, popout, notionEmbed, acceptWaitingUpdate } from './store/windowManager';
 import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { CytoPlot } from './components/plots/CytoPlot';
@@ -135,11 +135,20 @@ function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
       <p>{s.syncError}</p>
       {s.dirty && (
         <>
-          <p>Reloading will discard unsaved changes to the previous workspace.</p>
+          <p>
+            {s.updateWaiting
+              ? 'Another window sent an update. Save a copy before switching or reloading to keep your edits.'
+              : 'Reloading will discard unsaved changes to the previous workspace.'}
+          </p>
           <button type="button" disabled={saving || s.busy} onClick={saveCopy}>
             Save a copy
           </button>
           {message && <p role="status">{message}</p>}
+          {s.updateWaiting && (
+            <button type="button" disabled={saving || s.busy} onClick={acceptWaitingUpdate}>
+              Switch to updated workspace
+            </button>
+          )}
         </>
       )}
       <button type="button" className="primary" disabled={saving} onClick={() => window.location.reload()}>
