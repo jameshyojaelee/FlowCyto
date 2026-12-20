@@ -183,6 +183,7 @@ export function Modal({
 export interface FileSystemWritableFileStreamLike {
   write(data: Blob | Uint8Array | string): Promise<void>;
   close(): Promise<void>;
+  abort?(reason?: unknown): Promise<void>;
 }
 
 export interface FileSystemFileHandleLike {
@@ -196,7 +197,7 @@ type ShowSaveFilePickerFn = (options?: {
 }) => Promise<FileSystemFileHandleLike>;
 
 export type SaveOutcome = {
-  status: 'saved' | 'cancelled';
+  status: 'saved' | 'cancelled' | 'download-requested';
   name: string;
   path?: string;
   directory?: string;
@@ -308,12 +309,19 @@ export async function writeToFileHandle(
   try {
     const blob = new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type });
     await writable.write(blob);
-  } finally {
-    await writable.close();
+  } catch (err) {
+    // Closing a stream that already failed rejects with a TypeError and would hide the real cause.
+    try {
+      await writable.abort?.(err);
+    } catch {
+      // Preserve the write error if the stream is already closed or errored.
+    }
+    throw err;
   }
+  await writable.close();
 }
 
-function downloadFallback(name: string, content: string | Uint8Array, type = 'application/octet-stream') {
+function downloadFallback(name: string, content: string | Uint8Array, type = 'application/octet-stream'): SaveOutcome {
   const url = URL.createObjectURL(
     new Blob([typeof content === 'string' ? content : Uint8Array.from(content)], { type }),
   );
@@ -322,6 +330,7 @@ function downloadFallback(name: string, content: string | Uint8Array, type = 'ap
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return { status: 'download-requested', name };
 }
 
 export async function save(
@@ -351,8 +360,7 @@ export async function save(
         directory: saved.directory ?? undefined,
       };
     }
-    downloadFallback(name, content, type);
-    return { status: 'saved', name };
+    return downloadFallback(name, content, type);
   }
 
   const picker =
@@ -366,24 +374,24 @@ export async function save(
     Function.prototype.toString.call(picker).includes('[native code]');
 
   if (typeof picker === 'function' && !isAutomatedNativePicker) {
+    let handle: FileSystemFileHandleLike;
     try {
-      const handle = await picker({
+      handle = await picker({
         suggestedName: name,
         types: filter ? [{ description: filter.filterName, accept: filter.accept }] : undefined,
       });
-      await writeToFileHandle(handle, content, type);
-      return { status: 'saved', name: handle.name || name, handle };
     } catch (err) {
       const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: string }).name) : '';
       if (errName === 'AbortError') return { status: 'cancelled', name };
       if (['SecurityError', 'NotAllowedError', 'TypeError'].includes(errName)) {
-        downloadFallback(name, content, type);
-        return { status: 'saved', name };
+        return downloadFallback(name, content, type);
       }
       throw err;
     }
+    // Only a picker that cannot open falls back to a download. A failed write is reported to the caller.
+    await writeToFileHandle(handle, content, type);
+    return { status: 'saved', name: handle.name || name, handle };
   }
 
-  downloadFallback(name, content, type);
-  return { status: 'saved', name };
+  return downloadFallback(name, content, type);
 }
