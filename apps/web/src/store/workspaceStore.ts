@@ -1210,6 +1210,8 @@ export function useWorkspace() {
           }
         } while (removeIds.size !== size);
         const remaining = gates.filter((g) => !removeIds.has(g.id));
+        // Every requested item is already gone. Keep history, selection and tab as they are.
+        if (remaining.length === gates.length) return;
         applyBridgeEdit(remaining, remaining.find((g) => g.id === gateId));
       }
       return;
@@ -1253,6 +1255,12 @@ export function useWorkspace() {
       });
       setDialog('ai');
     } else {
+      if (
+        (type === 'gates:sync' || type === 'workspace:update') &&
+        base === study &&
+        gates.length === merged.length &&
+        JSON.stringify(gates) === JSON.stringify(merged)
+      ) return;
       const node = list[0] ?? merged.find((g) => g.id === gateId);
       applyBridgeEdit(merged, node, base);
     }

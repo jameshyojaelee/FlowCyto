@@ -147,6 +147,39 @@ for (const { name, type, late, recovery } of scenarios) {
   });
 }
 
+for (const { target, sampleName, type, edit } of [
+  { target: 'the open drawing', sampleName: 'Drawing A', type: 'gate:remove', edit: { gateId: 'second' } },
+  { target: 'another drawing', sampleName: 'Drawing B', type: 'gate:remove', edit: { gateIds: ['second', 'never-added'] } },
+  { target: 'the same drawing', sampleName: 'Drawing A', type: 'gates:sync', edit: { gates: [item('first')] } },
+  { target: 'the current item', sampleName: 'Drawing A', type: 'workspace:update', edit: { gate: item('first') } },
+]) {
+  test(`a redundant ${type} for ${target} preserves selection, Undo and Redo`, async ({ page }) => {
+    const socket = await openEditor(page);
+    const { undo, redo } = await createRedoBranch(page, socket);
+    await page.getByTestId('gate-first').click();
+    await page.getByTestId('tab-layout').click();
+
+    send(socket, type, sampleName, edit);
+    // Messages run in order, so this rejected one shows that the preceding edit has been handled.
+    send(socket, 'gates:sync', sampleName, { gates: 'invalid' });
+    await expect(page.getByRole('alert')).toContainText('Invalid bridge gates');
+
+    await expect.soft(page.getByTestId('sample-0')).toHaveAttribute('aria-current', 'true', { timeout: 1200 });
+    await expect.soft(page.getByTestId('gate-first')).toHaveAttribute('aria-current', 'true', { timeout: 1200 });
+    await expect.soft(page.getByTestId('tab-layout')).toHaveAttribute('aria-current', 'page', { timeout: 1200 });
+    await page.getByTestId('tab-canvas').click();
+    await page.getByTestId('sample-0').click();
+    await expect(redo).toBeEnabled({ timeout: 1200 });
+    await redo.click();
+    await expect(page.getByTestId('gate-second')).toBeVisible();
+    await undo.click();
+    await expect(page.getByTestId('gate-second')).toHaveCount(0);
+    await undo.click();
+    await expect(page.getByTestId('gate-first')).toHaveCount(0);
+    await expect(undo).toBeDisabled();
+  });
+}
+
 test('an accepted bridge removal switches to the target and can be undone and redone', async ({ page }) => {
   const socket = await openEditor(page);
   const { undo, redo } = await createRedoBranch(page, socket);
