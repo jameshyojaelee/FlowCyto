@@ -1099,6 +1099,19 @@ export function useWorkspace() {
       ].includes(type)
     )
       return;
+    const editing =
+      type === 'workspace:update' ||
+      type === 'gates:sync' ||
+      type === 'gate:remove' ||
+      type === 'gate:propose';
+    const transferRefusal =
+      'Studio could not apply the bridge edit during a window transfer. Retry once the workspace is available.';
+    function checkBridgeWorkspace() {
+      const { syncing, syncError, study: currentStudy } = getState();
+      if (syncing || syncError) throw Error(transferRefusal);
+      if (currentStudy !== study) throw Error('Workspace changed during bridge update. Retry.');
+    }
+    if (editing) checkBridgeWorkspace();
     const ws = p.workspace as Partial<c.FlowCytoWorkspace> | undefined;
     if (
       type === 'workspace:update' &&
@@ -1132,7 +1145,7 @@ export function useWorkspace() {
     }
     const sample = study.samples[target],
       { data, gates } = sample;
-    if (target !== index || type === 'sample:load') change(study, target);
+    if (!editing && (target !== index || type === 'sample:load')) change(study, target);
     if (type === 'sample:load') {
       setTab('canvas');
       return;
@@ -1160,6 +1173,21 @@ export function useWorkspace() {
       setTab('canvas');
       return;
     }
+    function applyBridgeEdit(list: c.GateNode[], node?: c.GateNode, base = study) {
+      const prior = trees();
+      const lists = prior.slice();
+      lists[target] = list;
+      if (!write(lists, false, base, target)) throw Error(transferRefusal);
+      nudgeSession.current = null;
+      remember(prior);
+      if (target !== index) change(study, target);
+      setFocus({
+        index: target,
+        gateId: node?.id ?? 'root',
+        view: viewFor(base.samples[target].data, node),
+      });
+      setTab('canvas');
+    }
     if (type === 'gate:remove') {
       const removeIds = new Set<string>(
         Array.isArray(p.gateIds)
@@ -1182,13 +1210,7 @@ export function useWorkspace() {
           }
         } while (removeIds.size !== size);
         const remaining = gates.filter((g) => !removeIds.has(g.id));
-        const lists = trees();
-        lists[target] = remaining;
-        remember(trees());
-        write(lists, false, study, target);
-        const nextNode = remaining.find((g) => g.id === gateId);
-        setFocus({ index: target, gateId: nextNode?.id ?? 'root', view: viewFor(data, nextNode) });
-        setTab('canvas');
+        applyBridgeEdit(remaining, remaining.find((g) => g.id === gateId));
       }
       return;
     }
@@ -1216,8 +1238,9 @@ export function useWorkspace() {
     }
     const ds = base.samples[target].data;
     await run('validate', ds, merged, base.workspace.transforms);
-    if (getState().study !== study) throw Error('Workspace changed during bridge update. Retry.');
+    checkBridgeWorkspace();
     if (type === 'gate:propose') {
+      if (target !== index) change(study, target);
       setProposal({
         proposals: list.map((gate, i) => ({
           gate,
@@ -1230,13 +1253,8 @@ export function useWorkspace() {
       });
       setDialog('ai');
     } else {
-      const lists = trees();
-      lists[target] = merged;
-      remember(trees());
-      write(lists, false, base, target);
       const node = list[0] ?? merged.find((g) => g.id === gateId);
-      setFocus({ index: target, gateId: node?.id ?? 'root', view: viewFor(ds, node) });
-      setTab('canvas');
+      applyBridgeEdit(merged, node, base);
     }
   }
   const handler = useRef(remote);
