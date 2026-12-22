@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'apps/web/**'
+      - 'docs/**'
       - 'packages/cyto-core/**'
       - 'packages/cyto-data/**'
       - '.github/workflows/pages.yml'
@@ -38,6 +39,9 @@ jobs:
 
       - name: Build FlowCyto Web Studio and Download Portal
         run: npm run build -w @flowcyto/cyto-data -w @flowcyto/cyto-core -w @flowcyto/web
+
+      - name: Build FlowCyto Guidebook (VitePress Docs)
+        run: npm run docs:build
 
       - name: Inject Cloudflare Web Analytics (GitHub Pages only)
         if: ${{ vars.CF_WEB_ANALYTICS_TOKEN != '' }}

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">FlowCyto</title>
+  <desc id="desc">A focused stream of cells opens into blue, teal, amber and coral density contours inside a polygon gate.</desc>
+  <defs>
+    <linearGradient id="pearl" x2="0.38" y2="1">
+      <stop stop-color="#FAFCFF"/>
+      <stop offset="1" stop-color="#EFF4FA"/>
+    </linearGradient>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="96" y1="416" x2="281" y2="231">
+      <stop stop-color="#0284C7"/>
+      <stop offset=".64" stop-color="#0D9488"/>
+      <stop offset=".74" stop-color="#D97706"/>
+      <stop offset="1" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="stream" gradientUnits="userSpaceOnUse" x1="134" y1="362" x2="370" y2="126">
+      <stop stop-color="#0267B1"/>
+      <stop offset=".58" stop-color="#0284C7"/>
+      <stop offset="1" stop-color="#15ADC2"/>
+    </linearGradient>
+    <linearGradient id="band" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#0476AF"/>
+      <stop offset=".65" stop-color="#0D9488"/>
+      <stop offset="1" stop-color="#16B8A1"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#F7B225"/>
+      <stop offset=".67" stop-color="#D97706"/>
+      <stop offset="1" stop-color="#FB8252"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#pearl)" stroke="#D7E2EE" stroke-width="3" d="M182 9H330C402 9 436 16 466 46S503 110 503 182V330C503 402 496 436 466 466S402 503 330 503H182C110 503 76 496 46 466S9 402 9 330V182C9 110 16 76 46 46S110 9 182 9Z"/>
+  <g stroke="#365678" stroke-linejoin="round" stroke-linecap="round" fill="none">
+    <path stroke-width="5" d="M143 232 218 92 368 62 452 147 408 303 267 365 244 343M171 262 143 232"/>
+    <path stroke-width="3" d="m165 191-8-4m31-39-9-5m88-61-2-10m53 0-2-10m121 137 10 3m-24 49 10 3m-70 69 4 9m-51 12 4 9"/>
+    <path stroke-width="4.5" fill="#FAFCFF" d="M136 225h14v14h-14zM211 85h14v14h-14zM361 55h14v14h-14zM445 140h14v14h-14zM401 296h14v14h-14zM260 358h14v14h-14z"/>
+  </g>
+  <path fill="url(#stream)" d="M59 286C126 293 155 279 179 223C208 153 263 100 328 100C379 100 413 135 413 184C413 248 356 304 291 326C236 345 220 386 226 453L195 429C194 364 221 326 278 306C345 282 389 233 389 184C389 147 366 125 328 125C279 125 230 169 205 231C181 291 141 316 82 316Z"/>
+  <path fill="url(#band)" d="M196 279C211 213 266 137 327 137C358 137 377 156 377 184C377 235 317 278 255 299C206 316 189 310 196 279Z"/>
+  <path fill="#F6F9FD" d="M222 262C231 216 277 155 324 155C346 155 358 167 358 188C358 230 295 273 237 282Q218 284 222 262Z"/>
+  <path fill="url(#amber)" d="M232 258C237 220 283 166 323 166C338 166 347 175 347 189C347 227 287 263 243 269Q230 271 232 258Z"/>
+  <path fill="#FFFAF0" d="M256 241C261 216 294 183 316 183C326 183 330 189 330 197C330 218 294 245 267 250Q254 252 256 241Z"/>
+  <path fill="#E11D48" d="M265 237C270 217 299 191 314 191C335 191 308 232 271 242Q263 243 265 237Z"/>
+  <g fill="url(#spectrum)">
+    <circle cx="83" cy="423" r="10"/><circle cx="119" cy="384" r="18"/>
+    <circle cx="151" cy="349" r="13"/><circle cx="177" cy="325" r="8"/>
+    <circle cx="101" cy="345" r="7"/><circle cx="157" cy="397" r="6"/>
+    <circle cx="64" cy="373" r="6"/><circle cx="131" cy="445" r="5"/>
+    <circle cx="119" cy="238" r="6"/><circle cx="97" cy="261" r="9"/><circle cx="76" cy="231" r="5"/>
+    <circle cx="140" cy="175" r="7"/><circle cx="101" cy="207" r="4"/><circle cx="155" cy="138" r="5"/>
+    <circle cx="279" cy="403" r="9"/><circle cx="305" cy="417" r="5"/><circle cx="336" cy="380" r="7"/>
+    <circle cx="363" cy="371" r="4"/><circle cx="386" cy="351" r="6"/>
+  </g>
+</svg>

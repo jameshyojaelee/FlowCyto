@@ -26,13 +26,17 @@
     "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
     "test:e2e": "playwright test",
     "dev:web": "npm run dev -w @flowcyto/web",
-    "dev:mcp": "npm run start -w @flowcyto/mcp-server"
+    "dev:mcp": "npm run start -w @flowcyto/mcp-server",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
   },
   "devDependencies": {
     "@playwright/test": "^1.52.0",
     "@types/node": "^22.15.3",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
+    "vitepress": "^1.6.4",
     "vitest": "^3.1.2"
   },
   "engines": {

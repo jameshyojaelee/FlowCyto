@@ -11,7 +11,7 @@
   </p>
 
   <p>
-    <sub>Direct download: <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux"><strong>Linux (.deb / .AppImage)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">All releases</a></sub>
+    <sub>Direct download: <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg"><strong>Mac (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://jameshyojaelee.github.io/FlowCyto/download/#linux"><strong>Linux (.deb / .AppImage)</strong></a> · <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">All releases</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/docs/"><strong>Guidebook &amp; Docs</strong></a></sub>
   </p>
 
   <p>
@@ -27,9 +27,11 @@
 ## Workflow & Reproducibility Walkthrough
 
 <div align="center">
-  <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Workflow & Reproducibility Walkthrough — Local Numeric-$FIL Import, Custom Sample Names, Deterministic Logicle Gating, and 0-Event-Drift CLI/MCP Verification" width="100%" />
+  <a href="https://openscienceinfra.com/flowcyto/demos">
+    <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto Workflow Walkthrough — Interactive Multi-Gate Drag, Deterministic UMAP & FlowSOM, Light/Dark Graphite Studio, and AI Agent Hub & Panel Diagnostics" width="100%" />
+  </a>
   <br/>
-  <sub><strong>43 s Walkthrough</strong> — Dropping numeric-<code>$FIL</code> local <code>.fcs</code> files → customizing sample names → applying compensation &amp; deterministic gates → live <code>flowcyto verify</code> &amp; <code>flowcyto-mcp</code> 0-event-drift audit (GUI = CLI = MCP)</sub>
+  <sub><strong>28 s Walkthrough</strong> — Interactive multi-gate drag → deterministic UMAP &amp; FlowSOM → Light &amp; Dark Graphite modes → AI Agent Hub &amp; panel diagnostics · <a href="https://openscienceinfra.com/flowcyto/demos"><strong>Watch in 1440p HD (with pause &amp; scrubber)</strong></a> · <a href="https://openscienceinfra.com/flowcyto"><strong>Website</strong></a> · Part of <a href="https://openscienceinfra.com"><strong>Open Science Infra</strong></a></sub>
 </div>
 
 <table>
