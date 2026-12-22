@@ -1059,6 +1059,48 @@ function dim(
     throw Error('Subsamples differ.');
   return { embedding, clusters };
 }
+export type CohortDimSample = Omit<c.CohortSampleInput, 'dataset'> & { data: Data };
+export type CohortDimRequest = Pick<
+  c.RunCohortHighDimOptions,
+  | 'channels'
+  | 'eventsPerSample'
+  | 'mode'
+  | 'embeddingMethod'
+  | 'clusterMethod'
+  | 'metaClusters'
+  | 'seed'
+  | 'transforms'
+> & {
+  samples: CohortDimSample[];
+  /** Give both conditions to test for differences; omit them to skip the statistics. */
+  baselineCondition?: string;
+  treatmentCondition?: string;
+  paired?: boolean;
+};
+function cohortDim(request: CohortDimRequest) {
+  const { samples, baselineCondition, treatmentCondition, paired, ...options } = request;
+  const { channels, eventsPerSample } = options;
+  if (channels && channels.length < 2) throw Error('Choose at least two markers.');
+  if (
+    eventsPerSample !== undefined &&
+    (!Number.isInteger(eventsPerSample) || eventsPerSample < 20 || eventsPerSample > 10000)
+  )
+    throw Error('Choose 20 to 10,000 events per sample.');
+  const result = c.runCohortHighDim(
+    samples.map(({ data, ...sample }) => ({ ...sample, dataset: data })),
+    options,
+  );
+  if (!baselineCondition || !treatmentCondition) return { result };
+  const differential = c.computeClusterDifferentialStats(result, {
+    baselineCondition,
+    treatmentCondition,
+    paired,
+  });
+  const { differentialAbundance, differentialState } = differential;
+  return { result: { ...result, differentialAbundance, differentialState }, differential };
+}
+const projectCodebook = (ds: Data, codebook: c.FlowSomCodebook, mask?: Uint8Array | null) =>
+  c.assignEventsToFlowSomCodebook(ds, codebook, { mask });
 function repl(study: Study, index: number, cmd: string, exclude = false) {
   const [tool, ...args] = cmd.trim().split(/\s+/);
   if (tool === 'help')
@@ -1316,6 +1358,8 @@ export const jobs = {
   fmoCheck,
   stats,
   dim,
+  cohortDim,
+  projectCodebook,
   correct,
   migrate,
   propose,

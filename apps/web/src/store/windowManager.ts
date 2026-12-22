@@ -1,5 +1,6 @@
 import type { ColormapName, GateNode } from '@flowcyto/cyto-core';
 import { run } from './compute';
+import { isOsiMobileHost } from './desktop';
 import type { Fixture, Sample, Study, View } from './model';
 
 interface Tauri {
@@ -101,7 +102,9 @@ function save(payload: Snapshot) {
 }
 function broadcast(payload: WindowMessage) {
   channel?.postMessage(payload);
-  native?.core.invoke('sync_window_state', { payload }).catch(console.error);
+  if (!isOsiMobileHost()) {
+    native?.core.invoke('sync_window_state', { payload }).catch(console.error);
+  }
 }
 
 // Raw event columns stay out of storage, native JSON messages and the drag path.

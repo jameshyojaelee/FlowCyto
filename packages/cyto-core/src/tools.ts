@@ -1,11 +1,18 @@
 import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
 import { z } from 'zod';
-import { analyzeStudy, compareSamples, diagnosePanel } from './agentic.js';
+import { analyzeStudy, classifySampleRole, compareSamples, diagnosePanel } from './agentic.js';
 import {
   analyzeCellCycle,
   analyzeMultiplexBeads,
   analyzeProliferation,
 } from './assays.js';
+import { applyCytoNorm, fitCytoNormModel, type CytoNormModel } from './batch-norm.js';
+import {
+  computeClusterDifferentialStats,
+  runCohortHighDim,
+  type FlowSomCodebook,
+} from './cohort-dimred.js';
+import { runCohortStatisticalSuite, type SampleMetadataRow } from './cohort-stats.js';
 import { listAcsFcsKeys, parseAcs, writeAcs } from './codecs/acs.js';
 import {
   exportEventsCsv,
@@ -44,6 +51,7 @@ import {
   unmixSpectral,
 } from './compensation.js';
 import {
+  defaultFeatureChannelIndices,
   runFlowSom,
   runLeidenClustering,
   runPca,
@@ -54,6 +62,7 @@ import {
   checkFmoBoundary,
   evaluateGateDag,
   proposeGatingStrategy,
+  resolveChannelIndex,
 } from './gating.js';
 import { runTimeSeriesQc } from './qc.js';
 import { computePopulationStats } from './stats.js';
@@ -63,7 +72,9 @@ import type {
   FcsDataset,
   FlowCytoWorkspace,
   GateNode,
+  ProvenanceEntry,
   SpectralUnmixingModel,
+  TransformSpec,
 } from './types.js';
 
 export type CytoToolName =
@@ -87,7 +98,10 @@ export type CytoToolName =
   | 'compare_samples'
   | 'diagnose_panel'
   | 'notion_export'
-  | 'verify_reproducibility';
+  | 'verify_reproducibility'
+  | 'cohort_highdim'
+  | 'batch_normalize'
+  | 'cohort_stats';
 
 export interface CytoToolContext {
   /** Active datasets keyed by sample name or sample id */
@@ -98,6 +112,8 @@ export interface CytoToolContext {
   workspace: FlowCytoWorkspace;
   /** Optional raw file contents for migrate/diff operations */
   textFiles?: Map<string, string>;
+  /** Recorded in workspace provenance (default 'ai') */
+  actor?: ProvenanceEntry['actor'];
 }
 
 export interface CytoToolDefinition<TInput = unknown, TOutput = unknown> {
@@ -145,11 +161,290 @@ function recordProvenance(
   ctx.workspace.provenance.push({
     timestamp: now,
     tool,
-    actor: 'ai',
+    actor: ctx.actor ?? 'ai',
     summary,
     params,
   });
 }
+
+/** Model ID stamped by batch_normalize; survives FCS export */
+const NORMALIZED_KEYWORD = 'FLOWCYTO_BATCH_NORMALIZED';
+/** Sample ID the normalized copy was derived from */
+const NORMALIZED_FROM_KEYWORD = 'FLOWCYTO_NORMALIZED_FROM';
+/**
+ * Heuristic warning level for clusterAbundanceCv (same as the web pipeline bar). The largest possible
+ * value is sqrt(number of batches), i.e. 1.41 for two batches.
+ */
+const CLUSTER_ABUNDANCE_CV_WARN = 0.5;
+const DEFAULT_BATCH_NORM_CLUSTERS = 5;
+/** A median over fewer gated events than this is too noisy to enter an MFI test */
+const DEFAULT_MIN_MFI_EVENTS = 5;
+
+export interface CohortDatasetEntry {
+  id: string;
+  dataset: FcsDataset;
+  rootMask?: Uint8Array | null;
+}
+
+/** Like getDataset, but returns the context key and refuses ambiguous sample names. */
+function resolveCohortEntry(ctx: CytoToolContext, ref: string): CohortDatasetEntry {
+  const direct = ctx.datasets.get(ref);
+  if (direct) return { id: ref, dataset: direct };
+  const matches = [...ctx.datasets].filter(([, ds]) => ds.sampleName === ref);
+  if (matches.length === 1) return { id: matches[0][0], dataset: matches[0][1] };
+  if (matches.length > 1) {
+    throw new Error(
+      `Sample name "${ref}" matches several datasets (${matches.map(([k]) => k).join(', ')}); pass a sample ID`,
+    );
+  }
+  throw new Error(`Dataset "${ref}" not found (loaded: ${[...ctx.datasets.keys()].join(', ') || 'none'})`);
+}
+
+/** Requested samples, or every loaded dataset except normalized copies whose source is also loaded. */
+function selectCohortEntries(
+  ctx: CytoToolContext,
+  sampleIds: string[] | undefined,
+  warnings: string[],
+): CohortDatasetEntry[] {
+  let entries: CohortDatasetEntry[];
+  if (sampleIds) {
+    entries = sampleIds.map((id) => resolveCohortEntry(ctx, id));
+    const ids = entries.map((e) => e.id);
+    const repeated = ids.filter((id, i) => ids.indexOf(id) !== i);
+    if (repeated.length > 0) throw new Error(`Sample(s) listed more than once: ${repeated.join(', ')}`);
+  } else {
+    const isCopy = ([id, ds]: [string, FcsDataset]): boolean => {
+      const source = ds.keywords[NORMALIZED_FROM_KEYWORD];
+      return source !== undefined && source !== id && ctx.datasets.has(source);
+    };
+    const copies = [...ctx.datasets].filter(isCopy).map(([id]) => id);
+    if (copies.length > 0) {
+      warnings.push(
+        `Used the original samples, not their batch-normalized copies; pass sampleIds to analyze: ${copies.join(', ')}.`,
+      );
+    }
+    entries = [...ctx.datasets]
+      .filter((entry) => !isCopy(entry))
+      .map(([id, dataset]) => ({ id, dataset }));
+    const controls = entries.filter((e) => classifySampleRole(e.dataset) !== 'sample');
+    if (controls.length > 0) {
+      warnings.push(
+        `All loaded datasets were used, including apparent controls (${controls.map((e) => e.id).join(', ')}); pass sampleIds to exclude them.`,
+      );
+    }
+  }
+  if (entries.length === 0) throw new Error('No dataset loaded in FlowCyto context');
+  // Originals can be missing (e.g. evicted from the MCP cache), leaving their normalized copies in the pool
+  if (new Set(entries.map((e) => e.dataset.keywords[NORMALIZED_KEYWORD])).size > 1) {
+    const normalized = entries.filter((e) => e.dataset.keywords[NORMALIZED_KEYWORD]).map((e) => e.id);
+    const message = `Samples do not share one batch-normalization state (normalized: ${normalized.join(', ')})`;
+    if (!sampleIds) throw new Error(`${message}; pass sampleIds to choose a consistent set`);
+    warnings.push(`${message}; their intensities are not comparable.`);
+  }
+  warnUncompensated(entries, warnings);
+  return entries;
+}
+
+function warnUncompensated(entries: readonly CohortDatasetEntry[], warnings: string[]): void {
+  const raw = entries.filter(
+    ({ dataset }) =>
+      dataset.spillover && dataset.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() !== 'true',
+  );
+  if (raw.length > 0) {
+    warnings.push(
+      `Sample(s) carry a spillover matrix that has not been applied; compensate first: ${raw.map((e) => e.id).join(', ')}.`,
+    );
+  }
+}
+
+/**
+ * Metadata row for a dataset: by sample ID, then by the ID a normalized copy came from, then by an
+ * unambiguous sample name. Undefined when nothing matches exactly one row.
+ */
+export function findSampleMetadata(
+  rows: readonly SampleMetadataRow[],
+  id: string,
+  dataset: FcsDataset,
+): SampleMetadataRow | undefined {
+  const source = dataset.keywords[NORMALIZED_FROM_KEYWORD];
+  const byId =
+    rows.find((r) => r.sampleId === id) ??
+    (source === undefined ? undefined : rows.find((r) => r.sampleId === source));
+  if (byId) return byId;
+  const names = new Set([id, source, dataset.sampleName]);
+  const byName = rows.filter((r) => names.has(r.sampleName) || names.has(r.sampleId));
+  return byName.length === 1 ? byName[0] : undefined;
+}
+
+function matchCohortMetadata(
+  entries: readonly CohortDatasetEntry[],
+  rows: readonly SampleMetadataRow[],
+): Array<SampleMetadataRow | undefined> {
+  return entries.map((e) => findSampleMetadata(rows, e.id, e.dataset));
+}
+
+/** Two datasets sharing one metadata row are copies of one acquisition, not independent replicates. */
+function assertIndependentSamples(
+  entries: readonly CohortDatasetEntry[],
+  rows: ReadonlyArray<SampleMetadataRow | undefined>,
+): void {
+  rows.forEach((row, i) => {
+    const first = rows.indexOf(row);
+    if (row && first !== i) {
+      throw new Error(
+        `"${entries[first].id}" and "${entries[i].id}" both match the metadata of "${row.sampleId}"; ` +
+          'include only one copy of each sample, or give each its own metadata row',
+      );
+    }
+  });
+}
+
+type InlineMetadataRow = Omit<SampleMetadataRow, 'sampleName'> & { sampleName?: string };
+
+function cohortMetadata(
+  ctx: CytoToolContext,
+  inline: InlineMetadataRow[] | undefined,
+): SampleMetadataRow[] {
+  if (!inline) return ctx.workspace.sampleMetadata ?? [];
+  return inline.map((r) => ({ ...r, sampleName: r.sampleName ?? r.sampleId }));
+}
+
+/** Content-derived ID: identical models share one, so re-running an analysis does not add duplicates. */
+function contentId(prefix: string, value: FlowSomCodebook | CytoNormModel): string {
+  const text = JSON.stringify(value);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return `${prefix}_${(h >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export interface CohortFeature {
+  /** Unique label, the `feature` of the matching statistics row */
+  feature: string;
+  gateId: string;
+  gateName: string;
+  channel?: string;
+  valuesBySample: Record<string, number>;
+}
+
+/**
+ * One value per sample for each gated population: its frequency, or one MFI per channel. Gates that
+ * cannot be evaluated in every sample are skipped; undefined values (empty parent, too few events for
+ * an MFI) are left out rather than reported as 0.
+ */
+export function buildCohortFeatureMatrix(
+  entries: readonly CohortDatasetEntry[],
+  gates: readonly GateNode[],
+  options: {
+    metric?: 'pctParent' | 'pctTotal' | 'mfi';
+    mfiStatistic?: 'median' | 'mean';
+    channels?: string[];
+    gateIds?: string[];
+    transforms?: Record<string, TransformSpec>;
+    minMfiEvents?: number;
+  } = {},
+): { features: CohortFeature[]; warnings: string[] } {
+  const metric = options.metric ?? 'pctParent';
+  const mfiStatistic = options.mfiStatistic ?? 'median';
+  const minMfiEvents = options.minMfiEvents ?? DEFAULT_MIN_MFI_EVENTS;
+  const warnings: string[] = [];
+  if (gates.length === 0) throw new Error('Cohort statistics need at least one gate in the workspace');
+  const unknown = (options.gateIds ?? []).filter((id) => !gates.some((g) => g.id === id));
+  if (unknown.length > 0) throw new Error(`Gate(s) not found in workspace: ${unknown.join(', ')}`);
+
+  const usable = new Set<string>();
+  for (let before = -1; before !== usable.size; ) {
+    before = usable.size;
+    for (const g of gates) {
+      if (g.parentId && g.parentId !== 'root' && !usable.has(g.parentId)) continue;
+      const channels = g.type === 'boolean' ? [] : g.type === 'range' ? [g.xChannel] : [g.xChannel, g.yChannel];
+      if (g.type === 'boolean' && !g.refs.every((r) => usable.has(r))) continue;
+      if (channels.every((ch) => entries.every((e) => resolveChannelIndex(e.dataset, ch) >= 0))) {
+        usable.add(g.id);
+      }
+    }
+  }
+  const evaluated = gates.filter((g) => usable.has(g.id));
+  const reported = evaluated.filter((g) => !options.gateIds || options.gateIds.includes(g.id));
+  const skipped = gates.filter(
+    (g) => !usable.has(g.id) && (!options.gateIds || options.gateIds.includes(g.id)),
+  );
+  if (skipped.length > 0) {
+    warnings.push(
+      `Skipped gate(s) whose channels or parent are missing in some samples: ${skipped.map((g) => g.id).join(', ')}.`,
+    );
+  }
+  if (reported.length === 0) throw new Error('No requested gate can be evaluated in every sample');
+
+  const channelQueries =
+    metric !== 'mfi'
+      ? []
+      : (options.channels ??
+        defaultFeatureChannelIndices(entries[0].dataset).map((i) => entries[0].dataset.channels[i].name));
+  // Column names per sample, since one marker can sit on different detectors
+  const channelNames = entries.map(({ id, dataset }) =>
+    channelQueries.map((query) => {
+      const idx = resolveChannelIndex(dataset, query);
+      if (idx < 0) throw new Error(`Channel "${query}" not found in sample "${id}"`);
+      return dataset.channels[idx].name;
+    }),
+  );
+
+  const nameCount = (name: string): number => reported.filter((g) => g.name === name).length;
+  const features: CohortFeature[] = reported.flatMap((g) => {
+    const label = nameCount(g.name) > 1 ? `${g.name} (${g.id})` : g.name;
+    const base = { gateId: g.id, gateName: g.name };
+    return metric !== 'mfi'
+      ? [{ ...base, feature: label, valuesBySample: {} }]
+      : channelQueries.map((channel) => ({
+          ...base,
+          feature: `${label} | ${channel}`,
+          channel,
+          valuesBySample: {},
+        }));
+  });
+
+  let missing = 0;
+  entries.forEach(({ id, dataset, rootMask }, s) => {
+    const stats = new Map(
+      computePopulationStats(dataset, evaluated, {
+        channels: channelNames[s],
+        transforms: options.transforms,
+        rootMask,
+        includeRoot: false,
+      }).map((row) => [row.gateId, row]),
+    );
+    for (const f of features) {
+      const row = stats.get(f.gateId);
+      let value = Number.NaN;
+      if (row && metric === 'pctParent' && row.parentCount > 0) value = row.pctParent;
+      else if (row && metric === 'pctTotal' && row.totalCount > 0) value = row.pctTotal;
+      else if (row && metric === 'mfi' && row.count >= minMfiEvents) {
+        value = row.channels[channelNames[s][channelQueries.indexOf(f.channel!)]][mfiStatistic];
+      }
+      if (Number.isFinite(value)) f.valuesBySample[id] = value;
+      else missing++;
+    }
+  });
+  if (missing > 0) {
+    warnings.push(
+      `${missing} population value(s) were undefined (${metric === 'mfi' ? `fewer than ${minMfiEvents} events` : 'empty parent'}) and left out.`,
+    );
+  }
+  return { features, warnings };
+}
+
+const SampleMetadataInputSchema = z
+  .object({
+    sampleId: z.string().min(1),
+    sampleName: z.string().min(1).optional(),
+    condition: z.string().min(1),
+    donor: z.string().min(1).optional(),
+    timepoint: z.string().optional(),
+    batch: z.string().min(1).optional(),
+    well: z.string().optional(),
+    replicate: z.number().finite().optional(),
+  })
+  .strict();
 
 export const TOOL_SCHEMAS = {
   inspect: z.object({
@@ -316,6 +611,65 @@ export const TOOL_SCHEMAS = {
     repeats: z.number().int().min(2).max(10).optional(),
     excludeQc: z.boolean().optional(),
   }),
+  cohort_highdim: z
+    .object({
+      sampleIds: z.array(z.string().min(1)).min(1).optional(),
+      metadata: z.array(SampleMetadataInputSchema).min(1).optional(),
+      channels: z.array(z.string().min(1)).min(1).optional(),
+      gateId: z.string().min(1).optional(),
+      eventsPerSample: z.number().int().min(20).max(50000).optional(),
+      maxTotalEvents: z.number().int().min(20).max(500000).optional(),
+      samplingMode: z.enum(['equal', 'proportional']).optional(),
+      embeddingMethod: z.enum(['umap', 'pca']).optional(),
+      clusterMethod: z.enum(['flowsom', 'leiden']).optional(),
+      metaClusters: z.number().int().min(2).max(50).optional(),
+      gridSize: z.number().int().min(2).max(30).optional(),
+      nNeighbors: z.number().int().min(2).max(200).optional(),
+      nEpochs: z.number().int().min(1).max(2000).optional(),
+      minDist: z.number().min(0).max(1).optional(),
+      resolution: z.number().positive().optional(),
+      seed: z.number().int().optional(),
+      saveCodebook: z.boolean().optional(),
+      codebookId: z.string().min(1).optional(),
+      codebookName: z.string().min(1).optional(),
+      baselineCondition: z.string().min(1).optional(),
+      treatmentCondition: z.string().min(1).optional(),
+      paired: z.boolean().optional(),
+      minCellsPerSample: z.number().int().min(1).optional(),
+      includeEventData: z.boolean().optional(),
+    })
+    .strict(),
+  batch_normalize: z
+    .object({
+      anchorBatchMap: z.record(z.string().min(1), z.string().min(1)),
+      channels: z.array(z.string().min(1)).min(1).optional(),
+      numClusters: z.number().int().min(1).max(100).optional(),
+      quantiles: z.array(z.number().min(0).max(1)).min(2).optional(),
+      maxAnchorEventsPerBatch: z.number().int().min(50).max(500000).optional(),
+      seed: z.number().int().optional(),
+      modelId: z.string().min(1).optional(),
+      modelName: z.string().min(1).optional(),
+      sampleIds: z.array(z.string().min(1)).min(1).optional(),
+      sampleBatchMap: z.record(z.string().min(1), z.string().min(1)).optional(),
+      inPlace: z.boolean().optional(),
+    })
+    .strict(),
+  cohort_stats: z
+    .object({
+      design: z.enum(['two-group-unpaired', 'two-group-paired', 'multi-group-anova', 'multi-group-kruskal']),
+      sampleIds: z.array(z.string().min(1)).min(1).optional(),
+      metadata: z.array(SampleMetadataInputSchema).min(1).optional(),
+      gateIds: z.array(z.string().min(1)).min(1).optional(),
+      metric: z.enum(['pctParent', 'pctTotal', 'mfi']).optional(),
+      channels: z.array(z.string().min(1)).min(1).optional(),
+      mfiStatistic: z.enum(['median', 'mean']).optional(),
+      baselineCondition: z.string().min(1).optional(),
+      treatmentCondition: z.string().min(1).optional(),
+      nonParametric: z.boolean().optional(),
+      postHoc: z.enum(['tukey', 'dunnett']).optional(),
+      alpha: z.number().gt(0).lt(1).optional(),
+    })
+    .strict(),
 } as const;
 
 export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
@@ -1279,6 +1633,343 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         repeats: input.repeats,
         rootMask,
       });
+    },
+  },
+
+  cohort_highdim: {
+    name: 'cohort_highdim',
+    description:
+      'Joint multi-sample embedding (UMAP/PCA) and clustering (FlowSOM/Leiden) on concatenated samples, with an optional reusable FlowSOM codebook and donor-level differential abundance/state between two conditions.',
+    inputSchema: TOOL_SCHEMAS.cohort_highdim,
+    execute(input: z.infer<typeof TOOL_SCHEMAS.cohort_highdim>, ctx) {
+      const { baselineCondition, treatmentCondition, gateId } = input;
+      if ((baselineCondition === undefined) !== (treatmentCondition === undefined)) {
+        throw new Error('Differential analysis needs both baselineCondition and treatmentCondition');
+      }
+      if (input.paired && baselineCondition === undefined) {
+        throw new Error('paired applies only with baselineCondition and treatmentCondition');
+      }
+      if (input.saveCodebook && input.clusterMethod === 'leiden') {
+        throw new Error('saveCodebook requires clusterMethod "flowsom"; Leiden has no reusable codebook');
+      }
+      if (gateId && !ctx.workspace.gates.some((g) => g.id === gateId)) {
+        throw new Error(`Gate "${gateId}" not found in workspace`);
+      }
+
+      const warnings: string[] = [];
+      const entries = selectCohortEntries(ctx, input.sampleIds, warnings);
+      const rows = matchCohortMetadata(entries, cohortMetadata(ctx, input.metadata));
+      if (baselineCondition !== undefined) assertIndependentSamples(entries, rows);
+
+      const { transforms } = ctx.workspace;
+      const result = runCohortHighDim(
+        entries.map(({ id, dataset }, i) => ({
+          sampleId: id,
+          sampleName: dataset.sampleName,
+          dataset,
+          mask: gateId
+            ? evaluateGateDag(dataset, ctx.workspace.gates, { transforms }).masks.get(gateId)
+            : null,
+          condition: rows[i]?.condition || undefined,
+          donor: rows[i]?.donor || undefined,
+          batch: rows[i]?.batch || undefined,
+        })),
+        {
+          channels: input.channels,
+          eventsPerSample: input.eventsPerSample,
+          maxTotalEvents: input.maxTotalEvents,
+          mode: input.samplingMode,
+          embeddingMethod: input.embeddingMethod,
+          clusterMethod: input.clusterMethod,
+          metaClusters: input.metaClusters,
+          gridSize: input.gridSize,
+          nNeighbors: input.nNeighbors,
+          nEpochs: input.nEpochs,
+          minDist: input.minDist,
+          resolution: input.resolution,
+          seed: input.seed,
+          transforms,
+        },
+      );
+      warnings.push(...result.concat.warnings);
+      const differential =
+        baselineCondition !== undefined && treatmentCondition !== undefined
+          ? computeClusterDifferentialStats(result, {
+              baselineCondition,
+              treatmentCondition,
+              paired: input.paired,
+              minCellsPerSample: input.minCellsPerSample,
+            })
+          : undefined;
+      if (differential) warnings.push(...differential.warnings);
+
+      const { concat, codebook } = result;
+      let codebookId: string | undefined;
+      if (input.saveCodebook && codebook) {
+        codebookId = input.codebookId ?? contentId('flowsom', codebook);
+        const id = codebookId;
+        const name =
+          input.codebookName ?? `FlowSOM ${codebook.metaClusterCount} clusters, ${entries.length} samples`;
+        ctx.workspace.flowSomCodebooks = [
+          ...(ctx.workspace.flowSomCodebooks ?? []).filter((c) => c.id !== id),
+          { id, name, codebook },
+        ];
+        recordProvenance(ctx, 'cohort_highdim', `Saved FlowSOM codebook "${name}" (${id})`, {
+          codebookId: id,
+          sampleIds: entries.map((e) => e.id),
+          channels: concat.channels,
+          totalEvents: concat.totalEvents,
+          seed: result.seed,
+          ...(gateId ? { gateId } : {}),
+        });
+      }
+
+      return {
+        totalEvents: concat.totalEvents,
+        channels: concat.channels,
+        embeddingMethod: result.embeddingMethod,
+        explainedVarianceRatio: result.explainedVarianceRatio,
+        clusterMethod: result.clusterMethod,
+        clusterCount: result.clusterCount,
+        clusterLabels: result.clusterLabels,
+        clusterSizes: result.clusterSizes,
+        heatmapMedians: result.heatmapMedians,
+        heatmapZScores: result.heatmapZScores,
+        sampleSummaries: concat.sampleSummaries.map((s, i) => ({
+          ...s,
+          clusterCounts: result.sampleClusterCounts[i],
+          clusterPct: result.sampleClusterPct[i],
+        })),
+        conditionSummary: result.conditionSummary,
+        codebookSaved: codebookId !== undefined,
+        codebookId,
+        differentialTest: differential?.test,
+        differentialAbundance: differential?.differentialAbundance ?? [],
+        differentialState: differential?.differentialState ?? [],
+        seed: result.seed,
+        warnings,
+        ...(input.includeEventData
+          ? {
+              eventData: {
+                sampleIds: entries.map((e) => e.id),
+                sampleIndices: Array.from(concat.sampleIndices),
+                eventIndices: Array.from(concat.eventIndices),
+                embedding: result.embedding.map((dim) => Array.from(dim)),
+                clusterIds: Array.from(result.clusterIds),
+              },
+            }
+          : {}),
+      };
+    },
+  },
+
+  batch_normalize: {
+    name: 'batch_normalize',
+    description:
+      'Fit a CytoNorm batch-correction model from one anchor (bridge) control per batch, save it to the workspace, and optionally normalize samples into "<sampleId>_norm" copies or in place. Reports anchor Wasserstein (EMD) distance before and after.',
+    inputSchema: TOOL_SCHEMAS.batch_normalize,
+    execute(input: z.infer<typeof TOOL_SCHEMAS.batch_normalize>, ctx) {
+      const warnings: string[] = [];
+      const anchors = Object.entries(input.anchorBatchMap).map(([batchId, ref]) => ({
+        batchId,
+        ...resolveCohortEntry(ctx, ref),
+      }));
+      const batchOfAnchor = new Map(anchors.map((a) => [a.id, a.batchId]));
+      if (batchOfAnchor.size < anchors.length) {
+        throw new Error('Each batch needs its own anchor sample; the same dataset is mapped to several batches');
+      }
+      if (anchors.length < 2) throw new Error('Batch normalization needs anchors from at least 2 batches');
+
+      const explicitBatch = new Map(
+        Object.entries(input.sampleBatchMap ?? {}).map(([ref, batchId]) => [
+          resolveCohortEntry(ctx, ref).id,
+          batchId,
+        ]),
+      );
+      const targetIds =
+        input.sampleIds?.map((ref) => resolveCohortEntry(ctx, ref).id) ?? [...explicitBatch.keys()];
+      const metadata = ctx.workspace.sampleMetadata ?? [];
+      const targets = [...new Set(targetIds)].map((id) => {
+        const dataset = ctx.datasets.get(id)!;
+        const anchorBatch = batchOfAnchor.get(id);
+        const batchId =
+          explicitBatch.get(id) ?? anchorBatch ?? findSampleMetadata(metadata, id, dataset)?.batch;
+        if (!batchId) {
+          throw new Error(`No batch known for sample "${id}"; set sampleBatchMap or its metadata batch`);
+        }
+        if (anchorBatch !== undefined && anchorBatch !== batchId) {
+          throw new Error(`"${id}" is the anchor of batch "${anchorBatch}" but is assigned to "${batchId}"`);
+        }
+        return { id, dataset, batchId };
+      });
+      const involved = new Map([...anchors, ...targets].map((e) => [e.id, e]));
+      const done = [...involved.values()].filter((e) => e.dataset.keywords[NORMALIZED_KEYWORD]);
+      if (done.length > 0) {
+        throw new Error(`Already batch-normalized: ${done.map((e) => e.id).join(', ')}; use the original samples`);
+      }
+      warnUncompensated([...involved.values()], warnings);
+
+      const channels =
+        input.channels ??
+        defaultFeatureChannelIndices(anchors[0].dataset).map((i) => anchors[0].dataset.channels[i].name);
+      const model = fitCytoNormModel({
+        anchorControlsByBatch: Object.fromEntries(anchors.map((a) => [a.batchId, a.dataset])),
+        channels,
+        transforms: ctx.workspace.transforms,
+        numClusters: input.numClusters ?? DEFAULT_BATCH_NORM_CLUSTERS,
+        quantiles: input.quantiles,
+        maxAnchorEventsPerBatch: input.maxAnchorEventsPerBatch,
+        seed: input.seed,
+      });
+      const modelId = input.modelId ?? contentId('cytonorm', model);
+      const modelName =
+        input.modelName ?? `CytoNorm ${model.batches.length} batches, ${model.channels.length} channels`;
+
+      // Normalize everything before touching the context, so a failure leaves the session unchanged
+      const outputs = targets.map(({ id, dataset, batchId }) => {
+        const applied = applyCytoNorm(dataset, batchId, model);
+        applied.dataset.keywords[NORMALIZED_KEYWORD] = modelId;
+        applied.dataset.keywords[NORMALIZED_FROM_KEYWORD] = id;
+        return {
+          outputSampleId: input.inPlace ? id : `${id}_norm`,
+          sampleId: id,
+          batchId,
+          ...applied,
+        };
+      });
+      const clash = outputs.find((o) => {
+        const existing = o.outputSampleId === o.sampleId ? undefined : ctx.datasets.get(o.outputSampleId);
+        return existing && existing.keywords[NORMALIZED_FROM_KEYWORD] !== o.sampleId;
+      });
+      if (clash) {
+        throw new Error(`Output ID "${clash.outputSampleId}" is already used by another dataset`);
+      }
+
+      const maxCv = Math.max(...model.clusterAbundanceCv);
+      const high = maxCv > CLUSTER_ABUNDANCE_CV_WARN;
+      const clusterAbundanceWarning = high
+        ? `Anchor cluster shares differ between batches (max CV ${maxCv.toFixed(2)} > ${CLUSTER_ABUNDANCE_CV_WARN}, a heuristic limit); clusters may be capturing batch effect. Try fewer than ${model.numClusters} clusters.`
+        : null;
+      if (clusterAbundanceWarning) warnings.push(clusterAbundanceWarning);
+      const worse = model.channels.filter((ch) => (model.alignment[ch].emdReduction ?? 0) < 0);
+      if (worse.length > 0) warnings.push(`Anchor EMD increased for: ${worse.join(', ')}.`);
+
+      ctx.workspace.batchNormModels = [
+        ...(ctx.workspace.batchNormModels ?? []).filter((m) => m.id !== modelId),
+        { id: modelId, name: modelName, model },
+      ];
+      for (const o of outputs) ctx.datasets.set(o.outputSampleId, o.dataset);
+      recordProvenance(
+        ctx,
+        'batch_normalize',
+        `Fitted "${modelName}" (${modelId})${outputs.length > 0 ? ` and normalized ${outputs.length} sample(s)` : ''}`,
+        {
+          modelId,
+          anchorBatchMap: Object.fromEntries(anchors.map((a) => [a.batchId, a.id])),
+          channels: model.channels,
+          numClusters: model.numClusters,
+          seed: model.seed,
+          normalized: outputs.map(({ sampleId, outputSampleId, batchId }) => ({
+            sampleId,
+            outputSampleId,
+            batchId,
+          })),
+        },
+      );
+
+      const perChannel = model.channels.map((channel) => ({ channel, ...model.alignment[channel] }));
+      const mean = (values: number[]): number => values.reduce((a, b) => a + b, 0) / values.length;
+      const meanEmdBefore = mean(perChannel.map((c) => c.emdBefore));
+      const meanEmdAfter = mean(perChannel.map((c) => c.emdAfter));
+      return {
+        modelId,
+        modelName,
+        batches: model.batches.map((b) => ({ batchId: b.batchId, anchorEvents: b.anchorEvents })),
+        channels: model.channels,
+        numClusters: model.numClusters,
+        /** In-sample: measured on the anchors the model was fitted to, in transformed units */
+        anchorEmd: {
+          meanBefore: meanEmdBefore,
+          meanAfter: meanEmdAfter,
+          meanReduction: meanEmdBefore > 1e-12 ? 1 - meanEmdAfter / meanEmdBefore : null,
+          channels: perChannel,
+        },
+        clusterAbundanceCv: model.clusterAbundanceCv,
+        maxClusterAbundanceCv: maxCv,
+        clusterAbundanceWarning,
+        inPlace: Boolean(input.inPlace),
+        normalizedSamples: outputs.map(({ sampleId, outputSampleId, batchId, channelShifts }) => ({
+          sampleId,
+          outputSampleId,
+          batchId,
+          channelShifts,
+        })),
+        warnings,
+      };
+    },
+  },
+
+  cohort_stats: {
+    name: 'cohort_stats',
+    description:
+      'Test gated population frequencies (% parent or % total) or MFIs across conditions using sample metadata: Welch/paired t, Mann-Whitney/Wilcoxon, one-way ANOVA with Tukey or Dunnett, or Kruskal-Wallis with Dunn, with Benjamini-Hochberg q-values across features.',
+    inputSchema: TOOL_SCHEMAS.cohort_stats,
+    execute(input: z.infer<typeof TOOL_SCHEMAS.cohort_stats>, ctx) {
+      const metric = input.metric ?? 'pctParent';
+      if (metric !== 'mfi' && (input.channels || input.mfiStatistic)) {
+        throw new Error('channels and mfiStatistic apply only to metric "mfi"');
+      }
+      const rows = cohortMetadata(ctx, input.metadata);
+      if (rows.length === 0) {
+        throw new Error('cohort_stats needs sample metadata: pass metadata or set workspace.sampleMetadata');
+      }
+      const warnings: string[] = [];
+      if (input.postHoc && (input.design !== 'multi-group-anova' || input.nonParametric)) {
+        warnings.push('postHoc was ignored: it applies only to parametric multi-group-anova.');
+      }
+      const selected = selectCohortEntries(ctx, input.sampleIds, warnings);
+      const matched = matchCohortMetadata(selected, rows);
+      const hasCondition = (_: unknown, i: number): boolean => Boolean(matched[i]?.condition.trim());
+      const unlabeled = selected.filter((e, i) => !hasCondition(e, i)).map((e) => e.id);
+      if (unlabeled.length > 0 && input.sampleIds) {
+        throw new Error(`No condition in the metadata for sample(s): ${unlabeled.join(', ')}`);
+      }
+      if (unlabeled.length > 0) {
+        warnings.push(`Excluded loaded sample(s) without a condition: ${unlabeled.join(', ')}.`);
+      }
+      const entries = selected.filter(hasCondition);
+      const used = matched.filter(hasCondition) as SampleMetadataRow[];
+      if (entries.length === 0) throw new Error('No loaded sample matches the metadata');
+      assertIndependentSamples(entries, used);
+      const absent = rows.filter((r) => !used.includes(r));
+      if (absent.length > 0 && !input.sampleIds) {
+        warnings.push(`Metadata row(s) not tested: ${absent.map((r) => r.sampleId).join(', ')}.`);
+      }
+
+      const { features, warnings: featureWarnings } = buildCohortFeatureMatrix(entries, ctx.workspace.gates, {
+        metric,
+        mfiStatistic: input.mfiStatistic,
+        channels: input.channels,
+        gateIds: input.gateIds,
+        transforms: ctx.workspace.transforms,
+      });
+      const metadata = used.map((r, i) => ({ ...r, sampleId: entries[i].id }));
+      const suite = runCohortStatisticalSuite(features, metadata, {
+        design: input.design,
+        baselineCondition: input.baselineCondition,
+        treatmentCondition: input.treatmentCondition,
+        nonParametric: input.nonParametric,
+        postHoc: input.postHoc,
+        alpha: input.alpha,
+      });
+      return {
+        metric,
+        ...(metric === 'mfi' ? { mfiStatistic: input.mfiStatistic ?? 'median' } : {}),
+        ...suite,
+        samples: metadata.map(({ sampleId, condition, donor }) => ({ sampleId, condition, donor })),
+        rows: suite.rows.map((row, i) => ({ ...features[i], ...row })),
+        warnings: [...warnings, ...featureWarnings, ...suite.warnings],
+      };
     },
   },
 };

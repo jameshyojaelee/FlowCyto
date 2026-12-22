@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-vault-list-fcs"
+description = "Enables the vault_list_fcs command without any pre-configured scope."
+commands.allow = ["vault_list_fcs"]
+
+[[permission]]
+identifier = "deny-vault-list-fcs"
+description = "Denies the vault_list_fcs command without any pre-configured scope."
+commands.deny = ["vault_list_fcs"]

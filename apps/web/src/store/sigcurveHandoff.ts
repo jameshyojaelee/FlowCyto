@@ -1,4 +1,13 @@
-import { APP_VERSION, openSigCurveWebDesktop, sendToSigCurveDesktop, type SigCurveSendResult } from './desktop';
+import {
+  APP_VERSION,
+  bytesToBase64,
+  getOsiHost,
+  openSigCurveWebDesktop,
+  osiCreateHandoff,
+  sendToSigCurveDesktop,
+  triggerHaptic,
+  type SigCurveSendResult,
+} from './desktop';
 
 export const SIGCURVE_HANDOFF_PROTOCOL = 'sigcurve-handoff-v1' as const;
 export const SIGCURVE_BROADCAST_CHANNEL = 'biosuite-handoff-v1';
@@ -260,6 +269,33 @@ async function tryBroadcastHandoff(payload: SigCurveSuiteHandoffV1, timeoutMs = 
 }
 
 export async function sendHandoffToSigCurve(payload: SigCurveSuiteHandoffV1): Promise<SigCurveSendResult> {
+  // 0. OpenScienceInfra-iOS native cross-studio handoff (1-tap FlowCyto -> SigCurve)
+  const osiHost = getOsiHost();
+  if (osiHost) {
+    const hasPzfx = typeof payload.pzfxXml === 'string' && payload.pzfxXml.length > 0;
+    const rawStr = hasPzfx ? payload.pzfxXml! : JSON.stringify(payload);
+    const bytesBase64 = bytesToBase64(new TextEncoder().encode(rawStr));
+    const created = await osiCreateHandoff({
+      fromStudio: 'flowcyto',
+      toStudio: 'sigcurve',
+      mimeType: hasPzfx ? 'application/x-prism-pzfx' : 'application/vnd.sigcurve.handoff+json',
+      label: payload.studyTitle || 'FlowCyto Population Stats',
+      fileName: `${payload.handoffId}.${hasPzfx ? 'pzfx' : 'sigcurve.json'}`,
+      bytesBase64,
+      metadata: {
+        handoffId: payload.handoffId,
+        protocol: payload.protocol,
+        metricChannel: payload.metricChannel ?? null,
+        tableCount: payload.tables.length,
+      },
+    });
+    // Also persist plugin-local handoff copy when available
+    void sendToSigCurveDesktop(JSON.stringify(payload)).catch(() => {});
+    triggerHaptic('success');
+    await osiHost.openStudio('sigcurve', { handoffId: created.handoffId });
+    return { delivered: true, transport: 'osi-handoff', handoffId: created.handoffId };
+  }
+
   // 1. Desktop-to-Desktop transport (Rust loopback WS -> installed Desktop launch -> Web fallback)
   if (typeof window !== 'undefined' && window.__TAURI__) {
     const res = await sendToSigCurveDesktop(JSON.stringify(payload));

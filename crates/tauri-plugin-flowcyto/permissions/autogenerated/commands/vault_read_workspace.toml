@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-vault-read-workspace"
+description = "Enables the vault_read_workspace command without any pre-configured scope."
+commands.allow = ["vault_read_workspace"]
+
+[[permission]]
+identifier = "deny-vault-read-workspace"
+description = "Denies the vault_read_workspace command without any pre-configured scope."
+commands.deny = ["vault_read_workspace"]

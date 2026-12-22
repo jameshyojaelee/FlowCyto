@@ -3,6 +3,7 @@ import { BUILTIN_GATING_TEMPLATES } from '@flowcyto/cyto-data';
 import { resolveChannelIndex, type MigrationSourceType } from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
 import { NotionModal } from './NotionModal';
+import { isOsiMobileHost, pickFilesMobile } from '../store/desktop';
 import { AgentHubModal } from './AgentHubModal';
 import { SampleNamesModal } from './SampleNamesModal';
 import { APP_VERSION, checkDesktopUpdate, openDownloadPage } from '../store/desktop';
@@ -319,6 +320,33 @@ export function Overlays() {
             }}
           />
         </label>
+        {isOsiMobileHost() && (
+          <button
+            type="button"
+            className="primary"
+            data-testid="osi-pick-files"
+            onClick={() => {
+              const exts =
+                effectiveMode === 'append'
+                  ? ['fcs', 'lmd']
+                  : ['fcs', 'lmd', 'acs', 'wsp', 'xit', 'xml', 'csv', 'tsv', 'mtx', 'json', 'flowcyto'];
+              void pickFilesMobile(exts, true)
+                .then((picked) => {
+                  if (!picked.length) return;
+                  const files = picked.map(
+                    (p) =>
+                      new File([new Uint8Array(p.bytes)], p.name, {
+                        type: 'application/octet-stream',
+                      }),
+                  );
+                  handleMigrationFiles(files);
+                })
+                .catch((err) => s.notify(err instanceof Error ? err.message : String(err), 'error'));
+            }}
+          >
+            Browse Files / OSI Vault
+          </button>
+        )}
         <p className="smallText" style={{ margin: 0 }}>
           100% local — unpublished <code>.fcs</code> files never leave your machine. Want real public datasets to
           stress-test? Download any study from{' '}

@@ -3100,3 +3100,159 @@ input[type='number'],
   align-items: center;
   gap: 4px;
 }
+
+
+/* =========================================================================
+   Open Science Infra — iOS / iPadOS Studio Host & Touch/Pencil Ergonomics
+   ========================================================================= */
+.osi-mobile-host,
+.osi-mobile-host body,
+.osi-mobile-host #root,
+.osi-mobile-host .app {
+  height: 100dvh;
+  min-height: 100dvh;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.osiMobileBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(env(safe-area-inset-top, 0px) + 6px) 12px 6px;
+  background: var(--surface, #0f172a);
+  border-bottom: 1px solid var(--line, rgba(148, 163, 184, 0.2));
+  grid-column: 1 / -1;
+  z-index: 40;
+}
+
+.osiHubBtn,
+.osiActionBtn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.25));
+  background: var(--panel, transparent);
+  color: var(--ink, inherit);
+}
+
+.osiStudioTitle {
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+}
+
+.osiBarActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.osiFullscreenModal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg, #0b0d12);
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+.osiFullscreenBar {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line, rgba(148, 163, 184, 0.2));
+}
+
+.osiFullscreenBody {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
+  display: flex;
+}
+
+.osiFullscreenBody > .plot {
+  flex: 1;
+}
+
+.gateOverlay {
+  touch-action: none;
+}
+
+.gateOverlay.pen-active .crosshair line {
+  stroke-width: 1.5;
+  stroke-opacity: 0.85;
+}
+
+.gateContextMenu {
+  position: absolute;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+  padding: 8px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.28);
+}
+
+.gateContextTitle {
+  font-size: 12px;
+  padding: 2px 6px 4px;
+  border-bottom: 1px solid var(--line, rgba(148, 163, 184, 0.2));
+}
+
+.zoomResetPill {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 30;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.82);
+  color: #f8fafc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+@media (pointer: coarse) {
+  .osi-mobile-host button,
+  .osi-mobile-host .tools button,
+  .osi-mobile-host header nav button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .osi-mobile-host .gateOverlay .handle {
+    width: 18px;
+    height: 18px;
+    margin-left: -9px;
+    margin-bottom: -9px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .osi-mobile-host .app {
+    grid-template-columns: 1fr;
+  }
+
+  .osi-mobile-host aside.tree,
+  .osi-mobile-host .workspaceTree {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 52px);
+    bottom: env(safe-area-inset-bottom, 0px);
+    left: 0;
+    width: min(320px, 86vw);
+    z-index: 50;
+    box-shadow: 12px 0 32px rgba(0, 0, 0, 0.35);
+  }
+}
+
+@media (max-width: 639px) {
+  .osi-mobile-host .plots {
+    grid-template-columns: 1fr;
+  }
+}

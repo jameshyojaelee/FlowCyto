@@ -3,6 +3,180 @@ declare const __APP_VERSION__: string;
 export const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0';
 export const DOWNLOAD_PORTAL_URL = 'https://jameshyojaelee.github.io/FlowCyto/download/';
 const UPDATE_CACHE_KEY = 'flowcyto:desktop-update-check';
+const STUDIO_SLUG = 'flowcyto';
+
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface OsiHostContext {
+  readonly schemaVersion: 1;
+  readonly hostVersion: string;
+  readonly platform: 'ios' | 'ipados';
+  readonly studioSlug: string;
+  readonly vaultRoot: string;
+  readonly safeAreaInsets: SafeAreaInsets;
+  readonly applePencilConnected: boolean;
+  readonly pendingOpenFile?: string | null;
+  readonly pendingHandoffId?: string | null;
+  readonly returnToHub: () => void;
+  readonly openStudio: (
+    slug: string,
+    options?: { handoffId?: string; filePath?: string },
+  ) => Promise<void>;
+}
+
+export interface OsiPickedFile {
+  path: string;
+  name: string;
+  extension: string;
+  sizeBytes: number;
+}
+
+export interface OsiHandoffPayload {
+  handoffId: string;
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  filePath: string;
+  createdAtIso: string;
+  metadata?: Record<string, unknown>;
+}
+
+export type HapticStyle = 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning';
+
+declare global {
+  interface Window {
+    __OSI_HOST__?: OsiHostContext;
+    __TAURI_INTERNALS__?: {
+      invoke?: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  }
+}
+
+export function getOsiHost(): OsiHostContext | null {
+  if (typeof window === 'undefined') return null;
+  return window.__OSI_HOST__ ?? null;
+}
+
+export function isOsiMobileHost(): boolean {
+  return getOsiHost() !== null;
+}
+
+export function initOsiMobileDocument(): OsiHostContext | null {
+  const host = getOsiHost();
+  if (host && typeof document !== 'undefined') {
+    document.documentElement.classList.add('osi-mobile-host');
+    document.body.classList.add('osi-mobile-host');
+    document.documentElement.dataset.osiStudio = STUDIO_SLUG;
+  }
+  return host;
+}
+
+function getRawInvoke():
+  | ((command: string, args: Record<string, unknown>) => Promise<unknown>)
+  | null {
+  if (typeof window === 'undefined') return null;
+  const fn = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+  return fn ? (cmd, args) => fn(cmd, args) : null;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+export async function invokeOsiPlatform<T>(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const raw = getRawInvoke();
+  if (!raw) throw Error(`OSI platform IPC unavailable for ${command}`);
+  return (await raw(`plugin:osi-platform|${command}`, args)) as T;
+}
+
+export function triggerHaptic(style: HapticStyle = 'light'): void {
+  if (!isOsiMobileHost()) return;
+  void invokeOsiPlatform<void>('trigger_haptic', { style }).catch(() => {});
+}
+
+export async function listenOsiEvent<T = unknown>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (typeof window === 'undefined') return () => {};
+  const listen = window.__TAURI__?.event?.listen;
+  if (listen) {
+    return listen<T>(eventName, (ev) => handler(ev.payload));
+  }
+  const domHandler = (ev: Event) => {
+    handler((ev as CustomEvent<T>).detail);
+  };
+  window.addEventListener(eventName, domHandler);
+  return () => window.removeEventListener(eventName, domHandler);
+}
+
+export async function pickFilesMobile(
+  extensions = ['fcs', 'lmd', 'acs', 'wsp', 'xit', 'xml', 'flowcyto', 'json'],
+  multiple = true,
+): Promise<Array<{ name: string; path: string; bytes: Uint8Array }>> {
+  const picked = await invokeOsiPlatform<OsiPickedFile[]>('pick_files', { extensions, multiple });
+  const loaded: Array<{ name: string; path: string; bytes: Uint8Array }> = [];
+  for (const item of picked ?? []) {
+    const read = await invokeOsiPlatform<{ bytesBase64: string; sizeBytes: number }>(
+      'vault_read_bytes',
+      { path: item.path },
+    );
+    loaded.push({
+      name: item.name,
+      path: item.path,
+      bytes: base64ToBytes(read.bytesBase64),
+    });
+  }
+  return loaded;
+}
+
+export async function osiSaveOrShareFile(
+  suggestedName: string,
+  content: Uint8Array | string,
+  mimeType = 'application/octet-stream',
+): Promise<{ path: string; shared: boolean }> {
+  const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
+  return invokeOsiPlatform<{ path: string; shared: boolean }>('save_or_share_file', {
+    suggestedName,
+    bytesBase64: bytesToBase64(bytes),
+    mimeType,
+    anchorRect: null,
+  });
+}
+
+export async function osiCreateHandoff(input: {
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  bytesBase64: string;
+  metadata?: Record<string, unknown>;
+}): Promise<OsiHandoffPayload> {
+  return invokeOsiPlatform<OsiHandoffPayload>('create_handoff', { input });
+}
 
 export function isNewerVersion(latestTag: string, currentVersion: string): boolean {
   const parse = (raw: string) =>
@@ -27,7 +201,7 @@ export function isNewerVersion(latestTag: string, currentVersion: string): boole
 export async function checkDesktopUpdate(
   currentVersion = APP_VERSION,
 ): Promise<{ version: string; url: string } | null> {
-  if (typeof window === 'undefined' || !window.__TAURI__) return null;
+  if (typeof window === 'undefined' || !window.__TAURI__ || isOsiMobileHost()) return null;
   try {
     const cached = sessionStorage.getItem(UPDATE_CACHE_KEY);
     if (cached) {
@@ -60,6 +234,7 @@ export async function checkDesktopUpdate(
 }
 
 export async function openDownloadPage(): Promise<void> {
+  if (isOsiMobileHost()) return;
   if (window.__TAURI__) {
     try {
       await invoke<void>('open_download_page');
@@ -75,12 +250,21 @@ export type OpenedFile = { path: string; name: string };
 export type SavedFileResult = { path: string; name: string; directory?: string | null };
 export type SigCurveSendResult = {
   delivered: boolean;
-  transport: 'desktop-ws' | 'desktop-launch' | 'fallback-web' | 'web-broadcast' | 'web-hash';
+  transport:
+    | 'desktop-ws'
+    | 'desktop-launch'
+    | 'fallback-web'
+    | 'web-broadcast'
+    | 'web-hash'
+    | 'osi-handoff';
   handoffId: string;
 };
 export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
-  if (!window.__TAURI__) throw Error('Desktop command unavailable');
-  return (await window.__TAURI__.core.invoke(command, args)) as T;
+  const raw = getRawInvoke();
+  if (!raw) throw Error('Desktop command unavailable');
+  const qualified =
+    isOsiMobileHost() && !command.startsWith('plugin:') ? `plugin:${STUDIO_SLUG}|${command}` : command;
+  return (await raw(qualified, args)) as T;
 }
 export async function sendToSigCurveDesktop(payloadJson: string): Promise<SigCurveSendResult> {
   return invoke<SigCurveSendResult>('send_to_sigcurve', { payloadJson });
@@ -96,6 +280,25 @@ export async function saveFileDialog(args: {
   initialDir?: string;
   rememberWorkspace?: boolean;
 }): Promise<SavedFileResult | null | undefined> {
+  if (isOsiMobileHost()) {
+    const ext = args.defaultName.split('.').pop()?.toLowerCase();
+    const mime =
+      ext === 'json' || ext === 'flowcyto'
+        ? 'application/json'
+        : ext === 'svg'
+          ? 'image/svg+xml'
+          : ext === 'pdf'
+            ? 'application/pdf'
+            : ext === 'png'
+              ? 'image/png'
+              : ext === 'csv'
+                ? 'text/csv'
+                : ext === 'pzfx'
+                  ? 'application/xml'
+                  : 'application/octet-stream';
+    const res = await osiSaveOrShareFile(args.defaultName, args.content, mime);
+    return { path: res.path, name: args.defaultName, directory: null };
+  }
   return invoke<SavedFileResult | null | undefined>('save_file_dialog', {
     defaultName: args.defaultName,
     content: Array.from(args.content),
@@ -106,16 +309,33 @@ export async function saveFileDialog(args: {
   });
 }
 export async function saveWorkspaceToPath(path: string, content: string): Promise<SavedFileResult> {
+  if (isOsiMobileHost()) {
+    const name = path.split(/[\\/]/).pop() || 'workspace.flowcyto.json';
+    const res = await osiSaveOrShareFile(name, content, 'application/json');
+    return { path: res.path, name, directory: null };
+  }
   return invoke<SavedFileResult>('save_workspace_to_path', { path, content });
 }
 export async function openedFile({ name, path }: OpenedFile) {
+  if (isOsiMobileHost()) {
+    try {
+      const read = await invokeOsiPlatform<{ bytesBase64: string; sizeBytes: number }>(
+        'vault_read_bytes',
+        { path },
+      );
+      return { name, path, bytes: base64ToBytes(read.bytesBase64) };
+    } catch {
+      /* Fall back to plugin:flowcyto|read_opened_file */
+    }
+  }
   const bytes = await invoke<number[] | ArrayBuffer>('read_opened_file', { path });
   return { name, path, bytes: new Uint8Array(bytes) };
 }
 export function watchFiles(load: (entries: OpenedFile[]) => void, warn: (message: string) => void) {
-  const native = window.__TAURI__!;
+  const native = window.__TAURI__;
   let disposed = false,
     stop: (() => void) | undefined,
+    stopOsi: (() => void) | undefined,
     timer = 0;
   const pending = new Map<string, OpenedFile>();
   const queue = (entries: OpenedFile[]) => {
@@ -127,17 +347,37 @@ export function watchFiles(load: (entries: OpenedFile[]) => void, warn: (message
     }, 100);
   };
   void (async () => {
-    if (native.event)
+    if (native?.event)
       stop = await native.event.listen<OpenedFile>('flowcyto:open-file', ({ payload }) => queue([payload]));
+    if (isOsiMobileHost()) {
+      stopOsi = await listenOsiEvent<{ path: string; extension?: string; targetStudio?: string }>(
+        'osi:open-file',
+        (payload) => {
+          if (!payload?.path) return;
+          if (payload.targetStudio && payload.targetStudio !== STUDIO_SLUG) return;
+          const name = payload.path.split(/[\\/]/).pop() || 'sample.fcs';
+          queue([{ path: payload.path, name }]);
+        },
+      );
+      const pendingPath = getOsiHost()?.pendingOpenFile;
+      if (pendingPath) {
+        const name = pendingPath.split(/[\\/]/).pop() || 'sample.fcs';
+        queue([{ path: pendingPath, name }]);
+      }
+    }
     if (disposed) {
       stop?.();
+      stopOsi?.();
       return;
     }
-    queue((await invoke<OpenedFile[]>('get_opened_files')) ?? []);
+    if (native || isOsiMobileHost()) {
+      queue((await invoke<OpenedFile[]>('get_opened_files')) ?? []);
+    }
   })().catch((e) => warn(String(e)));
   return () => {
     disposed = true;
     stop?.();
+    stopOsi?.();
     clearTimeout(timer);
   };
 }

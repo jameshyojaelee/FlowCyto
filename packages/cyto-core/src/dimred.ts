@@ -190,6 +190,21 @@ function isExcludedTechnicalDimredChannel(
   return false;
 }
 
+/**
+ * Column indices used when no explicit channels are requested: every non-technical marker channel,
+ * falling back to any non-scatter/non-metadata channel for minimal barcode/DNA-only files.
+ */
+export function defaultFeatureChannelIndices(dataset: FcsDataset): number[] {
+  const primary: number[] = [];
+  const fallback: number[] = [];
+  for (let i = 0; i < dataset.channels.length; i++) {
+    const ch = dataset.channels[i];
+    if (!isExcludedTechnicalDimredChannel(ch, dataset.modality)) primary.push(i);
+    if (!ch.isScatterOrTime && !DIMRED_EXCLUDE_META_RE.test(ch.name.trim())) fallback.push(i);
+  }
+  return primary.length > 0 ? primary : fallback;
+}
+
 /** Extract standardized (z-scored) or unscaled transformed feature matrix X[row * d + col] for selected indices. */
 function buildFeatureMatrix(
   dataset: FcsDataset,
@@ -212,27 +227,9 @@ function buildFeatureMatrix(
     }
   }
   if (colIndices.length === 0) {
-    for (let i = 0; i < dataset.channels.length; i++) {
-      const ch = dataset.channels[i];
-      if (isExcludedTechnicalDimredChannel(ch, dataset.modality)) continue;
-      if (!seenIdx.has(i)) {
-        seenIdx.add(i);
-        colIndices.push(i);
-        resolvedChannels.push(ch.name);
-      }
-    }
-  }
-  if (colIndices.length === 0) {
-    // Fallback for minimal barcode/DNA-only files where all channels were technical
-    for (let i = 0; i < dataset.channels.length; i++) {
-      const ch = dataset.channels[i];
-      if (ch.isScatterOrTime) continue;
-      if (DIMRED_EXCLUDE_META_RE.test(ch.name.trim())) continue;
-      if (!seenIdx.has(i)) {
-        seenIdx.add(i);
-        colIndices.push(i);
-        resolvedChannels.push(ch.name);
-      }
+    for (const i of defaultFeatureChannelIndices(dataset)) {
+      colIndices.push(i);
+      resolvedChannels.push(dataset.channels[i].name);
     }
   }
   const d = colIndices.length;
@@ -366,7 +363,7 @@ function jacobiEigenSymmetric(AInput: Float64Array[], n: number): {
 }
 
 /** Compute PCA directly on an already-standardized n x d feature matrix. */
-function computePcaFromMatrix(
+export function computePcaFromMatrix(
   data: Float64Array,
   n: number,
   d: number,
@@ -554,13 +551,40 @@ function clampNeighborCount(nNeighbors: number | undefined, n: number): number {
   return Math.max(1, Math.min(target, n - 1));
 }
 
-/** Exact blockwise k-nearest neighbors (squared Euclidean distance) for UMAP & Leiden. */
-function computeKnnGraph(
+export interface KnnGraph {
+  /** Row-major n x k neighbor indices, each row sorted by ascending (distance, index) */
+  knnIdx: Int32Array;
+  /** Row-major n x k Euclidean distances aligned to knnIdx */
+  knnDist: Float32Array;
+}
+
+/** Largest event count for which the kNN graph is computed by exhaustive O(n^2) search. */
+export const KNN_EXACT_MAX_EVENTS = 512;
+
+/**
+ * k-nearest-neighbor graph (Euclidean) for UMAP & Leiden: exact for n <= 512 (or n <= 20k), seeded
+ * NN-Descent above.
+ * Fully deterministic for identical (data, k, seed).
+ */
+export function computeKnnGraph(
   data: Float64Array,
   n: number,
   d: number,
   k: number,
-): { knnIdx: Int32Array; knnDist: Float32Array } {
+  seed = 42,
+): KnnGraph {
+  return n <= KNN_EXACT_MAX_EVENTS
+    ? computeExactKnnGraph(data, n, d, k)
+    : computeNnDescentKnnGraph(data, n, d, k, seed);
+}
+
+/** Exact brute-force k-nearest neighbors; ties resolve to the lowest event index. */
+export function computeExactKnnGraph(
+  data: Float64Array,
+  n: number,
+  d: number,
+  k: number,
+): KnnGraph {
   if (n <= 1) {
     return { knnIdx: new Int32Array(0), knnDist: new Float32Array(0) };
   }
@@ -607,6 +631,238 @@ function computeKnnGraph(
 }
 
 /**
+ * Approximate kNN via seeded NN-Descent (Dong et al., WWW 2011) with random-projection-tree initialization.
+ * 1. A small forest of balanced RP trees seeds every row with all-pairs neighbors from its own leaves
+ * 2. Local joins between sampled new/old forward + reverse neighbors refine all rows until convergence.
+ * Neighbor rows are totally ordered by (distance, index), so ties never depend on discovery order.
+ */
+function computeNnDescentKnnGraph(
+  data: Float64Array,
+  n: number,
+  d: number,
+  k: number,
+  seed: number,
+): KnnGraph {
+  const kOut = Math.max(1, Math.min(Math.floor(k), n - 1));
+  // Very short rows converge poorly, so refine at least 10 neighbors and emit the closest kOut
+  const kk = Math.min(n - 1, Math.max(10, kOut));
+  // Balanced halving keeps every leaf >= kk + 1 events, so the first tree already fills every row
+  const leafMax = Math.max(30, 2 * (kk + 1));
+  // When k is large relative to n, exhaustive search is both exact and faster than local joins
+  if (n <= Math.max(leafMax, 20 * kOut)) return computeExactKnnGraph(data, n, d, k);
+
+  const rng = new SeededRng(seed + 9176);
+  const rowIdx = new Int32Array(n * kk).fill(-1);
+  const rowDist = new Float64Array(n * kk).fill(Infinity);
+  const rowNew = new Uint8Array(n * kk);
+
+  const distSqBetween = (a: number, b: number): number => {
+    const offA = a * d;
+    const offB = b * d;
+    let sum = 0;
+    for (let f = 0; f < d; f++) {
+      const diff = data[offA + f] - data[offB + f];
+      sum += diff * diff;
+    }
+    return sum;
+  };
+
+  const insert = (i: number, j: number, dist: number): number => {
+    const off = i * kk;
+    const last = off + kk - 1;
+    if (dist > rowDist[last] || (dist === rowDist[last] && j >= rowIdx[last])) return 0;
+    let pos = last;
+    while (
+      pos > off &&
+      (dist < rowDist[pos - 1] || (dist === rowDist[pos - 1] && j < rowIdx[pos - 1]))
+    ) {
+      pos--;
+    }
+    // Rows are strictly ordered by (distance, index), so an existing copy of j can only sit just before pos
+    if (pos > off && rowIdx[pos - 1] === j) return 0;
+    for (let m = last; m > pos; m--) {
+      rowDist[m] = rowDist[m - 1];
+      rowIdx[m] = rowIdx[m - 1];
+      rowNew[m] = rowNew[m - 1];
+    }
+    rowDist[pos] = dist;
+    rowIdx[pos] = j;
+    rowNew[pos] = 1;
+    return 1;
+  };
+
+  // Phase 1: random-projection forest
+  const treeCount = Math.min(12, 4 + Math.round(Math.sqrt(n) / 25));
+  const perm = new Int32Array(n);
+  const proj = new Float64Array(n);
+  const dir = new Float64Array(d);
+  const before = (a: number, b: number): boolean =>
+    proj[a] < proj[b] || (proj[a] === proj[b] && a < b);
+
+  /** Hoare quickselect placing the (mid - lo) smallest (projection, index) keys in perm[lo, mid). */
+  const partitionAt = (lo: number, hi: number, mid: number): void => {
+    let left = lo;
+    let right = hi - 1;
+    while (left < right) {
+      const pivot = perm[(left + right) >>> 1];
+      let a = left;
+      let b = right;
+      while (a <= b) {
+        while (before(perm[a], pivot)) a++;
+        while (before(pivot, perm[b])) b--;
+        if (a <= b) {
+          const tmp = perm[a];
+          perm[a] = perm[b];
+          perm[b] = tmp;
+          a++;
+          b--;
+        }
+      }
+      if (mid <= b) right = b;
+      else if (mid >= a) left = a;
+      else break;
+    }
+  };
+
+  for (let tree = 0; tree < treeCount; tree++) {
+    for (let i = 0; i < n; i++) perm[i] = i;
+    const stack: Array<[number, number]> = [[0, n]];
+    while (stack.length > 0) {
+      const [lo, hi] = stack.pop()!;
+      const size = hi - lo;
+      if (size <= leafMax) {
+        for (let x = lo; x < hi; x++) {
+          const a = perm[x];
+          for (let y = x + 1; y < hi; y++) {
+            const b = perm[y];
+            const dist = distSqBetween(a, b);
+            insert(a, b, dist);
+            insert(b, a, dist);
+          }
+        }
+        continue;
+      }
+      // Split along the axis between two random events (random direction if they coincide)
+      const a = perm[lo + Math.floor(rng.next() * size)];
+      const b = perm[lo + Math.floor(rng.next() * size)];
+      let norm = 0;
+      for (let f = 0; f < d; f++) {
+        dir[f] = data[a * d + f] - data[b * d + f];
+        norm += dir[f] * dir[f];
+      }
+      if (!(norm > 0)) {
+        for (let f = 0; f < d; f++) dir[f] = rng.normal();
+      }
+      for (let x = lo; x < hi; x++) {
+        const id = perm[x];
+        const off = id * d;
+        let p = 0;
+        for (let f = 0; f < d; f++) p += data[off + f] * dir[f];
+        proj[id] = p;
+      }
+      // Median split stays balanced even when many events are identical
+      const mid = lo + (size >>> 1);
+      partitionAt(lo, hi, mid);
+      stack.push([mid, hi], [lo, mid]);
+    }
+  }
+
+  // Phase 2: NN-Descent local joins over sampled new/old candidates
+  const maxCand = Math.max(12, Math.min(50, kk));
+  const newCand = new Int32Array(n * maxCand);
+  const oldCand = new Int32Array(n * maxCand);
+  const newLen = new Int32Array(n);
+  const oldLen = new Int32Array(n);
+  const newSeen = new Int32Array(n);
+  const oldSeen = new Int32Array(n);
+
+  /** Uniform reservoir sampling of up to maxCand distinct candidates per event. */
+  const offer = (
+    cand: Int32Array,
+    len: Int32Array,
+    seen: Int32Array,
+    i: number,
+    j: number,
+  ): void => {
+    const off = i * maxCand;
+    const count = len[i];
+    for (let c = 0; c < count; c++) if (cand[off + c] === j) return;
+    seen[i]++;
+    if (count < maxCand) {
+      cand[off + count] = j;
+      len[i] = count + 1;
+    } else {
+      const slot = Math.floor(rng.next() * seen[i]);
+      if (slot < maxCand) cand[off + slot] = j;
+    }
+  };
+
+  const maxIters = Math.max(5, Math.round(Math.log2(n)));
+  const stopBelow = 0.001 * n * kk;
+  for (let iter = 0; iter < maxIters; iter++) {
+    newLen.fill(0);
+    oldLen.fill(0);
+    newSeen.fill(0);
+    oldSeen.fill(0);
+    for (let i = 0; i < n; i++) {
+      for (let m = i * kk; m < (i + 1) * kk; m++) {
+        const j = rowIdx[m];
+        if (rowNew[m]) {
+          offer(newCand, newLen, newSeen, i, j);
+          offer(newCand, newLen, newSeen, j, i);
+        } else {
+          offer(oldCand, oldLen, oldSeen, i, j);
+          offer(oldCand, oldLen, oldSeen, j, i);
+        }
+      }
+    }
+    // Only neighbors that were actually sampled into this round's join become "old"
+    for (let i = 0; i < n; i++) {
+      const candOff = i * maxCand;
+      for (let m = i * kk; m < (i + 1) * kk; m++) {
+        if (!rowNew[m]) continue;
+        for (let c = 0; c < newLen[i]; c++) {
+          if (newCand[candOff + c] === rowIdx[m]) {
+            rowNew[m] = 0;
+            break;
+          }
+        }
+      }
+    }
+
+    let updates = 0;
+    for (let i = 0; i < n; i++) {
+      const off = i * maxCand;
+      for (let x = 0; x < newLen[i]; x++) {
+        const a = newCand[off + x];
+        for (let y = x + 1; y < newLen[i]; y++) {
+          const b = newCand[off + y];
+          const dist = distSqBetween(a, b);
+          updates += insert(a, b, dist) + insert(b, a, dist);
+        }
+        for (let y = 0; y < oldLen[i]; y++) {
+          const b = oldCand[off + y];
+          if (a === b) continue;
+          const dist = distSqBetween(a, b);
+          updates += insert(a, b, dist) + insert(b, a, dist);
+        }
+      }
+    }
+    if (updates <= stopBelow) break;
+  }
+
+  const knnIdx = new Int32Array(n * kOut);
+  const knnDist = new Float32Array(n * kOut);
+  for (let i = 0; i < n; i++) {
+    for (let m = 0; m < kOut; m++) {
+      knnIdx[i * kOut + m] = rowIdx[i * kk + m];
+      knnDist[i * kOut + m] = Math.sqrt(rowDist[i * kk + m]);
+    }
+  }
+  return { knnIdx, knnDist };
+}
+
+/**
  * Pure-TypeScript deterministic UMAP:
  * 1. Standardized features + PCA initialization (deterministic spectral-like layout)
  * 2. Smooth kNN distances -> fuzzy simplicial set union graph
@@ -641,17 +897,26 @@ export function runUmap(
     options.scale ?? true,
   );
 
-  if (n <= 3) {
-    return {
-      method: 'umap',
-      channels: resolvedChannels,
-      sampleIndices: indices,
-      embedding: [new Float32Array(n), new Float32Array(n)],
-    };
-  }
+  return {
+    method: 'umap',
+    channels: resolvedChannels,
+    sampleIndices: indices,
+    embedding: computeUmapFromMatrix(data, n, d, { ...options, seed }),
+  };
+}
+
+/** Compute the 2D UMAP embedding directly on an already-standardized n x d feature matrix. */
+export function computeUmapFromMatrix(
+  data: Float64Array,
+  n: number,
+  d: number,
+  options: { nNeighbors?: number; nEpochs?: number; minDist?: number; seed?: number } = {},
+): Float32Array[] {
+  const seed = options.seed ?? 42;
+  if (n <= 3) return [new Float32Array(n), new Float32Array(n)];
 
   const k = clampNeighborCount(options.nNeighbors, n);
-  const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k);
+  const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k, seed);
 
   // Smooth kNN distance sigma via binary search for target perplexity log2(k)
   const target = Math.log2(k);
@@ -804,16 +1069,11 @@ export function runUmap(
     }
   }
 
-  return {
-    method: 'umap',
-    channels: resolvedChannels,
-    sampleIndices: indices,
-    embedding: [xEmb, yEmb],
-  };
+  return [xEmb, yEmb];
 }
 
 /** Build cluster x marker median & column-z-scored expression heatmaps. */
-function buildClusterHeatmap(
+export function buildClusterHeatmap(
   rawTransformed: Float32Array[],
   clusterIds: Int32Array,
   clusterCount: number,
@@ -1012,7 +1272,6 @@ export function runFlowSom(
   } = {},
 ): ClusterResult {
   const seed = options.seed ?? 42;
-  const rng = new SeededRng(seed);
   const indices = subsampleIndices(dataset.eventCount, options.maxEvents ?? 4000, {
     mask: options.mask,
     seed,
@@ -1039,6 +1298,65 @@ export function runFlowSom(
     };
   }
 
+  const { clusterIds, metaClusterCount } = trainFlowSomFromMatrix(data, n, d, { ...options, seed });
+  const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
+    rawTransformed,
+    clusterIds,
+    metaClusterCount,
+  );
+
+  return {
+    method: 'flowsom',
+    channels: resolvedChannels,
+    sampleIndices: indices,
+    clusterIds,
+    clusterCount: metaClusterCount,
+    clusterSizes,
+    heatmapMedians,
+    heatmapZScores,
+  };
+}
+
+/** Index of the SOM node nearest to the event at data[offset, offset + d); ties resolve to the lowest node. */
+export function nearestSomNode(
+  data: Float64Array,
+  offset: number,
+  codebook: Float64Array,
+  numNodes: number,
+  d: number,
+): number {
+  let bmu = 0;
+  let bestDist = Infinity;
+  for (let u = 0; u < numNodes; u++) {
+    const offU = u * d;
+    let dist = 0;
+    for (let f = 0; f < d; f++) {
+      const diff = data[offset + f] - codebook[offU + f];
+      dist += diff * diff;
+    }
+    if (dist < bestDist) {
+      bestDist = dist;
+      bmu = u;
+    }
+  }
+  return bmu;
+}
+
+/** Train a FlowSOM grid + metaclusters directly on an already-standardized n x d feature matrix (n >= 1). */
+export function trainFlowSomFromMatrix(
+  data: Float64Array,
+  n: number,
+  d: number,
+  options: { gridSize?: number; metaClusters?: number; seed?: number } = {},
+): {
+  gridSize: number;
+  metaClusterCount: number;
+  /** Row-major (gridSize^2) x d node weights in the feature space of `data` */
+  codebook: Float64Array;
+  nodeToMetaCluster: Int32Array;
+  clusterIds: Int32Array;
+} {
+  const rng = new SeededRng(options.seed ?? 42);
   const rawGrid = options.gridSize ?? 8;
   const gridSize = Math.max(1, Math.min(32, Math.floor(Number.isFinite(rawGrid) && rawGrid > 0 ? rawGrid : 8)));
   const numNodes = gridSize * gridSize;
@@ -1077,20 +1395,7 @@ export function runFlowSom(
 
       // Find Best Matching Unit (BMU)
       const offI = i * d;
-      let bmu = 0;
-      let bestDist = Infinity;
-      for (let u = 0; u < numNodes; u++) {
-        const offU = u * d;
-        let dist = 0;
-        for (let f = 0; f < d; f++) {
-          const diff = data[offI + f] - codebook[offU + f];
-          dist += diff * diff;
-        }
-        if (dist < bestDist) {
-          bestDist = dist;
-          bmu = u;
-        }
-      }
+      const bmu = nearestSomNode(data, offI, codebook, numNodes, d);
 
       const bmuX = bmu % gridSize;
       const bmuY = Math.floor(bmu / gridSize);
@@ -1114,21 +1419,7 @@ export function runFlowSom(
   const eventBmu = new Int32Array(n);
   const nodeEventCounts = new Int32Array(numNodes);
   for (let i = 0; i < n; i++) {
-    const offI = i * d;
-    let bmu = 0;
-    let bestDist = Infinity;
-    for (let u = 0; u < numNodes; u++) {
-      const offU = u * d;
-      let dist = 0;
-      for (let f = 0; f < d; f++) {
-        const diff = data[offI + f] - codebook[offU + f];
-        dist += diff * diff;
-      }
-      if (dist < bestDist) {
-        bestDist = dist;
-        bmu = u;
-      }
-    }
+    const bmu = nearestSomNode(data, i * d, codebook, numNodes, d);
     eventBmu[i] = bmu;
     nodeEventCounts[bmu]++;
   }
@@ -1150,6 +1441,13 @@ export function runFlowSom(
     for (let p = 0; p < populatedNodes.length; p++) {
       nodeMeta[populatedNodes[p]] = popLabels[p];
     }
+    // Nodes without training events inherit the metacluster of their nearest populated node, so later
+    // events projected onto them are never silently assigned to metacluster 0
+    for (let u = 0; u < numNodes; u++) {
+      if (nodeEventCounts[u] > 0) continue;
+      const p = nearestSomNode(codebook, u * d, popCodebook, populatedNodes.length, d);
+      nodeMeta[u] = popLabels[p];
+    }
   }
 
   const clusterIds = new Int32Array(n);
@@ -1157,21 +1455,12 @@ export function runFlowSom(
     clusterIds[i] = nodeMeta[eventBmu[i]];
   }
 
-  const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
-    rawTransformed,
-    clusterIds,
-    effectiveK,
-  );
-
   return {
-    method: 'flowsom',
-    channels: resolvedChannels,
-    sampleIndices: indices,
+    gridSize,
+    metaClusterCount: effectiveK,
+    codebook,
+    nodeToMetaCluster: nodeMeta,
     clusterIds,
-    clusterCount: effectiveK,
-    clusterSizes,
-    heatmapMedians,
-    heatmapZScores,
   };
 }
 
@@ -1208,41 +1497,39 @@ export function runLeidenClustering(
     options.scale ?? true,
   );
 
-  if (n <= 1) {
-    if (n === 0) {
-      return {
-        method: 'leiden',
-        channels: resolvedChannels,
-        sampleIndices: indices,
-        clusterIds: new Int32Array(0),
-        clusterCount: 0,
-        clusterSizes: [],
-        heatmapMedians: [],
-        heatmapZScores: [],
-      };
-    }
-    const clusterIds = new Int32Array(1);
-    const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
-      rawTransformed,
-      clusterIds,
-      1,
-    );
-    return {
-      method: 'leiden',
-      channels: resolvedChannels,
-      sampleIndices: indices,
-      clusterIds,
-      clusterCount: 1,
-      clusterSizes,
-      heatmapMedians,
-      heatmapZScores,
-    };
-  }
+  const { clusterIds, clusterCount } = computeLeidenFromMatrix(data, n, d, { ...options, seed });
+  const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
+    rawTransformed,
+    clusterIds,
+    clusterCount,
+  );
+
+  return {
+    method: 'leiden',
+    channels: resolvedChannels,
+    sampleIndices: indices,
+    clusterIds,
+    clusterCount,
+    clusterSizes,
+    heatmapMedians,
+    heatmapZScores,
+  };
+}
+
+/** Run Leiden-style community detection directly on an already-standardized n x d feature matrix. */
+export function computeLeidenFromMatrix(
+  data: Float64Array,
+  n: number,
+  d: number,
+  options: { nNeighbors?: number; resolution?: number; seed?: number } = {},
+): { clusterIds: Int32Array; clusterCount: number } {
+  const seed = options.seed ?? 42;
+  if (n <= 1) return { clusterIds: new Int32Array(n), clusterCount: n };
 
   const k = clampNeighborCount(options.nNeighbors, n);
   const rawRes = options.resolution ?? 0.8;
   const resolution = Number.isFinite(rawRes) && rawRes >= 0 ? rawRes : 0.8;
-  const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k);
+  const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k, seed);
 
   // Build undirected weighted adjacency list
   let curN = n;
@@ -1381,21 +1668,5 @@ export function runLeidenClustering(
   const clusterIds = new Int32Array(n);
   for (let i = 0; i < n; i++) clusterIds[i] = remap.get(origToNode[i]) ?? 0;
 
-  const clusterCount = sortedComms.length;
-  const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
-    rawTransformed,
-    clusterIds,
-    clusterCount,
-  );
-
-  return {
-    method: 'leiden',
-    channels: resolvedChannels,
-    sampleIndices: indices,
-    clusterIds,
-    clusterCount,
-    clusterSizes,
-    heatmapMedians,
-    heatmapZScores,
-  };
+  return { clusterIds, clusterCount: sortedComms.length };
 }

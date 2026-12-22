@@ -29,7 +29,8 @@
     "dev:mcp": "npm run start -w @flowcyto/mcp-server",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:preview": "vitepress preview docs",
+    "build:ios-module": "node scripts/build-ios-module.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.52.0",

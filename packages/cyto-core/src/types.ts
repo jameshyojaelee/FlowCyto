@@ -1,4 +1,7 @@
 import type { CytometryModality } from '@flowcyto/cyto-data';
+import type { FlowSomCodebook } from './cohort-dimred.js';
+import type { CytoNormModel } from './batch-norm.js';
+import type { SampleMetadataRow } from './cohort-stats.js';
 
 export type FcsVersion = 'FCS2.0' | 'FCS3.0' | 'FCS3.1' | 'FCS3.2';
 export type FcsDataType = 'F' | 'D' | 'I' | 'A';
@@ -472,4 +475,10 @@ export interface FlowCytoWorkspace {
   transforms: Record<string, TransformSpec>;
   provenance: ProvenanceEntry[];
   sampleGates?: Record<string, GateNode[]>;
+  /** Persisted deterministic FlowSOM codebooks (0-event drift across reloads) */
+  flowSomCodebooks?: Array<{ id: string; name: string; codebook: FlowSomCodebook }>;
+  /** Persisted CytoNorm multi-batch quantile-spline models */
+  batchNormModels?: Array<{ id: string; name: string; model: CytoNormModel }>;
+  /** Per-sample experimental metadata (Condition, Donor, Timepoint, Batch, Well) */
+  sampleMetadata?: SampleMetadataRow[];
 }

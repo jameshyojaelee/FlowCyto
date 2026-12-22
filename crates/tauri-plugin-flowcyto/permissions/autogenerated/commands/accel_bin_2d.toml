@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-accel-bin-2d"
+description = "Enables the accel_bin_2d command without any pre-configured scope."
+commands.allow = ["accel_bin_2d"]
+
+[[permission]]
+identifier = "deny-accel-bin-2d"
+description = "Denies the accel_bin_2d command without any pre-configured scope."
+commands.deny = ["accel_bin_2d"]

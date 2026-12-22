@@ -1,0 +1,167 @@
+/* High-Dim Explorer: cohort controls, faceted maps and differential tables */
+.hdControls input[type='number'] {
+  width: 82px;
+}
+.hdMode {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  width: max-content;
+  max-width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.hdMode button {
+  border-color: transparent;
+  background-color: transparent;
+}
+.hdMode button.active {
+  background-color: var(--elev);
+  border-color: var(--edge);
+  color: var(--ink);
+}
+.hdNote {
+  font-size: 11.5px;
+  color: var(--mute);
+}
+.hdError {
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-line);
+  background: var(--danger-bg);
+  color: var(--ink);
+}
+.hdCohort {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.hdCohort.split,
+.hdCohort > .hdWide {
+  grid-column: 1 / -1;
+}
+.hdCohort.split {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.scatterPanels.split {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+}
+.scatterPanel {
+  margin: 0;
+  min-width: 0;
+}
+.scatterPanel figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--mute);
+}
+.scatterPanel figcaption strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.scatterStage {
+  position: relative;
+  margin-top: 12px;
+}
+.scatterPanels.split .scatterStage {
+  margin-top: 5px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.scatterStage .embedding {
+  display: block;
+  height: auto;
+  margin-top: 0;
+}
+.scatterHover {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border: 2px solid var(--ink);
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: var(--z-plot-overlay);
+}
+.scatterTip {
+  position: absolute;
+  top: -8px;
+  left: 16px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--ink);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.scatterHover.left .scatterTip {
+  left: auto;
+  right: 16px;
+}
+
+.hdSampleList {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.hdSampleList > span {
+  padding: 2px 8px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  font-size: 11px;
+}
+.hdSampleList small {
+  color: var(--mute);
+  font-size: inherit;
+}
+.hdPhenotype {
+  text-align: left;
+  color: var(--ink);
+}
+.heatmap td.hdPhenotype,
+.heatmap td.hdStat {
+  padding: 2px 8px;
+}
+td.hdStat,
+.hdStates td {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.heatmap thead th.hdStatHead {
+  writing-mode: horizontal-tb;
+  vertical-align: bottom;
+  padding-inline: 8px;
+}
+.heatmap td.hdFirst,
+.heatmap thead th.hdFirst {
+  border-left: 1px solid var(--soft);
+}
+.hdSignificant {
+  color: var(--ink);
+  font-weight: 700;
+}
+.hdCohort .tableScroll {
+  max-height: 460px;
+}
+
+[data-testid='cluster-inspector'] .warnBanner,
+[data-testid='cluster-inspector'] h3 {
+  margin-top: 12px;
+}
+
+@media (max-width: 1100px) {
+  .hdCohort {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -16,3 +16,6 @@ test-results/
 apps/desktop/src-tauri/resources/*.cjs
 assets/x-launch/
 docs/.vitepress/cache/
+
+# iOS Studio Module build
+dist-ios/

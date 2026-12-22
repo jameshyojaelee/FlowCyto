@@ -7,6 +7,7 @@ import {
   type ColormapName,
 } from '@flowcyto/cyto-core';
 import { popout } from '../store/windowManager';
+import { isOsiMobileHost } from '../store/desktop';
 import { MOD_KEY, useStudio, viewFor, type Drawing } from '../store/workspaceStore';
 import { useResult, run } from '../store/compute';
 import { AxisScale, GateInspector } from './GateInspector';
@@ -411,6 +412,7 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
           <Icon name={grid ? 'grid' : 'focus'} size={15} />
           {grid ? '2 × 3' : '2 × 2'}
         </button>
+        {!isOsiMobileHost() && (
           <button
             className="flat"
             data-testid="popout-strategy"
@@ -419,6 +421,7 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
           >
             Strategy <Icon name="popout" size={14} />
           </button>
+        )}
         <AutoGate />
       </div>
     </div>
@@ -701,7 +704,7 @@ function Metrics() {
   );
 }
 
-function PlotHeader() {
+function PlotHeader({ onFullscreen }: { onFullscreen?: () => void }) {
   const s = useStudio();
   const { data, gate, gates, view: v, setView } = s;
   const children = gates.filter((g) => g.parentId === (gate?.id ?? null));
@@ -821,6 +824,15 @@ function PlotHeader() {
         >
           Pop Out Child <Icon name="popout" size={14} />
         </button>
+      ) : isOsiMobileHost() ? (
+        <button
+          className="flat popButton"
+          data-testid="mobile-fullscreen-plot"
+          title="Full-screen plot"
+          onClick={onFullscreen}
+        >
+          <Icon name="expand" size={15} />
+        </button>
       ) : (
         <button
           className="flat popButton"
@@ -839,6 +851,7 @@ export function CanvasWorkspace() {
   const s = useStudio();
   const { gate, data, view: v, lut, fmo } = s;
   const [grid, setGrid] = useState(false);
+  const [fullscreenPlot, setFullscreenPlot] = useState(false);
   const fmoSamples = useMemo(
     () => s.study.samples.filter((a) => a.role === 'fmo'),
     [s.study.samples],
@@ -904,7 +917,7 @@ export function CanvasWorkspace() {
       {!s.zen && <Options hasFmo={fmoSamples.length > 0} fmoMatch={!!matchedFmo} firstFmoCh={firstFmoCh} />}
       <div className={'plots ' + (grid && !s.zen ? 'six' : '')}>
         <section className="card primaryPlot">
-          <PlotHeader />
+          <PlotHeader onFullscreen={() => setFullscreenPlot(true)} />
           <CytoPlot v={v} gate={gate} lut={lut} fmo={fmoGuide} />
           {s.tool !== 'select' ? (
             <div className="drawHint">
@@ -932,6 +945,29 @@ export function CanvasWorkspace() {
         {!popout && !s.zen && <Progression grid={grid} />}
       </div>
       {!popout && !s.zen && <Ribbon />}
+      {fullscreenPlot && (
+        <div
+          className="osiFullscreenModal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Full-screen plot"
+          data-testid="osi-fullscreen-plot-modal"
+        >
+          <div className="osiFullscreenBar row spread">
+            <strong>{gate?.name ?? 'All Events'} · {s.sample.name}</strong>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setFullscreenPlot(false)}
+            >
+              Done
+            </button>
+          </div>
+          <div className="osiFullscreenBody">
+            <CytoPlot v={v} gate={gate} lut={lut} fmo={fmoGuide} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

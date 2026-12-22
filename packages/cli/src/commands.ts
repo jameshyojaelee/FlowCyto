@@ -9,6 +9,7 @@ import {
   analyzeStudy,
   applyCompensation,
   applyGateTemplate,
+  buildCohortFeatureMatrix,
   buildCompensationMatrix,
   buildNotionPagePayload,
   checkFmoBoundary,
@@ -23,6 +24,7 @@ import {
   diffFcsHeaders,
   diffWorkspaces,
   evaluateGateDag,
+  executeCytoTool,
   exportEventsCsv,
   exportNotionMarkdown,
   exportPlotPdf,
@@ -32,6 +34,7 @@ import {
   exportRFlowCoreScript,
   exportStatsTable,
   extractSpectralSignatures,
+  findSampleMetadata,
   GateNodeSchema,
   migrateWorkspace,
   listAcsFcsKeys,
@@ -44,6 +47,7 @@ import {
   publishReportToNotion,
   renderAsciiPlot,
   resolveChannelIndex,
+  runCohortStatisticalSuite,
   runFlowSom,
   runLeidenClustering,
   runPca,
@@ -57,8 +61,12 @@ import {
   writeFcs,
   writeGatingMl,
   writeWsp,
+  type CohortDatasetEntry,
+  type CohortDesign,
+  type CohortStatisticsResult,
   type ColormapName,
   type CompensationMatrix,
+  type CytoToolContext,
   type CytoToolName,
   type FcsDataset,
   type FlowCytoWorkspace,
@@ -69,6 +77,7 @@ import {
   type NotionReportInput,
   type PanelDiagnosticsResult,
   type PopulationStats,
+  type SampleMetadataRow,
   type SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
 import {
@@ -197,6 +206,14 @@ const VALUE_FLAGS = new Set([
   'embed-url',
   'notes',
   'repeats',
+  'events-per-sample',
+  'cluster',
+  'meta-clusters',
+  'save-codebook',
+  'anchors',
+  'out-dir',
+  'design',
+  'post-hoc',
 ]);
 
 function resolveCliWsEndpoint(flags: Record<string, string | boolean>): {
@@ -545,6 +562,16 @@ function prepareDatasetForEvaluation(
     return {
       dataset: ds,
       compensated: false,
+      unmixed: false,
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
+  // Batch normalization runs last; correcting its output again would undo the alignment
+  if (ds.keywords.FLOWCYTO_BATCH_NORMALIZED) {
+    return {
+      dataset: ds,
+      compensated: isDatasetAlreadyCompensated(ds),
       unmixed: false,
       appliedEmbeddedSpillover: false,
     };
@@ -1420,6 +1447,207 @@ function numFlag(flags: Record<string, string | boolean>, key: string, fallback?
   return n;
 }
 
+function intFlag(flags: Record<string, string | boolean>, key: string): number | undefined {
+  const n = numFlag(flags, key);
+  if (n !== undefined && !Number.isInteger(n)) {
+    throw new CliError(`--${key} must be an integer`, EXIT_USAGE);
+  }
+  return n;
+}
+
+function listFlag(flags: Record<string, string | boolean>, key: string): string[] | undefined {
+  const raw = strFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const items = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (items.length === 0) throw new CliError(`--${key} must not be empty`, EXIT_USAGE);
+  return items;
+}
+
+function choiceFlag<T extends string>(
+  flags: Record<string, string | boolean>,
+  key: string,
+  choices: readonly T[],
+): T | undefined {
+  const raw = flags[key];
+  if (raw === undefined) return undefined;
+  const match = choices.find((c) => c === raw);
+  if (match === undefined) {
+    throw new CliError(`Unknown --${key} "${String(raw)}" (expected ${choices.join('|')})`, EXIT_USAGE);
+  }
+  return match;
+}
+
+interface PreparedCohortFile {
+  fp: string;
+  key: string;
+  safeStem: string;
+  dataset: FcsDataset;
+  prepared: PreparedDatasetResult;
+}
+
+function loadCohortFiles(
+  paths: Iterable<string>,
+  ws: FlowCytoWorkspace,
+  options: { rawFlag: boolean; hasExplicitWorkspace: boolean },
+): PreparedCohortFile[] {
+  return disambiguateSampleFiles([...paths]).map((file) => {
+    const prepared = prepareDatasetForEvaluation(loadDatasetFile(file.fp), ws, {
+      ...options,
+      sampleKey: file.key,
+    });
+    return { ...file, dataset: prepared.dataset, prepared };
+  });
+}
+
+/**
+ * Save the corrections applied to each file into a workspace this command is creating. Embedded spillover
+ * is only auto-applied when no workspace exists, so without this a rerun would analyze raw data.
+ */
+function recordAppliedCorrections(ws: FlowCytoWorkspace, files: readonly PreparedCohortFile[]): void {
+  for (const { key, dataset, prepared } of files) {
+    let { compMatrix } = prepared;
+    const { unmixingModel, appliedEmbeddedSpillover } = prepared;
+    // File keys are unique; the default ID uses $FIL, which may repeat
+    if (compMatrix && appliedEmbeddedSpillover) compMatrix = { ...compMatrix, id: `embedded_${key}` };
+    if (compMatrix && !ws.compensationMatrices.some((m) => m.id === compMatrix.id)) {
+      ws.compensationMatrices.push(compMatrix);
+    }
+    if (unmixingModel && !ws.unmixingModels.some((m) => m.id === unmixingModel.id)) {
+      ws.unmixingModels.push(unmixingModel);
+    }
+    ws.samples.push({
+      id: key,
+      name: dataset.sampleName,
+      groupId: 'all_samples',
+      modality: dataset.modality,
+      eventCount: dataset.eventCount,
+      ...(compMatrix ? { compensationId: compMatrix.id } : {}),
+      ...(unmixingModel ? { unmixingId: unmixingModel.id } : {}),
+    });
+  }
+}
+
+/** Run a registry tool, reporting invalid option values as usage errors. */
+function runCohortTool(
+  name: 'cohort_highdim' | 'batch_normalize',
+  input: Record<string, unknown>,
+  ctx: CytoToolContext,
+): unknown {
+  const checked = CYTO_TOOLS[name].inputSchema.safeParse(input);
+  if (!checked.success) {
+    throw new CliError(
+      `Invalid options: ${checked.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+      EXIT_USAGE,
+    );
+  }
+  return executeCytoTool(name, input, ctx);
+}
+
+/** Metadata row for a loaded file; workspaces may key rows by sample ID, file name, or sample name. */
+function findCliMetadata(
+  ws: FlowCytoWorkspace,
+  key: string,
+  dataset: FcsDataset,
+): SampleMetadataRow | undefined {
+  const rows = ws.sampleMetadata ?? [];
+  const refId = findWorkspaceSampleRef(ws, dataset, key)?.id;
+  return rows.find((r) => r.sampleId === key || r.sampleId === refId) ?? findSampleMetadata(rows, key, dataset);
+}
+
+/** Donor token in a file name, e.g. "Donor1" in PBMC_Stim_Donor1.fcs; undefined unless exactly one. */
+function donorFromFileName(key: string): string | undefined {
+  const stem = path.basename(key, path.extname(key));
+  const found = new Set(
+    Array.from(stem.matchAll(/(?:^|[^a-z0-9])((?:donor|subject|patient|mouse)[-_ ]?[a-z0-9]+)(?![a-z0-9])/gi), (m) =>
+      m[1].toLowerCase().replace(/[-_ ]/g, ''),
+    ),
+  );
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
+interface CompareTestPlan {
+  design: CohortDesign;
+  nonParametric: boolean;
+  postHoc?: 'tukey' | 'dunnett';
+}
+
+/** Statistical options of `compare`; null when none was given, which keeps the original behavior. */
+function parseCompareTestPlan(flags: Record<string, string | boolean>): CompareTestPlan | null {
+  const paired = Boolean(flags.paired);
+  const nonParametric = Boolean(flags['non-parametric']);
+  const requested = choiceFlag(flags, 'design', [
+    'two-group-unpaired',
+    'two-group-paired',
+    'multi-group-anova',
+    'multi-group-kruskal',
+  ] as const);
+  const postHoc = choiceFlag(flags, 'post-hoc', ['tukey', 'dunnett'] as const);
+  if (!paired && !nonParametric && !requested && !postHoc) return null;
+  const design = requested ?? (paired ? 'two-group-paired' : 'two-group-unpaired');
+  if (paired && design !== 'two-group-paired') {
+    throw new CliError(`--paired conflicts with --design ${design}`, EXIT_USAGE);
+  }
+  if (postHoc && (design !== 'multi-group-anova' || nonParametric)) {
+    throw new CliError('--post-hoc requires --design multi-group-anova without --non-parametric', EXIT_USAGE);
+  }
+  if (postHoc === 'dunnett' && typeof flags.baseline !== 'string') {
+    throw new CliError('--post-hoc dunnett requires --baseline to name the control group', EXIT_USAGE);
+  }
+  return { design, nonParametric, postHoc };
+}
+
+type LabeledSample = CohortDatasetEntry & { condition: string };
+
+/** Per-gate tests on % parent, over the same gates and QC masks as the comparison table. */
+function runCompareTests(
+  ws: FlowCytoWorkspace,
+  samples: readonly LabeledSample[],
+  plan: CompareTestPlan,
+  baselineCondition: string | undefined,
+) {
+  const metadata = samples.map((s): SampleMetadataRow => ({
+    sampleId: s.id,
+    sampleName: s.dataset.sampleName,
+    condition: s.condition,
+    donor: findCliMetadata(ws, s.id, s.dataset)?.donor || donorFromFileName(s.id),
+  }));
+  if (plan.design === 'two-group-paired') {
+    const missing = metadata.filter((m) => !m.donor).map((m) => m.sampleId);
+    if (missing.length > 0) {
+      throw new CliError(
+        `Paired tests need a donor for every sample, from workspace sampleMetadata or a file-name token such as "Donor1"; missing for: ${missing.join(', ')}`,
+        EXIT_USAGE,
+      );
+    }
+  }
+  const { features, warnings } = buildCohortFeatureMatrix(samples, ws.gates, { transforms: ws.transforms });
+  const suite: CohortStatisticsResult = runCohortStatisticalSuite(features, metadata, {
+    ...plan,
+    baselineCondition,
+  });
+  return {
+    metric: 'pctParent' as const,
+    ...suite,
+    samples: metadata.map(({ sampleId, condition, donor }) => ({ sampleId, condition, donor })),
+    rows: suite.rows.map((row, i) => ({ ...features[i], ...row })),
+    warnings: [...warnings, ...suite.warnings],
+  };
+}
+
+function formatCompareTests(stats: ReturnType<typeof runCompareTests>): string[] {
+  const num = (v: number | null): string => (v === null ? 'n/a' : v.toPrecision(3));
+  return [
+    `Statistics (${stats.test}, ${stats.conditions.join(' vs ')}, ${stats.testedFeatures} population(s) tested):`,
+    ...stats.rows.flatMap((r) => [
+      `  ${r.feature}: ${stats.statisticName}=${num(r.statistic)} p=${num(r.pValue)} q=${num(r.qValue)}${r.significant ? ' *' : ''}`,
+      ...r.comparisons
+        .filter((c) => c.significant)
+        .map((c) => `    ${c.groupA} vs ${c.groupB}: adjusted p=${num(c.adjustedPValue)}`),
+    ]),
+    ...stats.warnings.map((w) => `  Warning: ${w}`),
+  ];
+}
+
 export const CLI_HELP_TEXT = `flowcyto — Open-source AI-native flow cytometry workbench CLI
 
 Usage:
@@ -1433,12 +1661,18 @@ Commands:
   gate <sample>                 Propose, add, evaluate gates, or audit FMO (--propose [--fmo <f>] [--unstained <f>])
   analyze <files...>            One-shot study pipeline (QC, comp, gates, FMO audit, comparison, diagnostics)
   compare <files...>            Compare baseline vs treatment population frequencies & MFIs (--baseline <pat>)
+                                Tests: [--paired] [--non-parametric] [--design two-group-unpaired|two-group-paired|
+                                multi-group-anova|multi-group-kruskal] [--post-hoc tukey|dunnett]
   diagnose <sample>             Audit margins, spillover condition number, SSM hotspots, transforms & controls
   notion <export|publish>       Export Markdown/API blocks or publish report with PNG plots to Notion
   schema [tool]                 Inspect machine-readable tool schemas and flags for AI agents
   apply-template <files...>     Headless batch template pipeline (--template <id|json> --out <dir> [--raw])
   stats <files...>              Population stats (--format table|csv|tsv|prism|json [--raw])
   dimred <sample>               PCA, UMAP, FlowSOM, or Leiden (--method pca|umap|flowsom|leiden)
+  cohort-dimred <files...>      Joint multi-sample map and clusters (--method umap|pca --cluster flowsom|leiden
+                                [--events-per-sample 2000] [--meta-clusters 8] [--save-codebook <ws>] [--out <json>])
+  batch-norm <files...>         CytoNorm batch correction (--anchors <batch=file,...> [--channels <ch,...>]
+                                [--clusters 5] [--out-dir <dir>] [--workspace <ws>])
   cell-cycle <sample>           DNA content cell-cycle model (--dna-channel <ch> [--gate <id>])
   proliferation <sample>        CFSE/CTV generation proliferation model (--dye-channel <ch> [--max-generations <n>])
   bead-assay <sample>           Multiplex cytokine bead assay (--apc-channel <ch> --pe-channel <ch>)
@@ -2406,6 +2640,247 @@ export async function runCli(argv: string[]): Promise<number> {
       return EXIT_OK;
     }
 
+    case 'cohort-dimred': {
+      if (positionals.length === 0) {
+        throw new CliError(
+          'Usage: flowcyto cohort-dimred <files...> [--workspace <ws>] [--events-per-sample 2000] [--method umap|pca] [--cluster flowsom|leiden] [--meta-clusters 8] [--seed 42] [--channels <ch1,ch2>] [--gate <id>] [--baseline <condition> --treatment <condition> [--paired]] [--save-codebook <ws>] [--out <json>] [--raw]',
+          EXIT_USAGE,
+        );
+      }
+      const embeddingMethod = choiceFlag(flags, 'method', ['umap', 'pca'] as const) ?? 'umap';
+      const clusterMethod = choiceFlag(flags, 'cluster', ['flowsom', 'leiden'] as const) ?? 'flowsom';
+      const codebookPath = strFlag(flags, 'save-codebook');
+      if (codebookPath && clusterMethod !== 'flowsom') {
+        throw new CliError('--save-codebook requires --cluster flowsom', EXIT_USAGE);
+      }
+      const codebookWsExists = Boolean(codebookPath && fs.existsSync(path.resolve(codebookPath)));
+      // Without --workspace, analyze under the gates and transforms of the workspace that receives the codebook
+      const { workspace: ws, loadedFromDisk } = loadExistingWorkspaceOrThrow(
+        parsed.workspacePath ?? (codebookWsExists ? codebookPath : undefined),
+      );
+      const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
+      const loaded = loadCohortFiles(new Set(files.map((f) => path.resolve(f))), ws, {
+        rawFlag: Boolean(flags.raw),
+        hasExplicitWorkspace: loadedFromDisk,
+      });
+      const datasets = new Map(loaded.map((l) => [l.key, l.dataset]));
+      if (datasets.size === 0) throw new CliError('No FCS/LMD files found', EXIT_USAGE);
+      // Rows re-keyed to this run's file keys, so names resolve the same way as in other commands
+      const metadata = [...datasets].flatMap(([key, ds]) => {
+        const row = findCliMetadata(ws, key, ds);
+        return row ? [{ ...row, sampleId: key }] : [];
+      });
+      const ctx: CytoToolContext = { datasets, workspace: { ...ws, sampleMetadata: metadata }, actor: 'cli' };
+      const outPath = strFlag(flags, 'out');
+      const { eventData, ...result } = runCohortTool(
+        'cohort_highdim',
+        {
+          sampleIds: [...datasets.keys()],
+          channels: listFlag(flags, 'channels'),
+          gateId: strFlag(flags, 'gate'),
+          eventsPerSample: intFlag(flags, 'events-per-sample'),
+          embeddingMethod,
+          clusterMethod,
+          metaClusters: intFlag(flags, 'meta-clusters'),
+          gridSize: intFlag(flags, 'grid-size'),
+          nNeighbors: intFlag(flags, 'n-neighbors'),
+          nEpochs: intFlag(flags, 'n-epochs'),
+          minDist: numFlag(flags, 'min-dist'),
+          resolution: numFlag(flags, 'resolution'),
+          seed: intFlag(flags, 'seed'),
+          baselineCondition: strFlag(flags, 'baseline'),
+          treatmentCondition: strFlag(flags, 'treatment'),
+          paired: flags.paired ? true : undefined,
+          saveCodebook: Boolean(codebookPath),
+          includeEventData: Boolean(outPath),
+        },
+        ctx,
+      ) as Record<string, unknown> & {
+        totalEvents: number;
+        channels: string[];
+        clusterCount: number;
+        clusterSizes: number[];
+        warnings: string[];
+        eventData?: unknown;
+      };
+
+      if (codebookPath) {
+        const saved = ctx.workspace.flowSomCodebooks!.at(-1)!;
+        const target = loadWorkspaceOrNew(codebookPath);
+        if (!codebookWsExists) recordAppliedCorrections(target, loaded);
+        target.flowSomCodebooks = [...(target.flowSomCodebooks ?? []).filter((c) => c.id !== saved.id), saved];
+        target.provenance.push(ctx.workspace.provenance.at(-1)!);
+        target.updatedAt = new Date().toISOString();
+        saveWorkspaceIfRequested(codebookPath, target);
+        await maybeSync(parsed, 'workspace:update', {
+          tool: 'cohort_highdim',
+          gates: target.gates,
+          workspace: target,
+        });
+      }
+      if (outPath) writeCliOutputFile(outPath, JSON.stringify({ ...result, eventData }, null, 2));
+      const payload = { ...result, codebookFile: codebookPath ?? null, outputFile: outPath ?? null };
+      emitOutput(
+        parsed,
+        payload,
+        [
+          `Cohort ${embeddingMethod.toUpperCase()} + ${clusterMethod}: ${datasets.size} sample(s), ${result.totalEvents} events, ${result.channels.length} channels, ${result.clusterCount} clusters`,
+          ...result.clusterSizes.map(
+            (n, c) => `  Cluster ${c + 1}: ${n} events (${((100 * n) / result.totalEvents).toFixed(1)}%)`,
+          ),
+          ...(codebookPath ? [`Saved FlowSOM codebook -> ${codebookPath}`] : []),
+          ...(outPath ? [`Saved per-event map -> ${outPath}`] : []),
+          ...result.warnings.map((w) => `Warning: ${w}`),
+        ].join('\n'),
+      );
+      return EXIT_OK;
+    }
+
+    case 'batch-norm': {
+      const anchorArgs = listFlag(flags, 'anchors');
+      if (positionals.length === 0 || !anchorArgs) {
+        throw new CliError(
+          'Usage: flowcyto batch-norm <files...> --anchors <batch=file,...> [--channels <ch1,ch2>] [--clusters 5] [--seed 42] [--out-dir <dir>] [--workspace <ws>] [--raw]',
+          EXIT_USAGE,
+        );
+      }
+      const anchorPaths = new Map<string, string>();
+      for (const arg of anchorArgs) {
+        const eq = arg.indexOf('=');
+        const batchId = arg.slice(0, eq).trim();
+        const file = arg.slice(eq + 1).trim();
+        if (eq < 1 || !batchId || !file) {
+          throw new CliError(`Invalid --anchors entry "${arg}" (expected batch=file)`, EXIT_USAGE);
+        }
+        if (anchorPaths.has(batchId)) {
+          throw new CliError(`Batch "${batchId}" has more than one anchor`, EXIT_USAGE);
+        }
+        if (!fs.existsSync(path.resolve(file))) throw new CliError(`File not found: ${file}`, EXIT_ERROR);
+        anchorPaths.set(batchId, path.resolve(file));
+      }
+      if (anchorPaths.size < 2) throw new CliError('--anchors needs at least 2 batches', EXIT_USAGE);
+
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
+      const ws = loadWorkspaceOrNew(parsed.workspacePath);
+      const targetPaths = new Set(
+        positionals
+          .flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }))
+          .map((f) => path.resolve(f)),
+      );
+      const loaded = loadCohortFiles(new Set([...targetPaths, ...anchorPaths.values()]), ws, {
+        rawFlag: Boolean(flags.raw),
+        hasExplicitWorkspace: hasExistingWs,
+      });
+      const keyOf = new Map(loaded.map((l) => [l.fp, l.key]));
+
+      // Batch of each file: its anchor role, else workspace metadata, else a batch ID in its file name
+      const batchSources = new Map<string, 'anchor' | 'metadata' | 'file-name'>();
+      const targets = loaded.filter((l) => targetPaths.has(l.fp));
+      const sampleBatchMap = Object.fromEntries(
+        targets.map(({ fp, key, dataset }) => {
+          const anchorBatch = [...anchorPaths].find(([, p]) => p === fp)?.[0];
+          if (anchorBatch !== undefined) {
+            batchSources.set(key, 'anchor');
+            return [key, anchorBatch];
+          }
+          const metaBatch = findCliMetadata(ws, key, dataset)?.batch;
+          if (metaBatch) {
+            batchSources.set(key, 'metadata');
+            return [key, metaBatch];
+          }
+          const name = path.basename(fp, path.extname(fp)).toLowerCase();
+          const isToken = (id: string): boolean => {
+            const at = id.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`(?:^|[^a-z0-9])${at}(?:$|[^a-z0-9])`).test(name);
+          };
+          const hits = [...anchorPaths.keys()].filter(isToken);
+          if (hits.length !== 1) {
+            throw new CliError(
+              `Cannot tell which batch "${key}" belongs to: ${hits.length === 0 ? 'no batch ID' : `several batch IDs (${hits.join(', ')})`} in its file name and no batch in workspace sampleMetadata (batches: ${[...anchorPaths.keys()].join(', ')})`,
+              EXIT_USAGE,
+            );
+          }
+          batchSources.set(key, 'file-name');
+          return [key, hits[0]];
+        }),
+      );
+
+      const outDir = strFlag(flags, 'out-dir');
+      const outFiles = new Map(
+        outDir ? targets.map((t) => [t.key, path.resolve(outDir, `${t.safeStem}_norm.fcs`)]) : [],
+      );
+      const overwritten = [...outFiles.values()].filter((f) => keyOf.has(f));
+      if (overwritten.length > 0) {
+        throw new CliError(`Refusing to overwrite input file(s): ${overwritten.join(', ')}`, EXIT_USAGE);
+      }
+
+      const ctx: CytoToolContext = {
+        datasets: new Map(loaded.map((l) => [l.key, l.dataset])),
+        workspace: ws,
+        actor: 'cli',
+      };
+      const result = runCohortTool(
+        'batch_normalize',
+        {
+          anchorBatchMap: Object.fromEntries([...anchorPaths].map(([b, p]) => [b, keyOf.get(p)!])),
+          sampleBatchMap,
+          channels: listFlag(flags, 'channels'),
+          numClusters: intFlag(flags, 'clusters'),
+          seed: intFlag(flags, 'seed'),
+          inPlace: true,
+        },
+        ctx,
+      ) as Record<string, unknown> & {
+        modelId: string;
+        batches: unknown[];
+        channels: string[];
+        anchorEmd: {
+          meanBefore: number;
+          meanAfter: number;
+          channels: Array<{ channel: string; emdBefore: number; emdAfter: number }>;
+        };
+        normalizedSamples: Array<{ sampleId: string; batchId: string; channelShifts: unknown }>;
+        warnings: string[];
+      };
+      for (const [key, file] of outFiles) {
+        writeCliOutputFile(file, writeFcs(ctx.datasets.get(key)!, { version: 'FCS3.1' }));
+      }
+      if (!hasExistingWs) recordAppliedCorrections(ws, loaded);
+      saveWorkspaceIfRequested(parsed.workspacePath, ws);
+      if (parsed.workspacePath) {
+        await maybeSync(parsed, 'workspace:update', { tool: 'batch_normalize', gates: ws.gates, workspace: ws });
+      }
+
+      const { inPlace: _inPlace, normalizedSamples, ...summary } = result;
+      const samples = normalizedSamples.map(({ sampleId, batchId, channelShifts }) => ({
+        sampleId,
+        batchId,
+        batchSource: batchSources.get(sampleId),
+        outputFile: outFiles.get(sampleId) ?? null,
+        channelShifts,
+      }));
+      const payload = { ...summary, samples, workspaceFile: parsed.workspacePath ?? null };
+      emitOutput(
+        parsed,
+        payload,
+        [
+          `CytoNorm ${result.modelId}: ${result.batches.length} batches, ${result.channels.length} channels`,
+          `Anchor EMD (mean over channels): ${result.anchorEmd.meanBefore.toFixed(4)} -> ${result.anchorEmd.meanAfter.toFixed(4)}`,
+          ...result.anchorEmd.channels.map(
+            (c) => `  ${c.channel}: ${c.emdBefore.toFixed(4)} -> ${c.emdAfter.toFixed(4)}`,
+          ),
+          ...samples.map(
+            (s) => `  ${s.sampleId} [batch ${s.batchId}, from ${s.batchSource}]${s.outputFile ? ` -> ${s.outputFile}` : ''}`,
+          ),
+          ...(outDir ? [] : ['No files written; pass --out-dir to save normalized FCS files.']),
+          ...result.warnings.map((w) => `Warning: ${w}`),
+        ].join('\n'),
+      );
+      return EXIT_OK;
+    }
+
     case 'cell-cycle': {
       if (positionals.length === 0) {
         throw new CliError(
@@ -3136,7 +3611,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'compare': {
       if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto compare <files-or-dir...> [--workspace <ws.flowcyto.json>] [--baseline <pat>] [--treatment <pat>] [--raw]',
+          'Usage: flowcyto compare <files-or-dir...> [--workspace <ws.flowcyto.json>] [--baseline <pat>] [--treatment <pat>] [--paired] [--non-parametric] [--design <design>] [--post-hoc tukey|dunnett] [--raw]',
           EXIT_USAGE,
         );
       }
@@ -3144,6 +3619,8 @@ export async function runCli(argv: string[]): Promise<number> {
       if (files.length < 2) {
         throw new CliError('compare requires at least 2 FCS/LMD files', EXIT_USAGE);
       }
+      const testPlan = parseCompareTestPlan(flags);
+      const multiGroup = testPlan?.design.startsWith('multi-group') ?? false;
       const hasExistingWs = Boolean(
         parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
       );
@@ -3195,8 +3672,41 @@ export async function runCli(argv: string[]): Promise<number> {
 
       let baseline: Array<{ id: string; dataset: FcsDataset; rootMask?: Uint8Array }>;
       let treatment: Array<{ id: string; dataset: FcsDataset; rootMask?: Uint8Array }>;
+      const baselineLabel = strFlag(flags, 'baseline') ?? 'baseline';
+      let conditionOf = (id: string): string =>
+        baseline.some((s) => s.id === id) ? baselineLabel : (strFlag(flags, 'treatment') ?? 'treatment');
 
-      if (basePat?.length || treatPat?.length) {
+      if (multiGroup && !treatPat?.length) {
+        // Groups come from workspace metadata; --baseline, if given, names the control condition
+        const labels = new Map(
+          pool.map((s) => [s.id, findCliMetadata(ws, s.id, s.dataset)?.condition.trim() ?? '']),
+        );
+        const unlabeled = pool.filter((s) => !labels.get(s.id)).map((s) => s.id);
+        if (unlabeled.length > 0) {
+          throw new CliError(
+            `${testPlan!.design} needs groups: pass one --treatment pattern per group (comma-separated) with --baseline, or set a condition in workspace sampleMetadata for: ${unlabeled.join(', ')}`,
+            EXIT_USAGE,
+          );
+        }
+        const conditions = [...new Set(labels.values())];
+        if (flags.baseline !== undefined && !conditions.includes(baselineLabel)) {
+          throw new CliError(
+            `--baseline "${baselineLabel}" is not a metadata condition (found: ${conditions.join(', ')})`,
+            EXIT_USAGE,
+          );
+        }
+        const control = flags.baseline !== undefined ? baselineLabel : conditions[0];
+        conditionOf = (id) => labels.get(id)!;
+        const arm = (inControl: boolean) =>
+          pool
+            .filter((s) => (conditionOf(s.id) === control) === inControl)
+            .map(({ id, dataset, rootMask }) => ({ id, dataset, rootMask }));
+        baseline = arm(true);
+        treatment = arm(false);
+        if (treatment.length === 0) {
+          throw new CliError(`Only one condition in sampleMetadata: ${control}`, EXIT_USAGE);
+        }
+      } else if (basePat?.length || treatPat?.length) {
         const searchPool = loadedAll;
         const matchedBase = basePat?.length
           ? searchPool.filter((s) => matchesAny(s, basePat))
@@ -3233,6 +3743,24 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         baseline = matchedBase.map(({ id, dataset, rootMask }) => ({ id, dataset, rootMask }));
         treatment = matchedTreat.map(({ id, dataset, rootMask }) => ({ id, dataset, rootMask }));
+        if (multiGroup) {
+          const labels = new Map(matchedBase.map((s) => [s.id, baselineLabel]));
+          for (const s of matchedTreat) {
+            const hits = treatPat!.filter((p) => matchesAny(s, [p]));
+            if (hits.length > 1) {
+              throw new CliError(
+                `"${s.id}" matches several --treatment groups (${hits.join(', ')}); make the patterns distinct`,
+                EXIT_USAGE,
+              );
+            }
+            labels.set(s.id, hits[0]);
+          }
+          const empty = treatPat!.filter((p) => ![...labels.values()].includes(p));
+          if (empty.length > 0) {
+            throw new CliError(`--treatment group(s) matched 0 samples: ${empty.join(', ')}`, EXIT_USAGE);
+          }
+          conditionOf = (id) => labels.get(id)!;
+        }
       } else {
         throw new CliError(
           `compare requires explicit cohort group patterns (--baseline <pattern> and/or --treatment <pattern>) to avoid an arbitrary 50/50 split (available samples: ${pool.map((s) => s.id).join(', ')})`,
@@ -3256,12 +3784,26 @@ export async function runCli(argv: string[]): Promise<number> {
         minAbsDeltaPct: numFlag(flags, 'min-delta-pct', 0),
         excludeQc,
       });
+      const cohortStatistics = testPlan
+        ? runCompareTests(
+            ws,
+            [...baseline, ...treatment].map((s) => ({ ...s, condition: conditionOf(s.id) })),
+            testPlan,
+            multiGroup && flags.baseline === undefined ? undefined : baselineLabel,
+          )
+        : undefined;
+      // With metadata groups and no control, "baseline vs treatment" would be an arbitrary split
+      if (cohortStatistics && flags.baseline === undefined && flags.treatment === undefined) {
+        emitOutput(parsed, { cohortStatistics }, formatCompareTests(cohortStatistics).join('\n'));
+        return EXIT_OK;
+      }
       emitOutput(
         parsed,
-        cmp,
+        cohortStatistics ? { ...cmp, cohortStatistics } : cmp,
         [
           `Cohort Comparison (${baseline.length} baseline vs ${treatment.length} treatment):`,
           ...cmp.topShifts.slice(0, 8).map((r) => `  ${r.gateName}: ${r.baselineMeanPct}% -> ${r.treatmentMeanPct}% (${r.deltaPctParent >= 0 ? '+' : ''}${r.deltaPctParent}%)`),
+          ...(cohortStatistics ? formatCompareTests(cohortStatistics) : []),
         ].join('\n'),
       );
       return EXIT_OK;
@@ -3699,6 +4241,8 @@ export async function runCli(argv: string[]): Promise<number> {
         'cell-cycle': 'cell_cycle',
         'bead-assay': 'bead_assay',
         verify: 'verify_reproducibility',
+        'cohort-dimred': 'cohort_highdim',
+        'batch-norm': 'batch_normalize',
       };
       if (targetTool) {
         const resolvedName = allSchemas[targetTool]
@@ -3732,6 +4276,8 @@ export async function runCli(argv: string[]): Promise<number> {
           'apply-template',
           'stats',
           'dimred',
+          'cohort-dimred',
+          'batch-norm',
           'cell-cycle',
           'proliferation',
           'bead-assay',

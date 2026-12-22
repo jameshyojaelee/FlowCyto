@@ -1,9 +1,13 @@
 pub mod accel;
 pub mod agent_installer;
+pub mod highdim_accel;
 pub mod vault;
 pub mod ws_bridge;
 
 use accel::{bin_2d_parallel_with_options, summarize_fcs31_file, Bin2DResult, FcsSummary};
+use highdim_accel::{
+    build_knn_nndescent_parallel, run_flowsom_parallel, FlowSomAccelResult, KnnGraphResult,
+};
 use agent_installer::{
     inspect_agent_statuses, install_targets_with_context, AgentStatus, AgentTarget, InstallReport,
 };
@@ -1439,6 +1443,58 @@ pub mod commands {
         .map_err(|e| format!("failed to join accel_bin_2d task: {e}"))?
     }
 
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accel_flowsom(
+        window: tauri::WebviewWindow,
+        features: Vec<f32>,
+        n_events: usize,
+        n_dims: usize,
+        grid_size: Option<usize>,
+        meta_clusters: Option<usize>,
+        epochs: Option<usize>,
+        seed: Option<u64>,
+    ) -> Result<FlowSomAccelResult, String> {
+        require_main_window(&window)?;
+        let grid_size = grid_size.unwrap_or(10);
+        let meta_clusters = meta_clusters.unwrap_or(8);
+        let epochs = epochs.unwrap_or(10);
+        let seed = seed.unwrap_or(42);
+        tauri::async_runtime::spawn_blocking(move || {
+            run_flowsom_parallel(
+                &features,
+                n_events,
+                n_dims,
+                grid_size,
+                meta_clusters,
+                epochs,
+                seed,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join accel_flowsom task: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn accel_knn_graph(
+        window: tauri::WebviewWindow,
+        features: Vec<f32>,
+        n_events: usize,
+        n_dims: usize,
+        k: usize,
+        seed: Option<u64>,
+    ) -> Result<KnnGraphResult, String> {
+        require_main_window(&window)?;
+        let seed = seed.unwrap_or(42);
+        tauri::async_runtime::spawn_blocking(move || {
+            build_knn_nndescent_parallel(&features, n_events, n_dims, k, seed)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("failed to join accel_knn_graph task: {e}"))?
+    }
+
     pub fn install_agent_configs_ipc(
         targets: Vec<AgentTarget>,
         config_dir: Option<String>,
@@ -1801,45 +1857,74 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn check_latest_release(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    pub async fn check_latest_release(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<Option<String>, String> {
         require_main_window(&window)?;
+        if state.is_strict_offline() {
+            return Ok(None);
+        }
         tauri::async_runtime::spawn_blocking(|| {
-            const RELEASE_API: &str =
+            let os = if cfg!(target_os = "macos") {
+                "macos"
+            } else if cfg!(target_os = "windows") {
+                "windows"
+            } else {
+                "linux"
+            };
+            let arch = if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else if cfg!(target_arch = "x86_64") {
+                "x64"
+            } else {
+                "unknown"
+            };
+            let current_version = env!("CARGO_PKG_VERSION");
+            let user_agent = format!("FlowCyto/{current_version}");
+            let osi_url = format!(
+                "https://openscienceinfra.com/api/updates/flowcyto?v={current_version}&os={os}&arch={arch}"
+            );
+            const GITHUB_RELEASE_API: &str =
                 "https://api.github.com/repos/jameshyojaelee/FlowCyto/releases/latest";
-            let mut cmd = std::process::Command::new("curl");
-            cmd.args([
-                "-fsSL",
-                "--max-time",
-                "4",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "User-Agent: FlowCyto-Desktop",
-                RELEASE_API,
-            ]);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let Ok(output) = cmd.output() else {
-                return None;
+
+            let fetch_tag = |endpoint: &str| -> Option<String> {
+                let mut cmd = std::process::Command::new("curl");
+                cmd.args([
+                    "-fsSL",
+                    "--max-time",
+                    "4",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    &format!("User-Agent: {user_agent}"),
+                    endpoint,
+                ]);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let output = cmd.output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let json = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+                if json.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || json
+                        .get("prerelease")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    return None;
+                }
+                json.get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
             };
-            if !output.status.success() {
-                return None;
-            }
-            let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-                return None;
-            };
-            if json.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
-                || json.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
-            {
-                return None;
-            }
-            json.get("tag_name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+
+            fetch_tag(&osi_url).or_else(|| fetch_tag(GITHUB_RELEASE_API))
         })
         .await
         .map_err(|e| format!("release check failed: {e}"))
@@ -2114,6 +2199,8 @@ pub fn run() {
                 commands::vault_read_fcs,
                 commands::accel_parse_fcs_summary,
                 commands::accel_bin_2d,
+                commands::accel_flowsom,
+                commands::accel_knn_graph,
                 commands::get_agent_statuses,
                 commands::detect_local_ai_clis,
                 commands::get_strict_offline_mode,

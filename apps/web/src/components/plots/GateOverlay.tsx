@@ -8,6 +8,7 @@ import {
 } from '@flowcyto/cyto-core';
 import type { View } from '../../store/model';
 import { getState } from '../../store/windowManager';
+import { triggerHaptic } from '../../store/desktop';
 import { viewFor, type Studio } from '../../store/workspaceStore';
 import { num, pct } from '../UI';
 
@@ -411,6 +412,44 @@ export function GateOverlay({
   const pointsRef = useRef(points);
   pointsRef.current = points;
   const lastPolyAddRef = useRef<{ time: number; clientX: number; clientY: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const [penActive, setPenActive] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    xPct: number;
+    yPct: number;
+    targetGate: Shape;
+    vertexIndex: number;
+  } | null>(null);
+
+  function clearLongPress() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }
+
+  function findTouchVertexHandle(e: PointerEvent<HTMLDivElement>, activeGate: Shape): number {
+    if (e.pointerType !== 'touch') return -1;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return -1;
+    const pts = handles(activeGate).map((pt) => map(pt));
+    let bestIdx = -1;
+    let bestDist = 20; // 20px touch hit-slop per OSI mobile contract
+    for (let i = 0; i < pts.length; i++) {
+      const [nx, ny] = pts[i];
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+      const sx = rect.left + nx * rect.width;
+      const sy = rect.top + (1 - ny) * rect.height;
+      const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
   const drag = useRef<{
     from: Pt;
     fromSaved: Pt;
@@ -576,16 +615,24 @@ export function GateOverlay({
   }
   function down(e: PointerEvent<HTMLDivElement>) {
     if (!s || drag.current) return;
-    const handle = Number((e.target as HTMLElement).dataset.index ?? -1);
+    setContextMenu(null);
+    setPenActive(e.pointerType === 'pen');
+    let handle = Number((e.target as HTMLElement).dataset.index ?? -1);
+    if (handle < 0 && tool === 'select' && gate && e.pointerType === 'touch') {
+      handle = findTouchVertexHandle(e, gate);
+      if (handle >= 0) triggerHaptic('selection');
+    }
     if (tool === 'select' && gate?.type === 'polygon' && (e.altKey || e.button === 2) && handle >= 0) {
       if (gate.vertices.length > 3)
         s.edit({ ...gate, vertices: gate.vertices.filter((_, i) => i !== handle) }, true, s.gates);
       return;
     }
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
     const from = position(e);
     if (tool === 'polygon') {
-      if (points.length >= 3 && Math.hypot(points[0][0] - from[0], points[0][1] - from[1]) <= 0.025) {
+      const snapRadius = e.pointerType === 'touch' ? 0.045 : 0.025;
+      if (points.length >= 3 && Math.hypot(points[0][0] - from[0], points[0][1] - from[1]) <= snapRadius) {
+        triggerHaptic('success');
         s.add(shape(points[0], points[1]));
         setPoints([]);
         setHoverPt(null);
@@ -593,6 +640,7 @@ export function GateOverlay({
         return;
       }
       if (!points.length || Math.hypot(points.at(-1)![0] - from[0], points.at(-1)![1] - from[1]) > 0.005) {
+        triggerHaptic('light');
         setPoints([...points, from]);
         lastPolyAddRef.current = { time: Date.now(), clientX: e.clientX, clientY: e.clientY };
       }
@@ -611,6 +659,22 @@ export function GateOverlay({
     }
     const index = handle;
     const moveBody = tool === 'select' && index < 0 && !!gate && hitGateBody(gate, from, map);
+    if (e.pointerType === 'touch' && tool === 'select') {
+      const targetForMenu = index >= 0 || moveBody ? gate : findHitSibling(from);
+      if (targetForMenu) {
+        clearLongPress();
+        longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+        const xPct = clampRange(from[0], 0.12, 0.78) * 100;
+        const yPct = clampRange(1 - from[1], 0.1, 0.78) * 100;
+        const vertexIdx = index;
+        longPressTimerRef.current = window.setTimeout(() => {
+          clearLongPress();
+          cancelDrag(false);
+          triggerHaptic('medium');
+          setContextMenu({ xPct, yPct, targetGate: targetForMenu, vertexIndex: vertexIdx });
+        }, 500);
+      }
+    }
     if (tool === 'select' && index < 0 && !moveBody) {
       const sib = findHitSibling(from);
       if (sib) s.select(sib.id, s.gates, current);
@@ -641,6 +705,15 @@ export function GateOverlay({
     }
   }
   function update(e: PointerEvent<HTMLDivElement>, end = false) {
+    if (end) clearLongPress();
+    else if (longPressOriginRef.current) {
+      const moveDist = Math.hypot(
+        e.clientX - longPressOriginRef.current.x,
+        e.clientY - longPressOriginRef.current.y,
+      );
+      if (moveDist > 8) clearLongPress();
+    }
+    if (e.pointerType === 'pen' && !penActive) setPenActive(true);
     const d = drag.current;
     if (!s) return;
     if (d && e.pointerId !== d.pointerId) return;
@@ -718,10 +791,12 @@ export function GateOverlay({
       className={
         'gateOverlay' +
         (hoverBody || draggingBody ? ' hover-body' : '') +
+        (penActive ? ' pen-active' : '') +
         (s?.peeking ? ' peeking' : '')
       }
       style={{
         ...(gate?.color && { '--gate': gate.color }),
+        touchAction: 'none',
         cursor:
           tool !== 'select'
             ? 'crosshair'
@@ -747,6 +822,7 @@ export function GateOverlay({
         }
       }}
       onPointerCancel={(e) => {
+        clearLongPress();
         if (!drag.current || e.pointerId === drag.current.pointerId || e.pointerId === 0) cancelDrag(true);
       }}
       onLostPointerCapture={(e) => {
@@ -923,6 +999,62 @@ export function GateOverlay({
               ' × ' +
               fmtCoord(safeInverse(hoverPt[1], current.ty))}
         </code>
+      )}
+      {contextMenu && s && (
+        <div
+          className="gateContextMenu card"
+          role="menu"
+          data-testid="gate-context-menu"
+          style={{ left: contextMenu.xPct + '%', top: contextMenu.yPct + '%' }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <strong className="gateContextTitle">{contextMenu.targetGate.name}</strong>
+          <button
+            type="button"
+            role="menuitem"
+            className="flat"
+            onClick={() => {
+              const target = contextMenu.targetGate;
+              setContextMenu(null);
+              s.select(target.id, s.gates, current);
+              s.drillGate(target.id);
+            }}
+          >
+            Enter Subset
+          </button>
+          {contextMenu.targetGate.type === 'polygon' &&
+            contextMenu.vertexIndex >= 0 &&
+            contextMenu.targetGate.vertices.length > 3 && (
+              <button
+                type="button"
+                role="menuitem"
+                className="flat"
+                onClick={() => {
+                  const target = contextMenu.targetGate;
+                  const vi = contextMenu.vertexIndex;
+                  setContextMenu(null);
+                  if (target.type === 'polygon') {
+                    s.edit({ ...target, vertices: target.vertices.filter((_, i) => i !== vi) }, true, s.gates);
+                  }
+                }}
+              >
+                Remove Vertex
+              </button>
+            )}
+          <button
+            type="button"
+            role="menuitem"
+            className="flat warn"
+            onClick={() => {
+              const target = contextMenu.targetGate;
+              setContextMenu(null);
+              if (s.gate?.id !== target.id) s.select(target.id, s.gates, current);
+              s.remove();
+            }}
+          >
+            Delete Gate
+          </button>
+        </div>
       )}
     </div>
   );

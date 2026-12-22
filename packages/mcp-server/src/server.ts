@@ -291,6 +291,29 @@ const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
   ],
 };
 
+const STRING_LIST_SCHEMA = { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 } as const;
+
+const COHORT_METADATA_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'array',
+  minItems: 1,
+  description: 'Per-sample metadata; overrides workspace sampleMetadata for this call only',
+  items: {
+    type: 'object',
+    properties: {
+      sampleId: { type: 'string', minLength: 1 },
+      sampleName: { type: 'string', minLength: 1 },
+      condition: { type: 'string', minLength: 1 },
+      donor: { type: 'string', minLength: 1, description: 'Pairs samples and defines the independent replicate' },
+      timepoint: { type: 'string' },
+      batch: { type: 'string', minLength: 1 },
+      well: { type: 'string' },
+      replicate: { type: 'number' },
+    },
+    required: ['sampleId', 'condition'],
+    additionalProperties: false,
+  },
+};
+
 export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = {
   inspect: {
     type: 'object',
@@ -542,6 +565,82 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       excludeQc: { type: 'boolean' },
     },
   },
+  cohort_highdim: {
+    type: 'object',
+    properties: {
+      sampleIds: { ...STRING_LIST_SCHEMA, description: 'Samples to concatenate (default: every loaded dataset, including controls)' },
+      metadata: COHORT_METADATA_JSON_SCHEMA,
+      channels: { ...STRING_LIST_SCHEMA, description: 'Channel or marker names (default: fluorescence/metal channels shared by all samples)' },
+      gateId: { type: 'string', minLength: 1, description: 'Restrict every sample to this workspace gate' },
+      eventsPerSample: { type: 'integer', minimum: 20, maximum: 50000, description: 'Events drawn per sample (default 2000)' },
+      maxTotalEvents: { type: 'integer', minimum: 20, maximum: 500000 },
+      samplingMode: { type: 'string', enum: ['equal', 'proportional'] },
+      embeddingMethod: { type: 'string', enum: ['umap', 'pca'] },
+      clusterMethod: { type: 'string', enum: ['flowsom', 'leiden'] },
+      metaClusters: { type: 'integer', minimum: 2, maximum: 50 },
+      gridSize: { type: 'integer', minimum: 2, maximum: 30 },
+      nNeighbors: { type: 'integer', minimum: 2, maximum: 200 },
+      nEpochs: { type: 'integer', minimum: 1, maximum: 2000 },
+      minDist: { type: 'number', minimum: 0, maximum: 1 },
+      resolution: { type: 'number', exclusiveMinimum: 0, description: 'Leiden resolution' },
+      seed: { type: 'integer' },
+      saveCodebook: { type: 'boolean', description: 'Save the trained FlowSOM codebook to the workspace (default false)' },
+      codebookId: { type: 'string', minLength: 1, description: 'Replaces a saved codebook with the same ID (default: derived from content)' },
+      codebookName: { type: 'string', minLength: 1 },
+      baselineCondition: { type: 'string', minLength: 1, description: 'With treatmentCondition, runs differential abundance and state' },
+      treatmentCondition: { type: 'string', minLength: 1 },
+      paired: { type: 'boolean', description: 'Pair conditions by metadata donor' },
+      minCellsPerSample: { type: 'integer', minimum: 1, description: 'Events a sample needs in a cluster for its median to be tested (default 5)' },
+      includeEventData: { type: 'boolean', description: 'Also return per-event coordinates and cluster IDs (large)' },
+    },
+    additionalProperties: false,
+  },
+  batch_normalize: {
+    type: 'object',
+    properties: {
+      anchorBatchMap: {
+        type: 'object',
+        minProperties: 2,
+        additionalProperties: { type: 'string', minLength: 1 },
+        description: 'Batch ID -> sample ID or workspace-contained path of that batch\'s anchor (bridge) control',
+      },
+      channels: { ...STRING_LIST_SCHEMA, description: 'Channels to normalize (default: fluorescence/metal channels)' },
+      numClusters: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 5; lower it if clusterAbundanceWarning is set' },
+      quantiles: { type: 'array', items: { type: 'number', minimum: 0, maximum: 1 }, minItems: 2 },
+      maxAnchorEventsPerBatch: { type: 'integer', minimum: 50, maximum: 500000 },
+      seed: { type: 'integer' },
+      modelId: { type: 'string', minLength: 1, description: 'Replaces a saved model with the same ID (default: derived from content)' },
+      modelName: { type: 'string', minLength: 1 },
+      sampleIds: { ...STRING_LIST_SCHEMA, description: 'Samples to normalize (omit this and sampleBatchMap to only fit the model)' },
+      sampleBatchMap: {
+        type: 'object',
+        additionalProperties: { type: 'string', minLength: 1 },
+        description: 'Sample ID -> batch ID, for samples that are not anchors and have no metadata batch',
+      },
+      inPlace: { type: 'boolean', description: 'Replace the loaded samples instead of adding "<sampleId>_norm" copies (default false)' },
+    },
+    required: ['anchorBatchMap'],
+    additionalProperties: false,
+  },
+  cohort_stats: {
+    type: 'object',
+    properties: {
+      design: { type: 'string', enum: ['two-group-unpaired', 'two-group-paired', 'multi-group-anova', 'multi-group-kruskal'] },
+      sampleIds: { ...STRING_LIST_SCHEMA, description: 'Samples to test (default: every loaded sample that has a metadata condition)' },
+      metadata: COHORT_METADATA_JSON_SCHEMA,
+      gateIds: { ...STRING_LIST_SCHEMA, description: 'Populations to test (default: every workspace gate)' },
+      metric: { type: 'string', enum: ['pctParent', 'pctTotal', 'mfi'], description: 'Default pctParent' },
+      channels: { ...STRING_LIST_SCHEMA, description: 'Channels for metric "mfi"' },
+      mfiStatistic: { type: 'string', enum: ['median', 'mean'] },
+      baselineCondition: { type: 'string', minLength: 1, description: 'Reference group; required for Dunnett' },
+      treatmentCondition: { type: 'string', minLength: 1, description: 'Two-group designs only' },
+      nonParametric: { type: 'boolean', description: 'Use the rank-based test for the chosen design' },
+      postHoc: { type: 'string', enum: ['tukey', 'dunnett'], description: 'Parametric multi-group-anova only (default tukey)' },
+      alpha: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1 },
+    },
+    required: ['design'],
+    additionalProperties: false,
+  },
 };
 
 const TOOL_ANNOTATIONS: Record<
@@ -575,6 +674,9 @@ const TOOL_ANNOTATIONS: Record<
   diagnose_panel: { title: 'Audit Panel Health', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   notion_export: { title: 'Export Notion Report Payload', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   verify_reproducibility: { title: 'Verify Gating Reproducibility', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  cohort_highdim: { title: 'Cohort UMAP / FlowSOM & Differential Clusters', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  batch_normalize: { title: 'CytoNorm Batch Normalization', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  cohort_stats: { title: 'Cohort Statistical Tests', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   list_files: { title: 'List Workspace Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   load_folder: { title: 'Load FCS Folder', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   load_workspace: { title: 'Load Workspace JSON', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1278,6 +1380,10 @@ export class FlowCytoMcpEngine {
     unmixed: boolean;
     unmixingModel?: SpectralUnmixingModel;
   } {
+    // Batch normalization runs last; correcting its output again would undo the alignment
+    if (ds.keywords.FLOWCYTO_BATCH_NORMALIZED) {
+      return { dataset: ds, compensated: isDatasetAlreadyCompensated(ds), unmixed: false };
+    }
     const unmixModel = this.selectUnmixModelForDataset(ds, sampleKey);
     if (unmixModel) {
       const modelKey = `${unmixModel.id}:${unmixModel.method}:${unmixModel.endmembers.join(',')}`;
@@ -1327,6 +1433,30 @@ export class FlowCytoMcpEngine {
       workspace: this.context.workspace,
       activeSampleId: this.context.activeSampleId,
     };
+  }
+
+  /** Normalize compensated/unmixed data, then copy the outputs from that temporary context into the session. */
+  private executeBatchNormalize(args: Record<string, unknown>): unknown {
+    const evalCtx = this.buildCompensatedContext();
+    const result = executeCytoTool('batch_normalize', args, evalCtx) as {
+      normalizedSamples: Array<{ outputSampleId: string }>;
+      warnings: string[];
+    };
+    const outputIds = result.normalizedSamples.map((s) => s.outputSampleId);
+    if (outputIds.length === 0) return result;
+
+    const before = [...this.context.datasets.keys()];
+    for (const id of outputIds) this.putDataset(id, evalCtx.datasets.get(id)!);
+    const evicted = [...new Set([...before, ...outputIds])].filter((id) => !this.context.datasets.has(id));
+    if (evicted.length > 0) {
+      result.warnings.push(
+        `Dataset cache limit (${this.maxCachedDatasets}) unloaded: ${evicted.join(', ')}. Normalize fewer samples per call.`,
+      );
+    }
+    result.warnings.push(
+      'Normalized events exist only in this session. The workspace saves the model, not the events: after load_workspace, run batch_normalize again.',
+    );
+    return result;
   }
 
   private canonicalRoot(): string {
@@ -2451,6 +2581,23 @@ export class FlowCytoMcpEngine {
               args.singleStainMap = resolvedMap;
             }
 
+            if (toolName === 'batch_normalize') {
+              const load = (ref: string): string => this.maybeAutoLoadSampleRef(ref, { setActive: false });
+              const mapEntries = (
+                field: 'anchorBatchMap' | 'sampleBatchMap',
+                fn: (key: string, value: string) => [string, string],
+              ): void => {
+                const map = args[field];
+                if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+                const entries = Object.entries(map as Record<string, unknown>);
+                // Leave malformed maps untouched for schema validation to report
+                if (!entries.every((e): e is [string, string] => typeof e[1] === 'string' && e[1].length > 0)) return;
+                args[field] = Object.fromEntries(entries.map(([k, v]) => fn(k, v as string)));
+              };
+              mapEntries('anchorBatchMap', (batchId, ref) => [batchId, load(ref)]);
+              mapEntries('sampleBatchMap', (ref, batchId) => [load(ref), batchId]);
+            }
+
             // Require explicit fmoSampleId on gate(action="check_fmo") so we never self-check the biological sample
             if (
               toolName === 'gate' &&
@@ -2722,10 +2869,14 @@ export class FlowCytoMcpEngine {
                 excludeQc: true,
                 stats,
               };
+            } else if (toolName === 'batch_normalize') {
+              rawResult = this.executeBatchNormalize(args);
             } else if (
               toolName === 'stats' ||
               toolName === 'plot' ||
               toolName === 'compare_samples' ||
+              toolName === 'cohort_highdim' ||
+              toolName === 'cohort_stats' ||
               toolName === 'notion_export' ||
               toolName === 'dimred' ||
               toolName === 'cell_cycle' ||
@@ -2917,6 +3068,8 @@ export class FlowCytoMcpEngine {
               (toolName === 'apply_template' && args.applyToWorkspace !== false) ||
               (toolName === 'analyze_study' && args.applyToWorkspace !== false) ||
               (toolName === 'migrate' && args.applyToWorkspace === true) ||
+              (toolName === 'cohort_highdim' && args.saveCodebook === true) ||
+              toolName === 'batch_normalize' ||
               toolName === 'compensate' ||
               toolName === 'unmix';
 

@@ -158,6 +158,70 @@ export function CytoPlot({
 }) {
   const s = useStudio(),
     { data, light } = s;
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; cx: number; cy: number; zoom: number; panX: number; panY: number } | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  useEffect(() => {
+    const clearCache = () => {
+      if (canvas.current) {
+        canvas.current.width = 0;
+        canvas.current.height = 0;
+      }
+      if (backgateCanvas.current) {
+        backgateCanvas.current.width = 0;
+        backgateCanvas.current.height = 0;
+      }
+    };
+    window.addEventListener('flowcyto:clear-plot-cache', clearCache);
+    return () => window.removeEventListener('flowcyto:clear-plot-cache', clearCache);
+  }, []);
+
+  function onSurfacePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType !== 'touch' || small) return;
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activeTouchesRef.current.size === 2) {
+      const [a, b] = [...activeTouchesRef.current.values()];
+      pinchStartRef.current = {
+        dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+        cx: (a.x + b.x) / 2,
+        cy: (a.y + b.y) / 2,
+        zoom,
+        panX: pan.x,
+        panY: pan.y,
+      };
+    }
+  }
+
+  function onSurfacePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType !== 'touch' || !activeTouchesRef.current.has(e.pointerId)) return;
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activeTouchesRef.current.size === 2 && pinchStartRef.current) {
+      const [a, b] = [...activeTouchesRef.current.values()];
+      const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+      const cx = (a.x + b.x) / 2;
+      const cy = (a.y + b.y) / 2;
+      const nextZoom = Math.max(1, Math.min(4, pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist)));
+      setZoom(nextZoom);
+      if (nextZoom <= 1.01) {
+        setPan({ x: 0, y: 0 });
+      } else {
+        setPan({
+          x: Math.max(-180, Math.min(180, pinchStartRef.current.panX + (cx - pinchStartRef.current.cx))),
+          y: Math.max(-180, Math.min(180, pinchStartRef.current.panY + (cy - pinchStartRef.current.cy))),
+        });
+      }
+    }
+  }
+
+  function onSurfacePointerEnd(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType !== 'touch') return;
+    activeTouchesRef.current.delete(e.pointerId);
+    if (activeTouchesRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+  }
   const canvas = useRef<HTMLCanvasElement>(null);
   const backgateCanvas = useRef<HTMLCanvasElement>(null);
   const [axisPicker, setAxisPicker] = useState<'x' | 'y' | null>(null);
@@ -385,7 +449,30 @@ export function CytoPlot({
 
   return (
     <div className={'plot ' + (small ? 'small' : '')} data-testid={small ? 'mini-plot' : 'primary-plot'}>
-      <div className="surface">
+      <div
+        className="surface"
+        style={{
+          touchAction: 'none',
+          transform: zoom > 1.01 ? `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` : undefined,
+          transformOrigin: 'center center',
+        }}
+        onPointerDownCapture={onSurfacePointerDown}
+        onPointerMoveCapture={onSurfacePointerMove}
+        onPointerUpCapture={onSurfacePointerEnd}
+        onPointerCancelCapture={onSurfacePointerEnd}
+      >
+        {zoom > 1.02 && !small && (
+          <button
+            type="button"
+            className="zoomResetPill"
+            onClick={() => {
+              setZoom(1);
+              setPan({ x: 0, y: 0 });
+            }}
+          >
+            {zoom.toFixed(1)}× · Reset
+          </button>
+        )}
         <svg className="ticks absolute inset-0 w-full h-full">
           <Ticks spec={v.tx} small={small} />
           {!hist && <Ticks spec={v.ty} y small={small} />}

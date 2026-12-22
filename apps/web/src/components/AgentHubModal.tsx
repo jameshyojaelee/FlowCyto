@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type * as c from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
-import { invoke } from '../store/desktop';
+import { invoke, isOsiMobileHost } from '../store/desktop';
 import { popout } from '../store/windowManager';
 import { useStudio } from '../store/workspaceStore';
 import { run } from '../store/compute';
@@ -65,7 +65,8 @@ const ALL_TARGET_IDS = AI_APPS.filter((a) => a.id !== 'all').map((a) => a.id);
 
 export function AgentHubModal({ close }: { close: () => void }) {
   const s = useStudio();
-  const isDesktop = typeof window !== 'undefined' && Boolean(window.__TAURI__) && !popout;
+  const isOsiMobile = isOsiMobileHost();
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.__TAURI__) && !popout && !isOsiMobile;
   const [diag, setDiag] = useState<c.PanelDiagnosticsResult | null>(null);
   const [cmp, setCmp] = useState<c.CohortComparisonResult | null>(null);
   const [busy, setBusy] = useState(false);

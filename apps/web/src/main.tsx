@@ -1,6 +1,6 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { serializeWorkspaceJson } from '@flowcyto/cyto-core';
+import { computePopulationStats, exportPrismPzfx, serializeWorkspaceJson } from '@flowcyto/cyto-core';
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
 import '@fontsource/ibm-plex-sans/600.css';
@@ -19,6 +19,19 @@ import '@fontsource/source-code-pro/600.css';
 import '@fontsource/source-code-pro/700.css';
 import { MOD_KEY, useStudio, useWorkspace, Context, tabs, type Tab } from './store/workspaceStore';
 import { start, popout, notionEmbed, acceptWaitingUpdate } from './store/windowManager';
+import {
+  getOsiHost,
+  initOsiMobileDocument,
+  isOsiMobileHost,
+  listenOsiEvent,
+  osiSaveOrShareFile,
+  triggerHaptic,
+} from './store/desktop';
+import {
+  buildSigCurveHandoff,
+  sendHandoffToSigCurve,
+  stableHandoffId,
+} from './store/sigcurveHandoff';
 import { WorkspaceTree } from './components/WorkspaceTree';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { CytoPlot } from './components/plots/CytoPlot';
@@ -161,10 +174,88 @@ function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
 
 function Studio() {
   const s = useWorkspace();
+  const osiHost = getOsiHost();
+  const isOsiMobile = isOsiMobileHost();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [saveMenuOpen, setSaveMenuOpen] = useState(false);
+  const [sendingSigCurve, setSendingSigCurve] = useState(false);
   const saveMenuRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
+
+  useEffect(() => {
+    initOsiMobileDocument();
+  }, []);
+
+  useEffect(() => {
+    if (!isOsiMobile) return undefined;
+    let stop: (() => void) | undefined;
+    void listenOsiEvent('osi:memory-warning', () => {
+      window.dispatchEvent(new CustomEvent('flowcyto:clear-plot-cache'));
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, [isOsiMobile]);
+
+  async function handleMobileSendToSigCurve() {
+    if (sendingSigCurve) return;
+    setSendingSigCurve(true);
+    try {
+      const metricChannel =
+        s.data.channels.find((ch) => !ch.isScatterOrTime)?.name ?? s.data.channels[0]?.name ?? 'FSC-A';
+      const samples = s.study.samples.filter((a) => a.role === 'sample');
+      const gateList = s.gates;
+      if (gateList.length === 0) {
+        s.notify('Draw or load at least one gate before sending to SigCurve.', 'warn');
+        return;
+      }
+      const headers = ['Sample'];
+      for (const g of gateList) headers.push(`${g.name} % Parent`);
+      const prismSamples: Array<{ sampleName: string; stats: ReturnType<typeof computePopulationStats> }> = [];
+      const rows = samples.map((sample) => {
+        const stats = computePopulationStats(sample.data, sample.gates, {
+          transforms: s.study.workspace.transforms,
+          rootMask: s.exclude ? sample.qc.mask : undefined,
+        });
+        prismSamples.push({ sampleName: sample.name, stats });
+        const row: Array<string | number> = [sample.name];
+        for (const g of gateList) {
+          const st = stats.find((x) => x.gateId === g.id);
+          row.push(st ? st.pctParent : 0);
+        }
+        return row;
+      });
+      const pzfxXml = exportPrismPzfx([{ groupName: s.study.workspace.name || 'FlowCyto', samples: prismSamples }]);
+      const handoffId = stableHandoffId(
+        s.study.workspace.id,
+        s.study.fixture,
+        samples.map((x) => x.name),
+      );
+      const payload = buildSigCurveHandoff({
+        handoffId,
+        studyTitle: s.study.workspace.name || s.sample.name,
+        metricChannel,
+        groupTable: { headers, rows },
+        pzfxXml,
+      });
+      await sendHandoffToSigCurve(payload);
+    } catch (e) {
+      s.notify(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSendingSigCurve(false);
+    }
+  }
+
+  async function handleMobileShareWorkspace() {
+    try {
+      const json = serializeWorkspaceJson(s.workspace());
+      const name = `${(s.study.workspace.name || 'flowcyto-study').replace(/[^a-z0-9._-]+/gi, '-')}.flowcyto.json`;
+      await osiSaveOrShareFile(name, json, 'application/json');
+      triggerHaptic('success');
+    } catch (e) {
+      s.notify(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = s.light ? 'light' : 'dark';
@@ -266,6 +357,38 @@ function Studio() {
           <NotionEmbedView />
         ) : (
           <>
+            {osiHost && (
+              <div className="osiMobileBar" data-testid="osi-mobile-host-bar">
+                <button
+                  type="button"
+                  className="osiHubBtn"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    osiHost.returnToHub();
+                  }}
+                >
+                  ← Hub
+                </button>
+                <span className="osiStudioTitle">FlowCyto</span>
+                <div className="osiBarActions">
+                  <button
+                    type="button"
+                    className="osiActionBtn"
+                    disabled={sendingSigCurve}
+                    onClick={() => void handleMobileSendToSigCurve()}
+                  >
+                    {sendingSigCurve ? 'Sending…' : 'Send to SigCurve'}
+                  </button>
+                  <button
+                    type="button"
+                    className="osiActionBtn"
+                    onClick={() => void handleMobileShareWorkspace()}
+                  >
+                    Share
+                  </button>
+                </div>
+              </div>
+            )}
             {!s.zen && (
               <header className="row">
                 <div className="brand row">
@@ -385,21 +508,23 @@ function Studio() {
                       </div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className="headerAiBtn"
-                    data-testid="header-connect-ai"
-                    title={
-                      s.activeAgentLabel
-                        ? `Connected: ${s.activeAgentLabel} (MCP) — type prompts there to update FlowCyto live`
-                        : 'Connect Claude, ChatGPT, Codex, Cursor, or Gemini — no API key needed'
-                    }
-                    onClick={() => s.setDialog('agent')}
-                  >
-                    <Icon name="ai" size={14} />
-                    <span>{s.activeAgentLabel ?? 'Connect AI'}</span>
-                    {s.activeAgentLabel && <span className="aiLiveDot" data-testid="header-ai-live-dot" aria-hidden />}
-                  </button>
+                  {!isOsiMobile && (
+                    <button
+                      type="button"
+                      className="headerAiBtn"
+                      data-testid="header-connect-ai"
+                      title={
+                        s.activeAgentLabel
+                          ? `Connected: ${s.activeAgentLabel} (MCP) — type prompts there to update FlowCyto live`
+                          : 'Connect Claude, ChatGPT, Codex, Cursor, or Gemini — no API key needed'
+                      }
+                      onClick={() => s.setDialog('agent')}
+                    >
+                      <Icon name="ai" size={14} />
+                      <span>{s.activeAgentLabel ?? 'Connect AI'}</span>
+                      {s.activeAgentLabel && <span className="aiLiveDot" data-testid="header-ai-live-dot" aria-hidden />}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="cmdTrigger"

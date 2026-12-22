@@ -1,0 +1,18 @@
+[default]
+description = "Default permissions for the FlowCyto mobile studio plugin"
+permissions = [
+  "allow-vault-get-root",
+  "allow-vault-set-root",
+  "allow-vault-read-workspace",
+  "allow-vault-write-workspace",
+  "allow-vault-list-fcs",
+  "allow-vault-read-fcs",
+  "allow-accel-parse-fcs-summary",
+  "allow-accel-bin-2d",
+  "allow-get-strict-offline-mode",
+  "allow-set-strict-offline-mode",
+  "allow-get-opened-files",
+  "allow-read-opened-file",
+  "allow-get-platform-info",
+  "allow-send-to-sigcurve",
+]

@@ -1,0 +1,560 @@
+/* Wave 2C: OMIQ-style Visual Pipeline DAG, Sample Metadata, Cohort Stats & CytoNorm Alignment */
+
+.pipelineDag {
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pipelineDagHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pipelineDagTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--mute);
+}
+
+.pipelineDagHint {
+  font-size: 11px;
+  color: var(--mute);
+}
+
+.pipelineDagTrack {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.pipelineDagItem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 0 auto;
+}
+
+.pipelineDagNode {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  min-width: 132px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  flex: 1 0 auto;
+  min-height: 52px;
+  white-space: nowrap;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    transform 0.12s ease,
+    box-shadow 0.14s ease;
+}
+
+.pipelineDagNode:hover {
+  border-color: var(--soft);
+  background: var(--hover-bg);
+  color: var(--ink);
+}
+
+.pipelineDagNode.isCurrent {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+
+.pipelineDagNode.tone-pass {
+  border-color: var(--success-line);
+}
+
+.pipelineDagNode.tone-warn {
+  border-color: var(--warning-line);
+}
+
+.pipelineDagNodeTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.pipelineDagStep {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pipelineDagMeta {
+  font-size: 11px;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.pipelineDagArrow {
+  color: var(--mute);
+  opacity: 0.55;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pipelinePill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.4;
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  color: var(--mute);
+  white-space: nowrap;
+}
+
+.pipelinePill.pass {
+  background: var(--success-bg);
+  border-color: var(--success-line);
+  color: var(--success);
+}
+
+.pipelinePill.warn {
+  background: var(--warning-bg);
+  border-color: var(--warning-line);
+  color: var(--amber);
+}
+
+.pipelinePill.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.pipelinePill.neutral {
+  background: var(--panel);
+  border-color: var(--edge);
+  color: var(--mute);
+}
+
+/* Cohort & Batch Alignment Studio Shell */
+
+.cohortStudio {
+  padding: 14px 16px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cohortStudioHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cohortStudioHeader h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cohortSubTabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+
+.cohortSubTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  color: var(--text);
+}
+
+.cohortSubTab.active {
+  background: var(--ink);
+  color: var(--inverse);
+  border-color: var(--ink);
+}
+
+.cohortSubTab.active .pipelinePill {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: var(--inverse);
+}
+
+html[data-theme='dark'] .cohortSubTab.active .pipelinePill,
+.app[data-theme='dark'] .cohortSubTab.active .pipelinePill {
+  background: rgba(0, 0, 0, 0.24);
+  border-color: rgba(0, 0, 0, 0.35);
+  color: var(--inverse);
+}
+
+.cohortControlsGrid {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.cohortField {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--mute);
+}
+
+.cohortField > span {
+  font-weight: 600;
+  color: var(--mute);
+}
+
+.cohortSegmented {
+  display: inline-flex;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: var(--elev);
+  padding: 2px;
+  gap: 2px;
+}
+
+.cohortSegmented button {
+  border: none;
+  min-height: 24px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  background: transparent;
+  font-size: 11.5px;
+}
+
+.cohortSegmented button.active {
+  background: var(--active);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Editable Metadata Table */
+
+.metaInput {
+  width: 100%;
+  min-width: 84px;
+  min-height: 24px !important;
+  padding: 3px 7px !important;
+  font-size: 12px !important;
+  background: var(--elev);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.metaInput:focus {
+  outline: none;
+  border-color: var(--ink);
+}
+
+.metaTable th,
+.metaTable td {
+  text-align: left;
+  vertical-align: middle;
+}
+
+.metaSampleCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 150px;
+}
+
+.metaSampleName {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.metaSampleSub {
+  font-size: 10.5px;
+  color: var(--mute);
+  font-family: var(--font-mono);
+}
+
+/* Alerts & Banners */
+
+.pipelineAlert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.pipelineAlert.pass {
+  background: var(--success-bg);
+  border-color: var(--success-line);
+  color: var(--success);
+}
+
+.pipelineAlert.warn {
+  background: var(--warning-bg);
+  border-color: var(--warning-line);
+  color: var(--amber);
+}
+
+.pipelineAlert.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.pipelineAlertBody {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pipelineAlertBody strong {
+  font-weight: 600;
+}
+
+/* Cohort Stats Table & Post-Hoc Subtable */
+
+.cohortTable td,
+.cohortTable th {
+  vertical-align: middle;
+}
+
+.cohortFeatureCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cohortExpandBtn {
+  min-height: 20px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  border-radius: 4px;
+}
+
+.cohortDeltaPos {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.cohortDeltaNeg {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.cohortPostHocRow td {
+  background: var(--panel);
+  padding: 10px 14px;
+  text-align: left;
+}
+
+.cohortPostHocWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cohortPostHocTitle {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mute);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.cohortPostHocTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  background: var(--elev);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.cohortPostHocTable th,
+.cohortPostHocTable td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.cohortPostHocTable th:first-child,
+.cohortPostHocTable td:first-child {
+  text-align: left;
+}
+
+.monoCell {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+/* CytoNorm Panel */
+
+.cytoNormGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.cytoNormBox {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cytoNormBox h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cytoNormAnchorRow {
+  display: grid;
+  grid-template-columns: minmax(90px, 120px) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.cytoNormChannelGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cytoNormChannelChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cytoNormChannelChip.selected {
+  border-color: var(--ink);
+  background: var(--active);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cytoNormCvStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.emdBarCell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.emdTrack {
+  width: 78px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.emdFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--success);
+}
+
+.emdFill.warn {
+  background: var(--amber);
+}
+
+.emdFill.danger {
+  background: var(--danger);
+}
+
+.savedModelList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.savedModelCard {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--edge);
+  background: var(--elev);
+  font-size: 11.5px;
+}
+
+.clusterDistBar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--line);
+}
+
+.clusterDistSeg {
+  height: 100%;
+}

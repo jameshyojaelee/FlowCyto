@@ -92,7 +92,7 @@
 | **Full-Spectrum Flow** | Cytek Aurora (64-detector), Sony ID7000, BD FACSymphony A5 SE; reference extraction with explicit **Autofluorescence** endmember, **OLS**, **Weighted Least Squares (WLS)** &amp; **Lawson-Hanson NNLS** unmixing + per-event RMS residuals |
 | **Mass Cytometry (CyTOF)** | Standard BioTools Helios; `Arcsinh(cofactor = 5)`, DNA `Ir191/Ir193` + `Event_length` + `Pt195` Cisplatin cleanup templates |
 | **Specialized Assays** | 3-component EM DNA cell-cycle model (`%G0/G1`, `%S`, `%G2/M`, `G2/G1`), CFSE/CTV halving proliferation (`Division Index`, `Proliferation Index`, `% Divided`), LEGENDplex/CBA multiplex beads + 4PL interpolation API |
-| **High-Dim Analysis** | Deterministic seeded stratified subsampling, exact Jacobi **PCA**, pure-TS deterministic **UMAP**, **FlowSOM**, kNN modularity clustering (Louvain/Leiden-style), and cluster &times; marker expression heatmaps |
+| **High-Dim, Batch Norm & Stats** | Cohort-concatenated stratified subsampling, **WebGL2 GPU scatter** (250k pts in 3.3 ms), **Split-by-Condition** faceted UMAPs, deterministic seeded **NN-Descent UMAP / Leiden**, **persistent FlowSOM codebooks** (`.flowcyto.json`, 0-event reload drift + **Rust/Rayon 100k-cell FlowSOM in 55 ms**), **CytoNorm-style multi-batch PCHIP alignment** (95–99% EMD reduction), **Visual Pipeline DAG**, editable **Sample Metadata Table**, and **Welch / Paired t / Mann-Whitney / Wilcoxon / One-Way ANOVA (exact Tukey & Dunnett) / Kruskal-Wallis + BH FDR** (matching R to `4×10⁻¹⁴`) |
 | **Quality Control &amp; Gating** | PeacoQC/FlowAI time-series flow-rate, signal-drift &amp; margin QC; 6-type hierarchical DAG (`Polygon`, `Rectangle`, `Rotated Ellipse`, `Quadrant`, `Range`, `Boolean`); multi-gate plots + subset drill-down; AI Gating Proposer + FMO leakage validator (`<= 1%`); automated panel diagnostics |
 | **File Formats, Notion &amp; Handoff** | **FCS 2.0 / 3.0 / 3.1 / 3.2** listmode (`HEADER`/`TEXT`/`DATA`, `F`/`D`/`I`/`A`, LE/BE, `$PnE`, `$NEXTDATA`), **.lmd**, **.acs**, **FlowJo `.wsp`**, **Gating-ML 2.0**, **GraphPad Prism `.pzfx`**, **Python `AnnData`/`FlowKit`**, **R `flowCore`**, Vector **SVG**, **PDF 1.4**, &amp; **512&times;512 PNG**, **Notion ELN** (Markdown, REST API + PNG upload, live `?embed=notion` for built-in demo datasets) |
 
@@ -171,7 +171,7 @@ flowcyto init-agent .
 # Writes absolute Node + resolved @flowcyto/mcp-server paths and --workspace-root (with .bak backups)
 flowcyto install-agent --target all --workspace-root ~/CytometryStudies
 
-# Run MCP server (26 tools w/ annotations & verify_reproducibility, 512x512 vision PNG plots, 7 resources, 5 prompts)
+# Run MCP server (29 tools w/ annotations, cohort_highdim, batch_normalize, cohort_stats & verify_reproducibility, 512x512 vision PNG plots, 7 resources, 5 prompts)
 # Pass --no-fixtures to start with an empty session for regulated/local-only folders
 flowcyto-mcp --workspace-root ~/CytometryStudies --no-fixtures
 export FLOWCYTO_MCP_TOKEN="replace-with-a-random-secret"

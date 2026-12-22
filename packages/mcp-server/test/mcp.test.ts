@@ -221,7 +221,7 @@ describe('@flowcyto/mcp-server', () => {
     expect(init.result.serverInfo.name).toBe('flowcyto-mcp');
 
     const toolsList = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    expect(toolsList.result.tools).toHaveLength(26);
+    expect(toolsList.result.tools).toHaveLength(29);
     const toolNames = toolsList.result.tools.map((t: any) => t.name);
     expect(toolNames).toContain('list_files');
     expect(toolNames).toContain('load_folder');
@@ -233,6 +233,7 @@ describe('@flowcyto/mcp-server', () => {
     expect(toolNames).toContain('notion_export');
     expect(toolNames).toContain('notion_publish');
     expect(toolNames).toContain('verify_reproducibility');
+    expect(toolNames).toEqual(expect.arrayContaining(['cohort_highdim', 'batch_normalize', 'cohort_stats']));
     expect(toolsList.result.tools.every((t: any) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean')).toBe(true);
 
     const inspectRes = await sendRpc({
@@ -377,7 +378,7 @@ describe('@flowcyto/mcp-server', () => {
     // Health endpoint
     const health = await fetch(`${baseUrl}/health`);
     expect(health.status).toBe(200);
-    expect((await health.json()).tools).toBe(26);
+    expect((await health.json()).tools).toBe(29);
 
     // Reject missing/wrong Bearer token -> 401
     const unauth = await fetch(`${baseUrl}/mcp`, {

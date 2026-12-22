@@ -234,6 +234,51 @@ export const FlowCytoWorkspaceSchema = z.object({
     }),
   ),
   sampleGates: z.record(z.string(), z.array(GateNodeSchema)).optional(),
+  flowSomCodebooks: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        name: z.string().min(1),
+        codebook: z.object({
+          schemaVersion: z.literal(1),
+          channels: z.array(z.string()),
+          transforms: z.record(z.string(), TransformSpecSchema),
+          gridWidth: z.number().int().positive(),
+          gridHeight: z.number().int().positive(),
+          metaClusterCount: z.number().int().positive(),
+          featureMeans: z.array(finiteNumber),
+          featureSds: z.array(finiteNumber),
+          codebookWeights: z.array(z.array(finiteNumber)),
+          nodeToMetaCluster: z.array(z.number().int().nonnegative()),
+          seed: z.number().int(),
+          clusterLabels: z.array(z.string()).optional(),
+        }),
+      }),
+    )
+    .optional(),
+  batchNormModels: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        name: z.string().min(1),
+        model: z.record(z.string(), z.unknown()),
+      }),
+    )
+    .optional(),
+  sampleMetadata: z
+    .array(
+      z.object({
+        sampleId: z.string().min(1),
+        sampleName: z.string().min(1),
+        condition: z.string(),
+        donor: z.string().optional(),
+        timepoint: z.string().optional(),
+        batch: z.string().optional(),
+        well: z.string().optional(),
+        replicate: finiteNumber.optional(),
+      }),
+    )
+    .optional(),
 });
 
 export function parseWorkspaceJson(input: string | unknown): FlowCytoWorkspace {

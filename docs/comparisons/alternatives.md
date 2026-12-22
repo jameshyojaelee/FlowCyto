@@ -8,17 +8,16 @@ Several strong local-first cytometry tools exist today, each built around a diff
 
 ## Feature Matrix
 
-| Dimension | **FlowCyto** | **FlowMate** | **EasyFlowQ** | **Floreada.io** |
-| :--- | :--- | :--- | :--- | :--- |
-| **License** | **MIT (Open Source)** | **MIT (Open Source)** | **MIT (Open Source)** | **Proprietary** (free to use, closed source) |
-| **Runs On** | **Desktop (Mac/Win/Linux) + Web + CLI + MCP** | Browser (or single offline HTML) | Desktop (Python / PySide6 / `pip`) | Browser only (Chromium/Firefox; Safari unsupported) |
-| **Data Privacy** | 100% local, zero uploads | 100% local in browser | 100% local desktop | 100% local in browser |
-| **Modalities** | **Conventional + Full-Spectrum (OLS/WLS/NNLS + AF) + CyTOF** | Conventional + Spectral (beta) | Conventional | Conventional |
-| **QC & Panel Health** | **PeacoQC time-series QC, Roederer SSM, FMO leakage audit, panel diagnostics** | Manual well exclusion | Basic plots | AutoSpill comp (no AutoSpread) |
-| **High-Dim & Assays** | **PCA, UMAP, FlowSOM, kNN clustering**, Cell Cycle, CFSE, LEGENDplex/4PL | — | — | Cell Cycle (manual gating focus) |
-| **Downstream Stats** | Cohort Welch t-tests w/ BH FDR + **GraphPad Prism `.pzfx` export** | **Built-in Prism-matched t-tests, ANOVA, Tukey/Dunnett & nested mixed models** | Summary stats → `.xlsx` | Summary stats → CSV |
-| **AI & Automation** | **BYO AI subscription via 26-tool MCP (9 AI apps), local CLI chat, headless CLI, SHA-256 `verify`** | Browser GUI only (strong public **FlowKit / Prism / `nlme` validation report**) | Desktop GUI only (peer-reviewed *PLoS One* 2024) | Browser GUI only (drag-and-drop pipelines; no CLI/API) |
-| **Interop & Formats** | **FCS 2.0–3.2, `.lmd`, `.xit`, `.acs`, FlowJo `.wsp`, Gating-ML 2.0**, `.pzfx`, FlowKit/AnnData, `flowCore`, SVG/PDF, Notion ELN | FCS 2.0–3.1, **FlowJo 10 `.wsp` (w/ count check)**, Gating-ML 2.0, CSV/SVG/PNG/HTML | FCS (FlowCal), `.xlsx` batch rename, **`.csv`/`.npy`/`.npz`/`.mat`** raw export | FCS 2.0–3.1, `.acs`, CSV + **standalone FCS Editor / Merger / Stripper / CSV↔FCS** |
+| Dimension | **FlowCyto** | **OMIQ (Dotmatics)** | **FlowMate** | **EasyFlowQ** | **Floreada.io** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **License & Cost** | **MIT Open Source ($0)** | Commercial SaaS (~$395–$2,000+/user/yr) | **MIT Open Source ($0)** | **MIT Open Source ($0)** | **Proprietary** ($0, closed source) |
+| **Runs On** | **Desktop (Mac/Win/Linux) + Web + CLI + MCP** | Cloud browser (uploads `.fcs` to cloud) | Browser (or single offline HTML) | Desktop (Python / PySide6 / `pip`) | Browser only (Safari unsupported) |
+| **Data Privacy** | **100% local, zero uploads** | Cloud-hosted (ISO 27001 / GxP options) | 100% local in browser | 100% local desktop | 100% local in browser |
+| **Modalities** | **Conventional + Full-Spectrum (OLS/WLS/NNLS + AF) + CyTOF** | Conventional + Full-Spectrum + CyTOF | Conventional + Spectral (beta) | Conventional | Conventional |
+| **High-Dim & Batch Norm** | **Cohort-concatenated UMAP/FlowSOM/Leiden (WebGL2 + Rust/Rayon 100k cells in 55 ms), persistent codebooks, CytoNorm batch alignment** | **30+ ML algorithms** (opt-SNE, UMAP, FlowSOM, PhenoGraph, PARC, CytoNorm, AdaptiGate) | — | — | Manual gating focus |
+| **Downstream Stats** | **Welch, Paired t, Mann-Whitney, Wilcoxon, One-Way ANOVA (exact Tukey & Dunnett), Kruskal-Wallis + BH FDR** + Prism `.pzfx` | edgeR / SAM / diffcyt + Prism/CSV | **Prism-matched t-tests, ANOVA, Tukey/Dunnett & nested mixed models** | Summary stats → `.xlsx` | Summary stats → CSV |
+| **AI & Automation** | **BYO AI subscription via 29-tool MCP (9 AI apps), local CLI chat, headless CLI, Visual Pipeline DAG, SHA-256 `verify`** | Cloud visual pipeline DAG (no local CLI / open MCP) | Browser GUI only (strong public FlowKit/Prism validation) | Desktop GUI only (*PLoS One* 2024) | Browser GUI only (no CLI/API) |
+| **Interop & Formats** | **FCS 2.0–3.2, `.lmd`, `.xit`, `.acs`, FlowJo `.wsp`, Gating-ML 2.0**, `.pzfx`, FlowKit/AnnData, `flowCore`, SVG/PDF, Notion ELN | FCS, `.wsp`, Prism/CSV in cloud | FCS 2.0–3.1, FlowJo 10 `.wsp`, Gating-ML 2.0 | FCS, `.xlsx`, `.csv`/`.npy`/`.mat` | FCS 2.0–3.1, `.acs`, standalone FCS tools |
 
 ## When to Choose Each Tool
 
