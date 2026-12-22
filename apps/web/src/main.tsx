@@ -133,6 +133,7 @@ function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
   return (
     <div className="loading errorScreen" role="alert">
       <p>{s.syncError}</p>
+      {s.notice && s.noticeTone === 'error' && <p>{s.notice}</p>}
       {s.dirty && (
         <>
           <p>
