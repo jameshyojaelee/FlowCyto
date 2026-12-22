@@ -283,8 +283,13 @@ function Breadcrumbs() {
   const s = useStudio();
   const path: GateNode[] = [];
   for (let g = s.gate; g; g = s.gates.find((n) => n.id === g?.parentId)) path.unshift(g);
+  const crumbsRef = useRef<HTMLDivElement>(null);
+  // Phones show the path on one scrolling line, so keep the active population in view.
+  useEffect(() => {
+    if (isOsiMobileHost() && crumbsRef.current) crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
+  }, [s.gateId, s.gate?.name]);
   return (
-    <div className="row crumbs">
+    <div className="row crumbs" ref={crumbsRef}>
       <button onClick={() => s.select('root')}>All Events</button>
       {path.map((g) => (
         <span className="row" key={g.id}>
@@ -410,7 +415,7 @@ function WorkspaceHeader({ grid, toggle }: { grid: boolean; toggle: () => void }
         </button>
         <button className="flat" title="Toggle progression grid" data-testid="grid-toggle" onClick={toggle}>
           <Icon name={grid ? 'grid' : 'focus'} size={15} />
-          {grid ? '2 × 3' : '2 × 2'}
+          <span className="gridToggleLabel">{grid ? '2 × 3' : '2 × 2'}</span>
         </button>
         {!isOsiMobileHost() && (
           <button
@@ -446,104 +451,108 @@ function Options({
   }
   return (
     <div className="row options">
-      <div className="axisPair">
-        <Channel axis="X" ds={data} value={v.x} onChange={(a) => axis('x', a)} />
-        <AxisScale axis="x" />
+      <div className="axisControls">
+        <div className="axisPair">
+          <Channel axis="X" ds={data} value={v.x} onChange={(a) => axis('x', a)} />
+          <AxisScale axis="x" />
+        </div>
+        <button
+          type="button"
+          className="flat iconOnly swapBtn"
+          title={hist ? 'Swap unavailable on 1D plots' : 'Swap X and Y axes (X)'}
+          aria-label="Swap axes"
+          disabled={hist}
+          onClick={s.swapAxes}
+        >
+          <Icon name="swap" size={14} />
+        </button>
+        <div className={'axisPair' + (hist ? ' disabled' : '')}>
+          <label className="channel">
+            <b>Y</b>
+            <select
+              aria-label="Y channel"
+              disabled={hist}
+              value={v.y}
+              onChange={(e) => axis('y', e.target.value)}
+            >
+              {data.channels.map((c) => (
+                <option key={c.index} value={c.name}>
+                  {c.stain && c.stain !== c.name ? c.stain + ' · ' : ''}
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <AxisScale axis="y" disabled={hist} />
+        </div>
       </div>
-      <button
-        type="button"
-        className="flat iconOnly swapBtn"
-        title={hist ? 'Swap unavailable on 1D plots' : 'Swap X and Y axes (X)'}
-        aria-label="Swap axes"
-        disabled={hist}
-        onClick={s.swapAxes}
-      >
-        <Icon name="swap" size={14} />
-      </button>
-      <div className={'axisPair' + (hist ? ' disabled' : '')}>
-        <label className="channel">
-          <b>Y</b>
-          <select
-            aria-label="Y channel"
-            disabled={hist}
-            value={v.y}
-            onChange={(e) => axis('y', e.target.value)}
-          >
-            {data.channels.map((c) => (
-              <option key={c.index} value={c.name}>
-                {c.stain && c.stain !== c.name ? c.stain + ' · ' : ''}
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <AxisScale axis="y" disabled={hist} />
-      </div>
-      <select
-        aria-label="Plot type"
-        data-testid="plot-type"
-        value={v.type}
-        onChange={(e) => setView({ ...v, type: e.target.value as View['type'] })}
-      >
-        {Object.entries(modes).map(([k, l]) => (
-          <option key={k} value={k}>
-            {l}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="Colormap"
-        data-testid="lut-select"
-        value={lut}
-        onChange={(e) => setLut(e.target.value as ColormapName)}
-      >
-        {['Viridis', 'Turbo', 'Plasma', 'Magma', 'Jet'].map((a) => (
-          <option key={a} value={a.toLowerCase()}>
-            {a}
-          </option>
-        ))}
-      </select>
-      <label
-        title={
-          hasFmo
-            ? 'Fluorescence minus-one (FMO) control · 99th percentile threshold in parent population'
-            : 'Load an FMO control tube to overlay the 99th percentile boundary'
-        }
-      >
-        <input
-          type="checkbox"
-          data-testid="fmo-toggle"
-          disabled={!hasFmo}
-          checked={hasFmo && fmo && fmoMatch}
-          onChange={(e) => {
-            setFmo(e.target.checked);
-            if (e.target.checked && !fmoMatch && firstFmoCh) {
-              const targetGate = gates.find(
-                (g) =>
-                  g.type !== 'boolean' &&
-                  (g.xChannel === firstFmoCh || ('yChannel' in g && g.yChannel === firstFmoCh)),
-              );
-              if (targetGate) {
-                s.select(targetGate.id);
-              } else {
-                const t = defaultTransformForChannel(
-                  data.channels[resolveChannelIndex(data, firstFmoCh)],
-                  data.modality,
+      <div className="displayControls">
+        <select
+          aria-label="Plot type"
+          data-testid="plot-type"
+          value={v.type}
+          onChange={(e) => setView({ ...v, type: e.target.value as View['type'] })}
+        >
+          {Object.entries(modes).map(([k, l]) => (
+            <option key={k} value={k}>
+              {l}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Colormap"
+          data-testid="lut-select"
+          value={lut}
+          onChange={(e) => setLut(e.target.value as ColormapName)}
+        >
+          {['Viridis', 'Turbo', 'Plasma', 'Magma', 'Jet'].map((a) => (
+            <option key={a} value={a.toLowerCase()}>
+              {a}
+            </option>
+          ))}
+        </select>
+        <label
+          title={
+            hasFmo
+              ? 'Fluorescence minus-one (FMO) control · 99th percentile threshold in parent population'
+              : 'Load an FMO control tube to overlay the 99th percentile boundary'
+          }
+        >
+          <input
+            type="checkbox"
+            data-testid="fmo-toggle"
+            disabled={!hasFmo}
+            checked={hasFmo && fmo && fmoMatch}
+            onChange={(e) => {
+              setFmo(e.target.checked);
+              if (e.target.checked && !fmoMatch && firstFmoCh) {
+                const targetGate = gates.find(
+                  (g) =>
+                    g.type !== 'boolean' &&
+                    (g.xChannel === firstFmoCh || ('yChannel' in g && g.yChannel === firstFmoCh)),
                 );
-                setView(hist ? { ...v, x: firstFmoCh, tx: t } : { ...v, y: firstFmoCh, ty: t });
+                if (targetGate) {
+                  s.select(targetGate.id);
+                } else {
+                  const t = defaultTransformForChannel(
+                    data.channels[resolveChannelIndex(data, firstFmoCh)],
+                    data.modality,
+                  );
+                  setView(hist ? { ...v, x: firstFmoCh, tx: t } : { ...v, y: firstFmoCh, ty: t });
+                }
               }
-            }
-          }}
-        />{' '}
-        FMO
-      </label>
-
-      {(s.study.comp || s.disabledComp) && (
-        <label title="Apply compensation matrix">
-          <input type="checkbox" data-testid="comp-toggle" checked={!!s.study.comp} onChange={s.toggleComp} />
-          Compensate
+            }}
+          />{' '}
+          FMO
         </label>
-      )}
+
+        {(s.study.comp || s.disabledComp) && (
+          <label title="Apply compensation matrix">
+            <input type="checkbox" data-testid="comp-toggle" checked={!!s.study.comp} onChange={s.toggleComp} />
+            Compensate
+          </label>
+        )}
+      </div>
     </div>
   );
 }

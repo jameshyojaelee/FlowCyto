@@ -172,10 +172,31 @@ function SyncError({ s }: { s: ReturnType<typeof useWorkspace> }) {
   );
 }
 
+const OSI_COMPACT_QUERY = '(max-width: 1023px)';
+
+/** True inside the iOS/iPadOS host below 1024px, where the sidebar becomes a slide-over drawer. */
+function useOsiCompact(enabled: boolean): boolean {
+  const [compact, setCompact] = useState(() => enabled && window.matchMedia(OSI_COMPACT_QUERY).matches);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const query = window.matchMedia(OSI_COMPACT_QUERY);
+    const update = () => setCompact(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, [enabled]);
+  return compact;
+}
+
 function Studio() {
   const s = useWorkspace();
   const osiHost = getOsiHost();
   const isOsiMobile = isOsiMobileHost();
+  const osiCompact = useOsiCompact(isOsiMobile);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerToggleRef = useRef<HTMLButtonElement>(null);
+  const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [saveMenuOpen, setSaveMenuOpen] = useState(false);
   const [sendingSigCurve, setSendingSigCurve] = useState(false);
@@ -196,6 +217,27 @@ function Studio() {
     });
     return () => stop?.();
   }, [isOsiMobile]);
+
+  // Never leave the drawer over a dialog, a newly loaded study, zen mode, or a rotated iPad.
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [osiCompact, s.dialog, s.study.fixture, s.zen]);
+
+  useEffect(() => {
+    if (drawerOpen) drawerCloseRef.current?.focus({ preventScroll: true });
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    if (!osiCompact) return;
+    navRef.current
+      ?.querySelector('[aria-current="page"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [osiCompact, s.tab]);
+
+  function closeDrawer() {
+    setDrawerOpen(false);
+    drawerToggleRef.current?.focus({ preventScroll: true });
+  }
 
   async function handleMobileSendToSigCurve() {
     if (sendingSigCurve) return;
@@ -371,13 +413,30 @@ function Studio() {
                 </button>
                 <span className="osiStudioTitle">FlowCyto</span>
                 <div className="osiBarActions">
+                  {osiCompact && !s.zen && (
+                    <button
+                      ref={drawerToggleRef}
+                      type="button"
+                      className="osiActionBtn"
+                      data-testid="osi-drawer-toggle"
+                      aria-expanded={drawerOpen}
+                      aria-controls="osi-drawer"
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setDrawerOpen(!drawerOpen);
+                      }}
+                    >
+                      <span aria-hidden>☰</span> Samples
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="osiActionBtn"
+                    aria-label="Send to SigCurve"
                     disabled={sendingSigCurve}
                     onClick={() => void handleMobileSendToSigCurve()}
                   >
-                    {sendingSigCurve ? 'Sending…' : 'Send to SigCurve'}
+                    {sendingSigCurve ? 'Sending…' : 'SigCurve'}
                   </button>
                   <button
                     type="button"
@@ -409,7 +468,7 @@ function Studio() {
                   <BrandGlyph />
                   <span>FlowCyto</span>
                 </div>
-                <nav className="row" aria-label="Primary navigation">
+                <nav className="row" aria-label="Primary navigation" ref={navRef}>
                   {(Object.keys(tabs) as Tab[]).map((k) => (
                     <button
                       key={k}
@@ -419,7 +478,7 @@ function Studio() {
                       onClick={() => s.setTab(k)}
                     >
                       <Icon name={k} size={15} />
-                      {tabs[k]}
+                      {osiCompact && k === 'stats' ? 'Stats' : tabs[k]}
                     </button>
                   ))}
                 </nav>
@@ -558,7 +617,68 @@ function Studio() {
                 </div>
               </header>
             )}
-            {!s.sidebarCollapsed && !s.zen && <WorkspaceTree />}
+            {osiCompact
+              ? !s.zen && (
+                  <>
+                    <div
+                      className={'osiDrawerBackdrop' + (drawerOpen ? ' open' : '')}
+                      data-testid="osi-drawer-backdrop"
+                      aria-hidden
+                      onClick={closeDrawer}
+                    />
+                    <div
+                      id="osi-drawer"
+                      className={'osiDrawer' + (drawerOpen ? ' open' : '')}
+                      data-testid="osi-drawer"
+                      role="dialog"
+                      aria-label="Workspace, samples and populations"
+                      inert={!drawerOpen}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Escape' || e.defaultPrevented) return;
+                        e.stopPropagation();
+                        closeDrawer();
+                      }}
+                      onClick={(e) => {
+                        // Picking a sample or population returns to the plot; row actions keep the drawer open.
+                        if ((e.target as HTMLElement).closest('button.sample, button.population')) closeDrawer();
+                      }}
+                    >
+                      <div className="osiDrawerHead row spread">
+                        <strong>FlowCyto</strong>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="flat iconOnly"
+                            aria-label="Quick Guide"
+                            onClick={() => s.setDialog('guide')}
+                          >
+                            <Icon name="help" size={18} />
+                          </button>
+                          <button
+                            type="button"
+                            className="flat iconOnly"
+                            aria-label={s.light ? 'Dark Mode' : 'Light Mode'}
+                            onClick={() => s.setLight(!s.light)}
+                          >
+                            <Icon name={s.light ? 'moon' : 'sun'} size={18} />
+                          </button>
+                          <button
+                            ref={drawerCloseRef}
+                            type="button"
+                            className="flat iconOnly"
+                            data-testid="osi-drawer-close"
+                            aria-label="Close samples"
+                            onClick={closeDrawer}
+                          >
+                            <Icon name="close" size={18} />
+                          </button>
+                        </div>
+                      </div>
+                      <WorkspaceTree />
+                    </div>
+                  </>
+                )
+              : !s.sidebarCollapsed && !s.zen && <WorkspaceTree />}
             <main>
               <Suspense fallback={<p className="page">Loading view…</p>}>
                 <Page

@@ -664,6 +664,11 @@ main {
   border-bottom: 1px solid var(--line);
   padding-bottom: 7px;
 }
+/* Layout-neutral groups; only the iOS/iPadOS host turns them into rows. */
+.axisControls,
+.displayControls {
+  display: contents;
+}
 .axisPair {
   display: flex;
   align-items: center;
@@ -1896,7 +1901,7 @@ table[data-testid='batch-table'] thead th:first-child {
 .graphWindow .options .axisPair {
   flex-basis: calc(50% - 26px);
 }
-.graphWindow .options > select {
+.graphWindow .displayControls > select {
   flex: 1 1 auto;
 }
 .graphWindow .plotHeader {
@@ -3111,9 +3116,21 @@ input[type='number'],
 .osi-mobile-host .app {
   height: 100dvh;
   min-height: 100dvh;
+}
+
+/* Safe-area insets belong to one box only; nested boxes would each add them again. */
+.osi-mobile-host .app {
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* The host bar is an extra first row on top of the desktop header / main / footer grid. */
+.osi-mobile-host .app:not(.popout):not(.embed) {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+.osi-mobile-host .app.zen:not(.popout):not(.embed) {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .osiMobileBar {
@@ -3122,7 +3139,8 @@ input[type='number'],
   justify-content: space-between;
   gap: 8px;
   padding: calc(env(safe-area-inset-top, 0px) + 6px) 12px 6px;
-  background: var(--surface, #0f172a);
+  background: var(--panel);
+  min-width: 0;
   border-bottom: 1px solid var(--line, rgba(148, 163, 184, 0.2));
   grid-column: 1 / -1;
   z-index: 40;
@@ -3136,14 +3154,21 @@ input[type='number'],
   font-size: 13px;
   font-weight: 600;
   border: 1px solid var(--line, rgba(148, 163, 184, 0.25));
-  background: var(--panel, transparent);
+  background: var(--elev, transparent);
   color: var(--ink, inherit);
+  flex-shrink: 0;
 }
 
 .osiStudioTitle {
   font-weight: 700;
   font-size: 14px;
   letter-spacing: -0.01em;
+  color: var(--ink);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .osiBarActions {
@@ -3218,12 +3243,158 @@ input[type='number'],
   border: 1px solid rgba(56, 189, 248, 0.45);
 }
 
+.osi-mobile-host header.row {
+  min-width: 0;
+  min-height: 44px;
+}
+.osi-mobile-host header nav {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.osi-mobile-host header nav::-webkit-scrollbar {
+  display: none;
+}
+.osi-mobile-host header nav button,
+.osi-mobile-host .headerActions {
+  flex-shrink: 0;
+}
+
+.osi-mobile-host header .brand {
+  width: auto;
+  padding-right: 4px;
+}
+/* The host bar already names the studio. */
+.osi-mobile-host header .brand > :not(.railToggle) {
+  display: none;
+}
+
+.osi-mobile-host .workspace .options {
+  flex-wrap: wrap;
+}
+.osi-mobile-host .options .axisPair,
+.osi-mobile-host .displayControls > select {
+  height: 40px;
+}
+.osi-mobile-host .axisPair .channel select {
+  height: 38px;
+}
+.osi-mobile-host .axisPair .scaleFlyout summary {
+  height: 38px;
+  line-height: 30px;
+  padding-inline: 12px;
+}
+
+/* Pop-out windows do not exist here; the hidden button would still push the % off the edge. */
+.osi-mobile-host .mini .popButton {
+  display: none;
+}
+
+/* 44px tools do not fit beside the gate name: name and actions first, drawing tools second. */
+.osi-mobile-host .workspace .primaryPlot .plotHeader {
+  flex-wrap: wrap;
+  padding: 6px 8px 6px 12px;
+}
+.osi-mobile-host .primaryPlot .plotHeader > strong {
+  flex: 1 1 0;
+  font-size: 15px;
+}
+.osi-mobile-host .primaryPlot .plotHeader > .ml-auto,
+.osi-mobile-host .primaryPlot .toolSep {
+  display: none;
+}
+.osi-mobile-host .primaryPlot .tools {
+  order: 1;
+  flex: 1 1 0;
+  justify-content: space-between;
+}
+.osi-mobile-host .primaryPlot .deleteBtn {
+  order: 2;
+}
+.osi-mobile-host .primaryPlot .inspector summary {
+  padding: 11px 12px;
+}
+
+.osiDrawerBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgba(12, 12, 14, 0.45);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.22s ease, visibility 0s linear 0.22s;
+}
+.osiDrawer {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 46;
+  width: min(340px, 86vw);
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  box-shadow: 12px 0 32px rgba(0, 0, 0, 0.28);
+  transform: translateX(-105%);
+  visibility: hidden;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.24s;
+}
+.osiDrawerBackdrop.open {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+.osiDrawer.open {
+  transform: none;
+  visibility: visible;
+  transition-delay: 0s;
+}
+.osiDrawerHead {
+  flex: none;
+  padding: 4px 6px 4px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.osiDrawerHead strong {
+  font-size: 15px;
+}
+.osiDrawer > aside {
+  flex: 1;
+  border: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .osiDrawer,
+  .osiDrawerBackdrop {
+    transition: none;
+  }
+}
+
 @media (pointer: coarse) {
-  .osi-mobile-host button,
-  .osi-mobile-host .tools button,
-  .osi-mobile-host header nav button {
+  /* Plot annotations, QC bins and breadcrumbs keep their drawn size: 80 bins at 44px is 3,520px wide. */
+  .osi-mobile-host
+    button:not(.quad, .gatePill, .marginPill, .axisBtn, .zoomResetPill, .handle, .bars button, .crumbs button, .sampleRowActions button) {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .osi-mobile-host .crumbs button {
+    min-height: 32px;
+  }
+
+  /* Touch has no hover, so rename / role / remove must always be reachable. */
+  .osi-mobile-host .sampleRowActions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .osi-mobile-host .sampleRowActions button {
+    min-width: 34px;
+    min-height: 40px;
+  }
+  .osi-mobile-host .sampleRowWrap .sample {
+    padding-right: 44px;
+  }
+  .osi-mobile-host .sampleRowWrap:has(.sampleRoleBtn) .sample {
+    padding-right: 114px;
   }
 
   .osi-mobile-host .gateOverlay .handle {
@@ -3234,25 +3405,321 @@ input[type='number'],
   }
 }
 
+/* iPad portrait and every iPhone: single column, sidebar in the drawer. */
 @media (max-width: 1023px) {
   .osi-mobile-host .app {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
-
-  .osi-mobile-host aside.tree,
-  .osi-mobile-host .workspaceTree {
-    position: fixed;
-    top: calc(env(safe-area-inset-top, 0px) + 52px);
-    bottom: env(safe-area-inset-bottom, 0px);
-    left: 0;
-    width: min(320px, 86vw);
-    z-index: 50;
-    box-shadow: 12px 0 32px rgba(0, 0, 0, 0.35);
+  .osi-mobile-host header .brand {
+    display: none;
   }
 }
 
+/* iPad: X and Y share the first row, display settings take the second. */
+@media (min-width: 768px) and (min-height: 541px) {
+  /* Short landscape iPads scroll a little rather than flatten the plot. */
+  .osi-mobile-host .app:not(.zen) .workspace {
+    height: auto;
+    min-height: 100%;
+    grid-template-rows: auto auto minmax(460px, 1fr) auto;
+  }
+  .osi-mobile-host .axisControls .axisPair:last-child .scaleFlyout > div {
+    left: auto;
+    right: 0;
+  }
+}
+@media (min-width: 768px) and (max-width: 1100px) {
+  .osi-mobile-host .axisControls,
+  .osi-mobile-host .displayControls {
+    display: flex;
+    align-items: center;
+    flex: 1 1 100%;
+    gap: 8px;
+  }
+}
+@media (max-width: 1280px) {
+  .osi-mobile-host header nav svg {
+    display: none;
+  }
+}
+
+/* Any iPhone, portrait or landscape: the workspace scrolls and each card keeps a readable height. */
+@media (max-width: 767px), (max-width: 1023px) and (max-height: 540px) {
+  .osi-mobile-host main {
+    overscroll-behavior: contain;
+  }
+  .osi-mobile-host .app:not(.zen) .workspace {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    gap: 10px;
+    padding: 10px 12px 16px;
+  }
+  /* Reading order: controls, primary plot, display settings, QC, gating progression. */
+  .osi-mobile-host .app:not(.zen) .workspace :is(.plots, .options) {
+    display: contents;
+  }
+  .osi-mobile-host .app:not(.zen) .workspace :is(.pageTitle, .axisControls, .displayControls, .primaryPlot, .ribbon, .progression) {
+    flex-shrink: 0;
+    width: 100%;
+    min-width: 0;
+  }
+  .osi-mobile-host .displayControls {
+    order: 1;
+  }
+  .osi-mobile-host .ribbon {
+    order: 2;
+  }
+  .osi-mobile-host .app:not(.zen) .progression {
+    order: 3;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-rows: 320px;
+    gap: 12px;
+  }
+  .osi-mobile-host .app:not(.zen) .primaryPlot {
+    min-height: 320px;
+  }
+  .osi-mobile-host .app:not(.zen) .primaryPlot > .plot {
+    flex: none;
+    height: clamp(320px, 82vw, 420px);
+  }
+  .osi-mobile-host .primaryPlot > .plot {
+    padding: 14px 14px 44px 54px;
+  }
+  .osi-mobile-host .pageTitle .crumbs {
+    flex-wrap: nowrap;
+  }
+  .osi-mobile-host .crumbs > * {
+    flex-shrink: 0;
+  }
+
+  /* Popovers become bottom sheets; their desktop anchors sit off-screen in one column. */
+  .osi-mobile-host .workspace .flyout > div,
+  .osi-mobile-host .helpTip .helpTipBubble {
+    position: fixed;
+    inset: auto 12px calc(env(safe-area-inset-bottom, 0px) + 12px);
+    width: auto;
+    border-radius: 14px;
+    box-shadow: 0 -4px 40px rgba(0, 0, 0, 0.3);
+  }
+  .osi-mobile-host .workspace .flyout > div {
+    max-height: 60dvh;
+  }
+}
+
+@media (min-width: 600px) and (max-width: 1023px) {
+  .osi-mobile-host .app:not(.zen) .progression {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* iPhone landscape: the console gives its row to the plot, which then fits one screen. */
+@media (max-width: 1023px) and (max-height: 540px) {
+  .osi-mobile-host footer {
+    display: none;
+  }
+  .osi-mobile-host .app:not(.zen) .primaryPlot > .plot {
+    height: max(240px, calc(100dvh - 180px));
+  }
+}
+
+@media (max-width: 767px) {
+  /* iOS Safari zooms the page when a focused field is under 16px. */
+  .osi-mobile-host :is(select, input:not([type='checkbox']):not([type='range']):not(.sr-only)) {
+    font-size: 16px;
+  }
+
+  /* One row for sample and actions, one scrolling line for the gating path. Rename lives in the
+     drawer and full-screen on the plot card, so their title-bar duplicates are dropped. */
+  .osi-mobile-host .pageTitle {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 6px;
+  }
+  .osi-mobile-host .pageTitle > div:first-child {
+    display: contents;
+  }
+  .osi-mobile-host .pageTitle > div:last-child {
+    grid-area: 1 / 2;
+    gap: 0 !important;
+  }
+  .osi-mobile-host .pageTitle :is(.badge, .headerRenameBtn, .helpTip, [aria-label='Zen focus mode'], .gridToggleLabel) {
+    display: none;
+  }
+  .osi-mobile-host .pageTitle button {
+    min-width: 40px;
+  }
+  .osi-mobile-host .pageTitle .crumbs {
+    grid-area: 2 / 1 / 3 / 3;
+    margin: 0;
+  }
+
+  /* X and Y each get a full row, with swap beside them. */
+  .osi-mobile-host .axisControls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px;
+    gap: 8px;
+  }
+  .osi-mobile-host .axisControls .axisPair {
+    grid-column: 1;
+    height: 44px;
+  }
+  .osi-mobile-host .axisControls .swapBtn {
+    grid-area: 1 / 2 / 3 / 3;
+    height: 100%;
+    border: 1px solid var(--edge);
+  }
+  .osi-mobile-host .axisControls .channel select {
+    height: 42px;
+  }
+  .osi-mobile-host .axisControls .scaleFlyout summary {
+    height: 42px;
+    line-height: 34px;
+    font-size: 12px;
+  }
+  .osi-mobile-host .displayControls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 8px;
+  }
+  .osi-mobile-host .displayControls > select {
+    height: 44px;
+  }
+  .osi-mobile-host .displayControls > label {
+    min-height: 36px;
+  }
+
+  .osi-mobile-host .primaryPlot .tools button {
+    min-width: 36px;
+  }
+  .osi-mobile-host .metrics {
+    height: 56px;
+    padding: 0 4px;
+  }
+  .osi-mobile-host .drawHint {
+    display: block;
+    height: auto;
+    min-height: 44px;
+    padding: 8px 12px;
+    text-align: center;
+  }
+
+  .osi-mobile-host .ribbon {
+    padding: 8px 12px 10px;
+  }
+  .osi-mobile-host .ribbon > .row:first-child,
+  .osi-mobile-host .ribbon > .row:first-child > .row {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .osi-mobile-host .ribbon > .row:first-child > .row,
+  .osi-mobile-host .ribbon [data-testid='qc-summary'] {
+    width: 100%;
+  }
+  .osi-mobile-host .ribbon label {
+    min-height: 44px;
+  }
+  .osi-mobile-host .bars {
+    height: 44px;
+    gap: 1px;
+  }
+
+  /* Layout, Compensation, Stats and High-Dim: one column, headings wrap above their actions. */
+  .osi-mobile-host .page {
+    padding: 14px 12px 20px;
+  }
+  .osi-mobile-host .page > .row.spread {
+    flex-wrap: wrap;
+  }
+  .osi-mobile-host .page .grid-cols-2,
+  .osi-mobile-host .hdCohort {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* iPhone portrait: compact host bar and a single-row pill bar. */
 @media (max-width: 639px) {
-  .osi-mobile-host .plots {
-    grid-template-columns: 1fr;
+  .osi-mobile-host .osiMobileBar {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+  .osi-mobile-host .osiMobileBar :is(.osiHubBtn, .osiActionBtn) {
+    padding-inline: 9px;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+  .osi-mobile-host .osiBarActions {
+    gap: 5px;
+  }
+
+  .osi-mobile-host .headerActions,
+  .osi-mobile-host footer .bridge {
+    display: none;
+  }
+  .osi-mobile-host header.row {
+    padding: 0;
+    max-width: 100vw;
+  }
+  .osi-mobile-host header nav.row {
+    height: 48px;
+    gap: 3px;
+    padding: 0 8px;
+  }
+  .osi-mobile-host header nav.row button {
+    position: relative;
+    min-width: 0;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+  }
+  /* Keep a 44px touch target around the 34px pill. */
+  .osi-mobile-host header nav.row button::after {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
+  }
+  .osi-mobile-host header nav.row button.current {
+    color: var(--inverse);
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+
+  .osi-mobile-host .footerBar > .muted {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .osi-mobile-host .toast {
+    right: 12px;
+    left: 12px;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 56px);
+    max-width: none;
+  }
+}
+/* iPhone SE / mini widths. */
+@media (max-width: 389px) {
+  .osiStudioTitle {
+    font-size: 13px;
+  }
+  .osi-mobile-host .osiMobileBar {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .osi-mobile-host .pageTitle h1 {
+    font-size: 15px;
+  }
+  .osi-mobile-host .pageTitle button {
+    min-width: 36px;
+  }
+  .osi-mobile-host .footerBar > .muted > :not(:first-child) {
+    display: none;
+  }
+}
+@media (max-width: 359px) {
+  .osiStudioTitle {
+    visibility: hidden;
   }
 }
