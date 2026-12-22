@@ -1,870 +1,2415 @@
 {
-  "generatedAt": "2026-12-22T12:19:43.244Z",
-  "eventCount": 12000,
-  "logicle": {
-    "nPoints": 400,
-    "maxAbsErr": 4.3655745685100555e-10,
-    "maxRelErr": 1.021405182655144e-14,
-    "medianRelErr": 2.8587312000935957e-16,
-    "samplePoints": [
-      {
-        "raw": -1000,
-        "display": -0.3507924705944974,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.1368683772161603e-16
-      },
-      {
-        "raw": -949.874686716792,
-        "display": -0.34060768077412873,
-        "absErr": 3.410605131648481e-13,
-        "relErr": 3.5905842942684537e-16
-      },
-      {
-        "raw": -899.749373433584,
-        "display": -0.3299310318333992,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -849.624060150376,
-        "display": -0.3187127653698703,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.3380840192013213e-16
-      },
-      {
-        "raw": -799.4987468671679,
-        "display": -0.3068952131333747,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -749.3734335839599,
-        "display": -0.2944110418572827,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.5170919147466488e-16
-      },
-      {
-        "raw": -699.2481203007519,
-        "display": -0.2811809894506995,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.6258440233306379e-16
-      },
-      {
-        "raw": -649.1228070175439,
-        "display": -0.2671109085929409,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.7513918243600306e-16
-      },
-      {
-        "raw": -598.9974937343359,
-        "display": -0.2520878538238261,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.8979518096621252e-16
-      },
-      {
-        "raw": -548.8721804511279,
-        "display": -0.2359748282351603,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -498.74686716791985,
-        "display": -0.21860362426832325,
-        "absErr": 5.684341886080802e-14,
-        "relErr": 1.139724830425246e-16
-      },
-      {
-        "raw": -448.62155388471183,
-        "display": -0.199764918083226,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -398.4962406015038,
-        "display": -0.1791943673679709,
-        "absErr": 5.684341886080802e-14,
-        "relErr": 1.426448058205182e-16
-      },
-      {
-        "raw": -348.3709273182958,
-        "display": -0.15655288882655305,
-        "absErr": 5.684341886080802e-14,
-        "relErr": 1.631692383126791e-16
-      },
-      {
-        "raw": -298.2456140350878,
-        "display": -0.1313986416705496,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 3.8118527941953603e-16
-      },
-      {
-        "raw": -248.12030075187977,
-        "display": -0.10314816531732635,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -197.99498746867175,
-        "display": -0.07102759455840812,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -147.86967418546374,
-        "display": -0.034034141690910125,
-        "absErr": 5.684341886080802e-14,
-        "relErr": 3.844156631434303e-16
-      },
-      {
-        "raw": -97.74436090225572,
-        "display": 0.008990859533735088,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": -47.619047619047706,
-        "display": 0.05880301357898782,
-        "absErr": 1.4210854715202004e-14,
-        "relErr": 2.9842794901924155e-16
-      },
-      {
-        "raw": 0.00784808544226645,
-        "display": 0.1111199043576446,
-        "absErr": 3.1068897454744615e-15,
-        "relErr": 3.1068897454744615e-15
-      },
-      {
-        "raw": 0.17841043045903793,
-        "display": 0.1113110078147193,
-        "absErr": 7.216449660063518e-15,
-        "relErr": 7.216449660063518e-15
-      },
-      {
-        "raw": 0.3778377541941589,
-        "display": 0.11153445205043659,
-        "absErr": 3.83026943495679e-15,
-        "relErr": 3.83026943495679e-15
-      },
-      {
-        "raw": 0.6110149976721491,
-        "display": 0.11179570939090767,
-        "absErr": 1.021405182655144e-14,
-        "relErr": 1.021405182655144e-14
-      },
-      {
-        "raw": 0.8836538009096147,
-        "display": 0.11210117755590218,
-        "absErr": 1.9984014443252818e-15,
-        "relErr": 1.9984014443252818e-15
-      },
-      {
-        "raw": 1.2024324086418638,
-        "display": 0.11245833576369886,
-        "absErr": 4.440892098500626e-16,
-        "relErr": 3.6932571565636463e-16
-      },
-      {
-        "raw": 1.5751592528805451,
-        "display": 0.11287592692334156,
-        "absErr": 4.440892098500626e-16,
-        "relErr": 2.8193289601539794e-16
-      },
-      {
-        "raw": 2.010964219231403,
-        "display": 0.11336417011948918,
-        "absErr": 1.3322676295501878e-15,
-        "relErr": 6.625019067019427e-16
-      },
-      {
-        "raw": 2.5205222820106163,
-        "display": 0.1139350081763185,
-        "absErr": 8.881784197001252e-15,
-        "relErr": 3.523787216797095e-15
-      },
-      {
-        "raw": 3.11631498606683,
-        "display": 0.114602395686326,
-        "absErr": 3.552713678800501e-15,
-        "relErr": 1.140036772497269e-15
-      },
-      {
-        "raw": 3.8129361802651056,
-        "display": 0.11538263346136843,
-        "absErr": 2.6645352591003757e-15,
-        "relErr": 6.98814544258938e-16
-      },
-      {
-        "raw": 4.627449491526542,
-        "display": 0.11629475582328684,
-        "absErr": 7.993605777301127e-15,
-        "relErr": 1.7274323127542403e-15
-      },
-      {
-        "raw": 5.579806295694115,
-        "display": 0.11736097735462082,
-        "absErr": 8.881784197001252e-16,
-        "relErr": 1.591772854884809e-16
-      },
-      {
-        "raw": 6.693334423355568,
-        "display": 0.11860720543056616,
-        "absErr": 1.7763568394002505e-15,
-        "relErr": 2.653919148581418e-16
-      },
-      {
-        "raw": 7.995309571395817,
-        "display": 0.12006362364477383,
-        "absErr": 7.105427357601002e-15,
-        "relErr": 8.886994673754128e-16
-      },
-      {
-        "raw": 9.517623416915313,
-        "display": 0.1217653484621215,
-        "absErr": 3.552713678800501e-15,
-        "relErr": 3.7327739533026667e-16
-      },
-      {
-        "raw": 11.297564798859973,
-        "display": 0.12375315602264583,
-        "absErr": 8.881784197001252e-15,
-        "relErr": 7.861680242717001e-16
-      },
-      {
-        "raw": 13.378733102284224,
-        "display": 0.12607426632150384,
-        "absErr": 1.7763568394002505e-15,
-        "relErr": 1.3277466751294734e-16
-      },
-      {
-        "raw": 15.812106218451497,
-        "display": 0.1287831554595603,
-        "absErr": 5.329070518200751e-15,
-        "relErr": 3.3702471034390987e-16
-      },
-      {
-        "raw": 18.65728924028738,
-        "display": 0.13194233955252072,
-        "absErr": 1.0658141036401503e-14,
-        "relErr": 5.712588200319574e-16
-      },
-      {
-        "raw": 21.98397447978464,
-        "display": 0.13562303099600514,
-        "absErr": 3.552713678800501e-15,
-        "relErr": 1.6160470355655656e-16
-      },
-      {
-        "raw": 25.87364857025774,
-        "display": 0.13990550258803627,
-        "absErr": 1.0658141036401503e-14,
-        "relErr": 4.1193034710432153e-16
-      },
-      {
-        "raw": 30.421588468648633,
-        "display": 0.14487890102686882,
-        "absErr": 3.552713678800501e-15,
-        "relErr": 1.1678264869245064e-16
-      },
-      {
-        "raw": 35.739195249647636,
-        "display": 0.15064012627746048,
-        "absErr": 7.105427357601002e-15,
-        "relErr": 1.9881330029867018e-16
-      },
-      {
-        "raw": 41.95672285755011,
-        "display": 0.15729124897411928,
-        "absErr": 7.105427357601002e-15,
-        "relErr": 1.6935134285213556e-16
-      },
-      {
-        "raw": 49.226468656198044,
-        "display": 0.16493481859654788,
-        "absErr": 7.105427357601002e-15,
-        "relErr": 1.4434160222269705e-16
-      },
-      {
-        "raw": 57.72650392902712,
-        "display": 0.1736664237804318,
-        "absErr": 2.1316282072803006e-14,
-        "relErr": 3.692633473700519e-16
-      },
-      {
-        "raw": 67.6650357072326,
-        "display": 0.18356418358345367,
-        "absErr": 1.4210854715202004e-14,
-        "relErr": 2.1001769328384509e-16
-      },
-      {
-        "raw": 79.28550676835151,
-        "display": 0.1946756950649574,
-        "absErr": 1.4210854715202004e-14,
-        "relErr": 1.7923647453905874e-16
-      },
-      {
-        "raw": 92.8725587289263,
-        "display": 0.20700442247035344,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 108.75900429627015,
-        "display": 0.22049920235868758,
-        "absErr": 2.842170943040401e-14,
-        "relErr": 2.6132741481321856e-16
-      },
-      {
-        "raw": 127.33397946354708,
-        "display": 0.23505137044876748,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 149.052475334908,
-        "display": 0.25050265468868826,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 174.44648306124327,
-        "display": 0.2666632005182265,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 204.13802488000783,
-        "display": 0.2833348077549873,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 238.85439045239391,
-        "display": 0.3003325520300496,
-        "absErr": 1.4210854715202004e-13,
-        "relErr": 5.949589073194938e-16
-      },
-      {
-        "raw": 279.44595170954136,
-        "display": 0.317499605101466,
-        "absErr": 5.684341886080802e-14,
-        "relErr": 2.0341471584419866e-16
-      },
-      {
-        "raw": 326.9069925796533,
-        "display": 0.3347136762658175,
-        "absErr": 1.7053025658242404e-13,
-        "relErr": 5.216476259401918e-16
-      },
-      {
-        "raw": 382.40006381691256,
-        "display": 0.3518865682033261,
-        "absErr": 1.7053025658242404e-13,
-        "relErr": 4.459472492767976e-16
-      },
-      {
-        "raw": 447.2844594999148,
-        "display": 0.36895961343217926,
-        "absErr": 1.7053025658242404e-13,
-        "relErr": 3.812568332311052e-16
-      },
-      {
-        "raw": 523.1495127269884,
-        "display": 0.3858975219727145,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 611.8535260812255,
-        "display": 0.4026823016448882,
-        "absErr": 2.2737367544323206e-13,
-        "relErr": 3.716145543844549e-16
-      },
-      {
-        "raw": 715.5692904608754,
-        "display": 0.4193080643165919,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 836.8373072516968,
-        "display": 0.43577695663813054,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 978.6280175100568,
-        "display": 0.45209615046585017,
-        "absErr": 1.1368683772161603e-13,
-        "relErr": 1.1616961264901424e-16
-      },
-      {
-        "raw": 1144.4145624508292,
-        "display": 0.46827570891552045,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 1338.257857496871,
-        "display": 0.484327124397264,
-        "absErr": 2.2737367544323206e-13,
-        "relErr": 1.6990273897477466e-16
-      },
-      {
-        "raw": 1564.9060637655411,
-        "display": 0.5002623488678124,
-        "absErr": 6.821210263296962e-13,
-        "relErr": 4.3588624398856796e-16
-      },
-      {
-        "raw": 1829.9108935307645,
-        "display": 0.516093173327206,
-        "absErr": 2.2737367544323206e-13,
-        "relErr": 1.2425396025951875e-16
-      },
-      {
-        "raw": 2139.7635985446545,
-        "display": 0.5318308493104276,
-        "absErr": 2.7284841053187847e-12,
-        "relErr": 1.2751334339805314e-15
-      },
-      {
-        "raw": 2502.053972231371,
-        "display": 0.5474858747739506,
-        "absErr": 1.3642420526593924e-12,
-        "relErr": 5.452488506643763e-16
-      },
-      {
-        "raw": 2925.6562604869314,
-        "display": 0.5630678895445097,
-        "absErr": 4.547473508864641e-13,
-        "relErr": 1.5543430615146098e-16
-      },
-      {
-        "raw": 3420.9465349409575,
-        "display": 0.5785856422200637,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 4000.056853204277,
-        "display": 0.5940470023656159,
-        "absErr": 4.547473508864641e-13,
-        "relErr": 1.1368522187933033e-16
-      },
-      {
-        "raw": 4677.172431717758,
-        "display": 0.6094590002426898,
-        "absErr": 0,
-        "relErr": 0
-      },
-      {
-        "raw": 5468.879110404806,
-        "display": 0.6248278821419586,
-        "absErr": 2.7284841053187847e-12,
-        "relErr": 4.989110291591036e-16
-      },
-      {
-        "raw": 6394.569620219578,
-        "display": 0.6401591734058416,
-        "absErr": 9.094947017729282e-12,
-        "relErr": 1.4222922820280404e-15
-      },
-      {
-        "raw": 7476.91860505095,
-        "display": 0.6554577439794678,
-        "absErr": 3.637978807091713e-12,
-        "relErr": 4.865612425731259e-16
-      },
-      {
-        "raw": 8742.438033569113,
-        "display": 0.670727873203361,
-        "absErr": 5.4569682106375694e-12,
-        "relErr": 6.241929527763269e-16
-      },
-      {
-        "raw": 10222.126605741147,
-        "display": 0.6859733118319487,
-        "absErr": 7.275957614183426e-12,
-        "relErr": 7.117851201429028e-16
-      },
-      {
-        "raw": 11952.229061125965,
-        "display": 0.7011973401174398,
-        "absErr": 7.275957614183426e-12,
-        "relErr": 6.087531938162162e-16
-      },
-      {
-        "raw": 13975.12398808671,
-        "display": 0.7164028213692162,
-        "absErr": 3.637978807091713e-12,
-        "relErr": 2.603181775126259e-16
-      },
-      {
-        "raw": 16340.361880667666,
-        "display": 0.7315922507743258,
-        "absErr": 2.000888343900442e-11,
-        "relErr": 1.2245067511434368e-15
-      },
-      {
-        "raw": 19105.87887017635,
-        "display": 0.7467677995067212,
-        "absErr": 3.637978807091713e-12,
-        "relErr": 1.9041148705126976e-16
-      },
-      {
-        "raw": 22339.415861635323,
-        "display": 0.7619313543039403,
-        "absErr": 1.4551915228366852e-11,
-        "relErr": 6.5140088346524925e-16
-      },
-      {
-        "raw": 26120.17783662909,
-        "display": 0.7770845527792283,
-        "absErr": 1.8189894035458565e-11,
-        "relErr": 6.963924269286691e-16
-      },
-      {
-        "raw": 30540.77396690847,
-        "display": 0.7922288147847154,
-        "absErr": 2.9103830456733704e-11,
-        "relErr": 9.529499968883656e-16
-      },
-      {
-        "raw": 35709.486061531476,
-        "display": 0.8073653701611128,
-        "absErr": 5.093170329928398e-11,
-        "relErr": 1.4262793704597961e-15
-      },
-      {
-        "raw": 41752.92091279749,
-        "display": 0.8224952832109746,
-        "absErr": 7.275957614183426e-12,
-        "relErr": 1.742622421406045e-16
-      },
-      {
-        "raw": 48819.11150977273,
-        "display": 0.8376194742225342,
-        "absErr": 7.275957614183426e-12,
-        "relErr": 1.490391240063209e-16
-      },
-      {
-        "raw": 57081.143083145296,
-        "display": 0.8527387383539418,
-        "absErr": 5.820766091346741e-11,
-        "relErr": 1.0197353761588342e-15
-      },
-      {
-        "raw": 66741.39280081153,
-        "display": 0.8678537621665392,
-        "absErr": 2.9103830456733704e-11,
-        "relErr": 4.3606867096096654e-16
-      },
-      {
-        "raw": 78036.48696487043,
-        "display": 0.8829651380726804,
-        "absErr": 5.820766091346741e-11,
-        "relErr": 7.459031432267147e-16
-      },
-      {
-        "raw": 91243.09713579055,
-        "display": 0.8980733769399776,
-        "absErr": 2.9103830456733704e-11,
-        "relErr": 3.189702166008302e-16
-      },
-      {
-        "raw": 106684.71715890043,
-        "display": 0.9131789190706221,
-        "absErr": 1.1641532182693481e-10,
-        "relErr": 1.0912089840716476e-15
-      },
-      {
-        "raw": 124739.587095408,
-        "display": 0.9282821437522053,
-        "absErr": 2.0372681319713593e-10,
-        "relErr": 1.6332169918224433e-15
-      },
-      {
-        "raw": 145849.95815338858,
-        "display": 0.9433833775555749,
-        "absErr": 2.0372681319713593e-10,
-        "relErr": 1.3968246256394464e-15
-      },
-      {
-        "raw": 170532.92556178372,
-        "display": 0.958482901535928,
-        "absErr": 1.4551915228366852e-10,
-        "relErr": 8.533199779707481e-16
-      },
-      {
-        "raw": 199393.09473695204,
-        "display": 0.9735809574756054,
-        "absErr": 1.1641532182693481e-10,
-        "relErr": 5.838483122021599e-16
-      },
-      {
-        "raw": 233137.39099754102,
-        "display": 0.9886777532909419,
-        "absErr": 1.7462298274040222e-10,
-        "relErr": 7.49013197725302e-16
+  "generatedAt": "2026-12-22T12:22:03.777Z",
+  "totalEventsValidated": 2948000,
+  "cohort": {
+    "samples": 10,
+    "eventsPerSample": 50000,
+    "totalEvents": 132000,
+    "totalGateEvaluations": 190,
+    "gatesPerSample": 19,
+    "maxWspDrift": 0,
+    "maxGmlDrift": 0,
+    "maxRepeatDrift": 0,
+    "maxJsonDrift": 0,
+    "verifyPassed": true,
+    "recipeSha256": "26aeef798fa41e53",
+    "gateParity": [
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 46453,
+        "wsp": 46453,
+        "gml": 46453,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 43467,
+        "wsp": 43467,
+        "gml": 43467,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 39965,
+        "wsp": 39965,
+        "gml": 39965,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 32866,
+        "wsp": 32866,
+        "gml": 32866,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 6975,
+        "wsp": 6975,
+        "gml": 6975,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 22988,
+        "wsp": 22988,
+        "gml": 22988,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 5301,
+        "wsp": 5301,
+        "gml": 5301,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 4567,
+        "wsp": 4567,
+        "gml": 4567,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 14173,
+        "wsp": 14173,
+        "gml": 14173,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 8813,
+        "wsp": 8813,
+        "gml": 8813,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 5935,
+        "wsp": 5935,
+        "gml": 5935,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 4293,
+        "wsp": 4293,
+        "gml": 4293,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 2814,
+        "wsp": 2814,
+        "gml": 2814,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 1131,
+        "wsp": 1131,
+        "gml": 1131,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 44523,
+        "wsp": 44523,
+        "gml": 44523,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 30064,
+        "wsp": 30064,
+        "gml": 30064,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 25928,
+        "wsp": 25928,
+        "gml": 25928,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 7096,
+        "wsp": 7096,
+        "gml": 7096,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Healthy_Donor1.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 30064,
+        "wsp": 30064,
+        "gml": 30064,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 46300,
+        "wsp": 46300,
+        "gml": 46300,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 43215,
+        "wsp": 43215,
+        "gml": 43215,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 39835,
+        "wsp": 39835,
+        "gml": 39835,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 32827,
+        "wsp": 32827,
+        "gml": 32827,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 6893,
+        "wsp": 6893,
+        "gml": 6893,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 22985,
+        "wsp": 22985,
+        "gml": 22985,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 5245,
+        "wsp": 5245,
+        "gml": 5245,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 4589,
+        "wsp": 4589,
+        "gml": 4589,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 14251,
+        "wsp": 14251,
+        "gml": 14251,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 8734,
+        "wsp": 8734,
+        "gml": 8734,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 5988,
+        "wsp": 5988,
+        "gml": 5988,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 4310,
+        "wsp": 4310,
+        "gml": 4310,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 2802,
+        "wsp": 2802,
+        "gml": 2802,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 1151,
+        "wsp": 1151,
+        "gml": 1151,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 44345,
+        "wsp": 44345,
+        "gml": 44345,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 29917,
+        "wsp": 29917,
+        "gml": 29917,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 26028,
+        "wsp": 26028,
+        "gml": 26028,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 7152,
+        "wsp": 7152,
+        "gml": 7152,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "PBMC_Stimulated_Donor1.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 29917,
+        "wsp": 29917,
+        "gml": 29917,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 3701,
+        "wsp": 3701,
+        "gml": 3701,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 3462,
+        "wsp": 3462,
+        "gml": 3462,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 3217,
+        "wsp": 3217,
+        "gml": 3217,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 2698,
+        "wsp": 2698,
+        "gml": 2698,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 511,
+        "wsp": 511,
+        "gml": 511,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 1875,
+        "wsp": 1875,
+        "gml": 1875,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 436,
+        "wsp": 436,
+        "gml": 436,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 387,
+        "wsp": 387,
+        "gml": 387,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 1147,
+        "wsp": 1147,
+        "gml": 1147,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 728,
+        "wsp": 728,
+        "gml": 728,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 578,
+        "wsp": 578,
+        "gml": 578,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 569,
+        "wsp": 569,
+        "gml": 569,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 3566,
+        "wsp": 3566,
+        "gml": 3566,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 2447,
+        "wsp": 2447,
+        "gml": 2447,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 2113,
+        "wsp": 2113,
+        "gml": 2113,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 571,
+        "wsp": 571,
+        "gml": 571,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "FMO_CCR7_BV605.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 2447,
+        "wsp": 2447,
+        "gml": 2447,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3854,
+        "wsp": 3854,
+        "gml": 3854,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Unstained_Control.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3854,
+        "wsp": 3854,
+        "gml": 3854,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3862,
+        "wsp": 3862,
+        "gml": 3862,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_FITCA.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3862,
+        "wsp": 3862,
+        "gml": 3862,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 3999,
+        "wsp": 3999,
+        "gml": 3999,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3841,
+        "wsp": 3841,
+        "gml": 3841,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PEA.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3841,
+        "wsp": 3841,
+        "gml": 3841,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3847,
+        "wsp": 3847,
+        "gml": 3847,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PerCPCy55A.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3847,
+        "wsp": 3847,
+        "gml": 3847,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 3999,
+        "wsp": 3999,
+        "gml": 3999,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3844,
+        "wsp": 3844,
+        "gml": 3844,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_APCCy7A.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3844,
+        "wsp": 3844,
+        "gml": 3844,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 67,
+        "wsp": 67,
+        "gml": 67,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3854,
+        "wsp": 3854,
+        "gml": 3854,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_BV421A.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3854,
+        "wsp": 3854,
+        "gml": 3854,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cells",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_singlets",
+        "type": "polygon",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_live",
+        "type": "rectangle",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_lymphocytes",
+        "type": "polygon",
+        "orig": 2000,
+        "wsp": 2000,
+        "gml": 2000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_monocytes",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_t_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_b_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_nk_cells",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd4_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd8_t",
+        "type": "rectangle",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd4_naive",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd4_cm",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd4_em",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "ai_cd4_temra",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "val_rect",
+        "type": "rectangle",
+        "orig": 4000,
+        "wsp": 4000,
+        "gml": 4000,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "val_ellipse",
+        "type": "ellipse",
+        "orig": 3860,
+        "wsp": 3860,
+        "gml": 3860,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "val_range",
+        "type": "range",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "val_quad",
+        "type": "quadrant",
+        "orig": 0,
+        "wsp": 0,
+        "gml": 0,
+        "wspDrift": 0,
+        "gmlDrift": 0
+      },
+      {
+        "sample": "Comp_PECy7A.fcs",
+        "id": "val_bool",
+        "type": "boolean",
+        "orig": 3860,
+        "wsp": 3860,
+        "gml": 3860,
+        "wspDrift": 0,
+        "gmlDrift": 0
       }
     ]
   },
-  "gateParity": [
-    {
-      "id": "ai_cells",
-      "name": "Cells (Non-Debris)",
-      "type": "polygon",
-      "orig": 11104,
-      "wsp": 11104,
-      "gml": 11104,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_singlets",
-      "name": "Singlets",
-      "type": "polygon",
-      "orig": 10428,
-      "wsp": 10428,
-      "gml": 10428,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_live",
-      "name": "Live Cells",
-      "type": "rectangle",
-      "orig": 9584,
-      "wsp": 9584,
-      "gml": 9584,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_lymphocytes",
-      "name": "Lymphocytes",
-      "type": "polygon",
-      "orig": 7859,
-      "wsp": 7859,
-      "gml": 7859,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_monocytes",
-      "name": "Monocytes (CD14+)",
-      "type": "rectangle",
-      "orig": 1690,
-      "wsp": 1690,
-      "gml": 1690,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_t_cells",
-      "name": "T Cells (CD3+)",
-      "type": "rectangle",
-      "orig": 5495,
-      "wsp": 5495,
-      "gml": 5495,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_b_cells",
-      "name": "B Cells (CD19+)",
-      "type": "rectangle",
-      "orig": 1258,
-      "wsp": 1258,
-      "gml": 1258,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_nk_cells",
-      "name": "NK Cells (CD3- CD56+)",
-      "type": "rectangle",
-      "orig": 1104,
-      "wsp": 1104,
-      "gml": 1104,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd4_t",
-      "name": "CD4+ Helper T",
-      "type": "rectangle",
-      "orig": 3370,
-      "wsp": 3370,
-      "gml": 3370,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd8_t",
-      "name": "CD8+ Cytotoxic T",
-      "type": "rectangle",
-      "orig": 2125,
-      "wsp": 2125,
-      "gml": 2125,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd4_naive",
-      "name": "CD4 Naive (RA+ CCR7+)",
-      "type": "quadrant",
-      "orig": 1408,
-      "wsp": 1408,
-      "gml": 1408,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd4_cm",
-      "name": "CD4 Central Memory (RA- CCR7+)",
-      "type": "quadrant",
-      "orig": 1061,
-      "wsp": 1061,
-      "gml": 1061,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd4_em",
-      "name": "CD4 Effector Memory (RA- CCR7-)",
-      "type": "quadrant",
-      "orig": 655,
-      "wsp": 655,
-      "gml": 655,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "ai_cd4_temra",
-      "name": "CD4 TEMRA (RA+ CCR7-)",
-      "type": "quadrant",
-      "orig": 246,
-      "wsp": 246,
-      "gml": 246,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "val_rect",
-      "name": "Scatter Box (Rect)",
-      "type": "rectangle",
-      "orig": 10648,
-      "wsp": 10648,
-      "gml": 10648,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "val_ellipse",
-      "name": "Lymphocytes (Ellipse)",
-      "type": "ellipse",
-      "orig": 7201,
-      "wsp": 7201,
-      "gml": 7201,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "val_range",
-      "name": "CD3 High (Range)",
-      "type": "range",
-      "orig": 6170,
-      "wsp": 6170,
-      "gml": 6170,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "val_quad",
-      "name": "CD4+CD8- (Quad Q2)",
-      "type": "quadrant",
-      "orig": 1663,
-      "wsp": 1663,
-      "gml": 1663,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    },
-    {
-      "id": "val_bool",
-      "name": "Cells AND Ellipse (Bool)",
-      "type": "boolean",
-      "orig": 7201,
-      "wsp": 7201,
-      "gml": 7201,
-      "wspDrift": 0,
-      "gmlDrift": 0
-    }
-  ],
-  "verify": {
-    "passed": true,
-    "fileSha256": "29955b40f013bc22",
-    "datasetSha256": "b9b5b934b65e3084",
-    "recipeSha256": "01093ab3dc6bb6f4",
-    "repeatMaxDrift": 0,
-    "jsonMaxDrift": 0,
-    "gatingMlMaxDrift": 0,
-    "wspMaxDrift": 0
+  "compensation": {
+    "channels": 8,
+    "eventsPerControl": 50000,
+    "offDiagonalPairs": 56,
+    "mae": 0.000031602894457957916,
+    "maxErr": 0.00017847818170202423,
+    "pearsonR": 0.9999995277889465,
+    "conditionNumber": 1.5511653737477231,
+    "pairs": [
+      {
+        "primary": "FITC-A",
+        "secondary": "PE-A",
+        "truth": 0.14,
+        "estimated": 0.13992320053421212,
+        "absErr": 0.00007679946578789676
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.02,
+        "estimated": 0.019976998504335423,
+        "absErr": 0.000023001495664577015
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0,
+        "estimated": 0.00003168386274062321,
+        "absErr": 0.00003168386274062321
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 0.000005569215959438913,
+        "absErr": 0.000005569215959438913
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.01,
+        "estimated": 0.01003963309408768,
+        "absErr": 0.000039633094087679344
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "APC-A",
+        "truth": 0,
+        "estimated": 0.000023453087025414992,
+        "absErr": 0.000023453087025414992
+      },
+      {
+        "primary": "FITC-A",
+        "secondary": "BV605-A",
+        "truth": 0.02,
+        "estimated": 0.019967392781157577,
+        "absErr": 0.00003260721884242382
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "FITC-A",
+        "truth": 0.02,
+        "estimated": 0.019996948217958173,
+        "absErr": 0.000003051782041827572
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.08,
+        "estimated": 0.07990917206482145,
+        "absErr": 0.00009082793517854737
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0.01,
+        "estimated": 0.009980007609843106,
+        "absErr": 0.000019992390156894566
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 0.000003110823594187959,
+        "absErr": 0.000003110823594187959
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.05,
+        "estimated": 0.05000195487802032,
+        "absErr": 0.000001954878020314632
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "APC-A",
+        "truth": 0.01,
+        "estimated": 0.010048645505846318,
+        "absErr": 0.000048645505846317896
+      },
+      {
+        "primary": "PE-A",
+        "secondary": "BV605-A",
+        "truth": 0.18,
+        "estimated": 0.1799445283430849,
+        "absErr": 0.000055471656915107026
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "FITC-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "PE-A",
+        "truth": 0.01,
+        "estimated": 0.009955198245380539,
+        "absErr": 0.00004480175461946123
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0.06,
+        "estimated": 0.0600485159931425,
+        "absErr": 0.00004851599314250471
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 0.000017031875897825797,
+        "absErr": 0.000017031875897825797
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.12,
+        "estimated": 0.11994471971536554,
+        "absErr": 0.000055280284634459664
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "APC-A",
+        "truth": 0.04,
+        "estimated": 0.0399211476023012,
+        "absErr": 0.00007885239769880176
+      },
+      {
+        "primary": "PerCP-Cy5-5-A",
+        "secondary": "BV605-A",
+        "truth": 0.03,
+        "estimated": 0.02999650606228223,
+        "absErr": 0.000003493937717768264
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "FITC-A",
+        "truth": 0,
+        "estimated": 0.000006749327913539238,
+        "absErr": 0.000006749327913539238
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "PE-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.02,
+        "estimated": 0.019963041158836053,
+        "absErr": 0.00003695884116394765
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 0.00006549837448511454,
+        "absErr": 0.00006549837448511454
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.15,
+        "estimated": 0.15017847818170202,
+        "absErr": 0.00017847818170202423
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "APC-A",
+        "truth": 0.03,
+        "estimated": 0.029968079248547,
+        "absErr": 0.0000319207514529983
+      },
+      {
+        "primary": "APC-Cy7-A",
+        "secondary": "BV605-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "FITC-A",
+        "truth": 0.01,
+        "estimated": 0.009998545781717548,
+        "absErr": 0.0000014542182824525685
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "PE-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0,
+        "estimated": 0.000013430195102282954,
+        "absErr": 0.000013430195102282954
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "APC-A",
+        "truth": 0,
+        "estimated": 0.00003659440357254144,
+        "absErr": 0.00003659440357254144
+      },
+      {
+        "primary": "BV421-A",
+        "secondary": "BV605-A",
+        "truth": 0.07,
+        "estimated": 0.0699878300516702,
+        "absErr": 0.000012169948329809888
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "FITC-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "PE-A",
+        "truth": 0.04,
+        "estimated": 0.039959253662829854,
+        "absErr": 0.000040746337170147195
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.03,
+        "estimated": 0.030071740348568996,
+        "absErr": 0.00007174034856899728
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0.18,
+        "estimated": 0.18005093545201387,
+        "absErr": 0.00005093545201387273
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 0.000008862109750677726,
+        "absErr": 0.000008862109750677726
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "APC-A",
+        "truth": 0.02,
+        "estimated": 0.020044601462509932,
+        "absErr": 0.00004460146250993141
+      },
+      {
+        "primary": "PE-Cy7-A",
+        "secondary": "BV605-A",
+        "truth": 0.01,
+        "estimated": 0.009974930985244334,
+        "absErr": 0.000025069014755666266
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "FITC-A",
+        "truth": 0,
+        "estimated": 0.000014930399076459461,
+        "absErr": 0.000014930399076459461
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "PE-A",
+        "truth": 0,
+        "estimated": 0.000015944238141662977,
+        "absErr": 0.000015944238141662977
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.05,
+        "estimated": 0.04988155097038933,
+        "absErr": 0.00011844902961067466
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0.14,
+        "estimated": 0.13991940334465758,
+        "absErr": 0.00008059665534243532
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "BV421-A",
+        "truth": 0,
+        "estimated": 4.2835811474394045e-7,
+        "absErr": 4.2835811474394045e-7
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.03,
+        "estimated": 0.02999525784474683,
+        "absErr": 0.000004742155253169983
+      },
+      {
+        "primary": "APC-A",
+        "secondary": "BV605-A",
+        "truth": 0.02,
+        "estimated": 0.01997288978944782,
+        "absErr": 0.000027110210552180186
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "FITC-A",
+        "truth": 0,
+        "estimated": 0.000034380483998957184,
+        "absErr": 0.000034380483998957184
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "PE-A",
+        "truth": 0.09,
+        "estimated": 0.08999818488386273,
+        "absErr": 0.000001815116137268702
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "PerCP-Cy5-5-A",
+        "truth": 0.02,
+        "estimated": 0.020025907400026004,
+        "absErr": 0.000025907400026004
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "APC-Cy7-A",
+        "truth": 0,
+        "estimated": 0,
+        "absErr": 0
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "BV421-A",
+        "truth": 0.04,
+        "estimated": 0.04003433921932299,
+        "absErr": 0.00003433921932299161
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "PE-Cy7-A",
+        "truth": 0.02,
+        "estimated": 0.020030212708785463,
+        "absErr": 0.00003021270878546256
+      },
+      {
+        "primary": "BV605-A",
+        "secondary": "APC-A",
+        "truth": 0.03,
+        "estimated": 0.030051918492937556,
+        "absErr": 0.00005191849293755685
+      }
+    ]
   },
-  "spectral": [
+  "logicle": {
+    "nPoints": 10000,
+    "maxAbsErr": 8.149072527885437e-10,
+    "maxRelErr": 1.509903313490213e-14
+  },
+  "spectral": {
+    "events": 50000,
+    "detectors": 16,
+    "solvers": [
+      {
+        "solver": "OLS",
+        "af": false,
+        "meanRms": 317.3639188809967
+      },
+      {
+        "solver": "WLS",
+        "af": false,
+        "meanRms": 1025.4771093130494
+      },
+      {
+        "solver": "NNLS",
+        "af": false,
+        "meanRms": 317.3639505854034
+      },
+      {
+        "solver": "OLS",
+        "af": true,
+        "meanRms": 28.524555512123108
+      },
+      {
+        "solver": "WLS",
+        "af": true,
+        "meanRms": 39.41050036607742
+      },
+      {
+        "solver": "NNLS",
+        "af": true,
+        "meanRms": 29.84672834350586
+      }
+    ]
+  },
+  "scaling": [
     {
-      "solver": "OLS",
-      "af": false,
-      "label": "OLS",
-      "detectors": 16,
-      "endmembers": 4,
-      "meanRms": 317.74470030530296,
-      "medianRms": 318.9951171875
+      "events": 10000,
+      "convMs": 5.9,
+      "qcMs": 10,
+      "spectralMs": 2.7,
+      "cytofMs": 14.9,
+      "convDrift": 0,
+      "cyDrift": 0,
+      "qcGoodFraction": 0.9091
     },
     {
-      "solver": "WLS",
-      "af": false,
-      "label": "WLS",
-      "detectors": 16,
-      "endmembers": 4,
-      "meanRms": 1057.7685314623516,
-      "medianRms": 1060.973876953125
+      "events": 50000,
+      "convMs": 21.8,
+      "qcMs": 41.3,
+      "spectralMs": 17.6,
+      "cytofMs": 69.1,
+      "convDrift": 0,
+      "cyDrift": 0,
+      "qcGoodFraction": 0.925
     },
     {
-      "solver": "NNLS",
-      "af": false,
-      "label": "NNLS",
-      "detectors": 16,
-      "endmembers": 4,
-      "meanRms": 317.7447634760539,
-      "medianRms": 318.9951171875
+      "events": 100000,
+      "convMs": 48.1,
+      "qcMs": 55.9,
+      "spectralMs": 28.8,
+      "cytofMs": 118.5,
+      "convDrift": 0,
+      "cyDrift": 0,
+      "qcGoodFraction": 0.925
     },
     {
-      "solver": "OLS",
-      "af": true,
-      "label": "OLS + AF",
-      "detectors": 16,
-      "endmembers": 5,
-      "meanRms": 28.57041471751531,
-      "medianRms": 28.386320114135742
+      "events": 250000,
+      "convMs": 93.2,
+      "qcMs": 122.1,
+      "spectralMs": 60.7,
+      "cytofMs": 173.3,
+      "convDrift": 0,
+      "cyDrift": 0,
+      "qcGoodFraction": 0.925
     },
     {
-      "solver": "WLS",
-      "af": true,
-      "label": "WLS + AF",
-      "detectors": 16,
-      "endmembers": 5,
-      "meanRms": 39.769070966243746,
-      "medianRms": 36.85068130493164
-    },
-    {
-      "solver": "NNLS",
-      "af": true,
-      "label": "NNLS + AF",
-      "detectors": 16,
-      "endmembers": 5,
-      "meanRms": 29.912346392154692,
-      "medianRms": 29.715545654296875
+      "events": 500000,
+      "convMs": 187.6,
+      "qcMs": 141.5,
+      "spectralMs": 124.2,
+      "cytofMs": 263.9,
+      "convDrift": 0,
+      "cyDrift": 0,
+      "qcGoodFraction": 0.925
     }
   ]
 }

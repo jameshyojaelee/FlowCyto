@@ -68,10 +68,12 @@
 
 | Validation Check | Measured Result | Scope |
 | :--- | :--- | :--- |
-| **FlowJo `.wsp` XML roundtrip** | **0-event max drift** (19 / 19 gates exact) | All 6 gate primitives (`Polygon`, `Rectangle`, `Ellipse`, `Quadrant`, `Range`, `Boolean`) + spillover + transforms on 12,000-event PBMC cohort |
-| **Gating-ML 2.0 XML & `.flowcyto.json` roundtrip** | **0-event max drift** (19 / 19 gates exact) | Verified alongside 5× independent repeats + canonical SHA-256 `recipeSha256` |
-| **Parks/Moore Logicle transform precision** | **Max rel. error `1.02 × 10⁻¹⁴`** | 400 points spanning `-10³` to `+2.6×10⁵` (~7 orders below Float32 ADC floor) |
-| **Full-Spectrum unmixing (`+ AF` extraction)** | **−91% to −96% RMS residual** (11–27× lower) | 16-detector synthetic Cytek Aurora (6,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
+| **FlowJo `.wsp` XML roundtrip** | **0-event max drift** (190 / 190 gates exact) | 10-sample PBMC cohort across all 6 gate primitives (`Polygon`, `Rectangle`, `Ellipse`, `Quadrant`, `Range`, `Boolean`) + spillover + transforms |
+| **Gating-ML 2.0 & `.flowcyto.json` roundtrip** | **0-event max drift** (190 / 190 gates exact) | Verified alongside 5× independent repeats + canonical SHA-256 `recipeSha256` |
+| **8×8 Automatic Spillover Recovery** | **Pearson `r = 0.9999995`, MAE `0.0032%`** | All 56 off-diagonal spillover pairs vs. ground truth from single-stain controls (max error `0.0178%`) |
+| **Full-Spectrum unmixing (`+ AF` extraction)** | **−91% to −96% RMS residual** (11–26× lower) | 16-detector synthetic Cytek Aurora (50,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
+| **Parks/Moore Logicle precision** | **Max rel. error `1.51 × 10⁻¹⁴`** | 10,000 points spanning `-10³` to `+2.6×10⁵` (~7 orders below Float32 ADC floor) |
+| **Large-file scaling (up to 500k events/file)** | **0.12–0.26 s at 500,000 events (0-event drift)** | Linear `O(n)` scaling across Conventional 19-Gate DAG (`188 ms`), Spectral `+ AF` (`124 ms`), PeacoQC (`142 ms`), and CyTOF (`264 ms`); **2.95M total events validated** |
 
 **Recommended 5-check validation protocol for labs migrating from FlowJo:**
 1. **Migrate & freeze inputs:** Convert an existing `.wsp` (`flowcyto migrate legacy.wsp --out study.flowcyto.json`) and record `fileSha256` + `recipeSha256` via `flowcyto verify *.fcs --workspace study.flowcyto.json --repeats 3 --json`.
