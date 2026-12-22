@@ -58,6 +58,30 @@
 
 ---
 
+## Validation & FlowJo Migration Checks
+
+<div align="center">
+  <img src="assets/validation-benchmark.png" alt="FlowCyto Reproducibility and Numerical Validation Benchmark: FlowJo .wsp and Gating-ML 2.0 0-event parity, Parks/Moore Logicle 1.02e-14 precision, and 91-96% spectral unmixing residual reduction with Autofluorescence extraction" width="100%" />
+  <br/>
+  <sub>Reproduce locally with <code>node scripts/run-validation-benchmark.mjs</code> (zero external files required) · <a href="https://jameshyojaelee.github.io/FlowCyto/docs/ai/reproducibility">Full Reproducibility &amp; FlowJo Migration Guide</a></sub>
+</div>
+
+| Validation Check | Measured Result | Scope |
+| :--- | :--- | :--- |
+| **FlowJo `.wsp` XML roundtrip** | **0-event max drift** (19 / 19 gates exact) | All 6 gate primitives (`Polygon`, `Rectangle`, `Ellipse`, `Quadrant`, `Range`, `Boolean`) + spillover + transforms on 12,000-event PBMC cohort |
+| **Gating-ML 2.0 XML & `.flowcyto.json` roundtrip** | **0-event max drift** (19 / 19 gates exact) | Verified alongside 5× independent repeats + canonical SHA-256 `recipeSha256` |
+| **Parks/Moore Logicle transform precision** | **Max rel. error `1.02 × 10⁻¹⁴`** | 400 points spanning `-10³` to `+2.6×10⁵` (~7 orders below Float32 ADC floor) |
+| **Full-Spectrum unmixing (`+ AF` extraction)** | **−91% to −96% RMS residual** (11–27× lower) | 16-detector synthetic Cytek Aurora (6,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
+
+**Recommended 5-check validation protocol for labs migrating from FlowJo:**
+1. **Migrate & freeze inputs:** Convert an existing `.wsp` (`flowcyto migrate legacy.wsp --out study.flowcyto.json`) and record `fileSha256` + `recipeSha256` via `flowcyto verify *.fcs --workspace study.flowcyto.json --repeats 3 --json`.
+2. **Event-count & `% Parent` parity:** Compare FlowCyto’s exported population table against FlowJo’s exported CSV on 3–5 representative samples (flagging any gate differing by `> 0.1%` or `> 2` events — most discrepancies come from width-basis / Logicle `W` defaults or `$TIMESTEP` Time gates).
+3. **Compensation & transform check:** Confirm the applied `$SPILLOVER` / FlowJo matrix and negative-decade Logicle scaling match before comparing MFI / median fluorescence.
+4. **FMO & QC boundary check:** Run `flowcyto qc *.fcs --min-good 0.85` and `flowcyto gate --fmo <fmo.fcs>` so fluidics bursts or spreading shifts don't hide behind raw speed gains.
+5. **Cross-surface parity:** Re-run the exact same `.flowcyto.json` in Desktop GUI, CLI, and MCP (`flowcyto verify`) to confirm 0-event drift across every collaborator’s machine.
+
+---
+
 ## Modalities & Lossless Interoperability
 
 | Domain | Capabilities & Supported Standards |

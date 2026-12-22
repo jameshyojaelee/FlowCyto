@@ -21,3 +21,26 @@ Or ask your connected AI assistant to call the MCP tool `verify_reproducibility`
 5. **Gating-ML 2.0 XML roundtrip:** Exports the gating tree to ISAC Gating-ML 2.0 XML, re-imports it, and verifies gate-count parity.
 
 If any drift or mismatch occurs, `flowcyto verify` exits with **code `4`** so automated CI or manuscript-reproducibility checks fail loudly instead of silently.
+
+## Benchmark Results
+
+![FlowCyto Reproducibility & Numerical Validation Benchmark](/validation-benchmark.png)
+
+Reproduce these exact measurements locally with `node scripts/run-validation-benchmark.mjs` (zero external files required):
+
+| Validation Check | Measured Result | Scope |
+| :--- | :--- | :--- |
+| **FlowJo `.wsp` XML roundtrip** | **0-event max drift** (19 / 19 gates exact) | All 6 gate primitives (`Polygon`, `Rectangle`, `Ellipse`, `Quadrant`, `Range`, `Boolean`) + spillover + transforms on 12,000-event PBMC cohort |
+| **Gating-ML 2.0 XML & `.flowcyto.json` roundtrip** | **0-event max drift** (19 / 19 gates exact) | Verified alongside 5× independent repeats + canonical SHA-256 `recipeSha256` |
+| **Parks/Moore Logicle precision** | **Max rel. error `1.02 × 10⁻¹⁴`** | 400 points spanning `-10³` to `+2.6×10⁵` (~7 orders below Float32 ADC floor) |
+| **Full-Spectrum unmixing (`+ AF`)** | **−91% to −96% RMS residual** (11–27× lower) | 16-detector synthetic Cytek Aurora (6,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
+
+## Recommended 5-Check Protocol for Labs Moving from FlowJo
+
+Before trusting speed gains on a new study, we recommend running this 5-step validation on 3–5 representative `.fcs` files from an existing FlowJo `.wsp`:
+
+1. **Migrate & fingerprint:** Run `flowcyto migrate legacy.wsp --out study.flowcyto.json` followed by `flowcyto verify *.fcs --workspace study.flowcyto.json --repeats 3 --json` to lock `fileSha256`, `datasetSha256`, and `recipeSha256`.
+2. **Population count & `% Parent` parity:** Compare FlowCyto’s exported stats CSV against FlowJo’s exported table across every gate in the hierarchy. Investigate any population differing by `> 0.1%` or `> 2` events (typically caused by Logicle width-basis `W`, `Comp-` channel prefixes, or `$TIMESTEP` Time gates).
+3. **Compensation & MFI parity:** Verify the exact spillover matrix applied and compare Median / Geometric Mean fluorescence on key positive and negative subsets.
+4. **QC & FMO boundary audit:** Run `flowcyto qc *.fcs --min-good 0.85` and `flowcyto gate sample.fcs --fmo <fmo.fcs> --workspace study.flowcyto.json` to ensure fluidics artifacts or spillover spread aren't masked.
+5. **Cross-machine / cross-surface check:** Share the `.flowcyto.json` + `.fcs` pair with a colleague and re-run `flowcyto verify` across Desktop GUI, CLI, and MCP to confirm **0-event drift**.
