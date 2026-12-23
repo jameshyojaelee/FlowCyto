@@ -669,11 +669,11 @@ export function compareSamples(options: {
     for (const m of baseMaps) {
       const st = m.get(gate.id);
       // Skip empty-parent samples so 0/0 never biases mean %parent or t-test variance
-      if (st && st.parentCount > 0) basePcts.push(st.pctParent);
+      if (st && st.parentCount > 0 && st.pctParent !== null) basePcts.push(st.pctParent);
     }
     for (const m of treatMaps) {
       const st = m.get(gate.id);
-      if (st && st.parentCount > 0) treatPcts.push(st.pctParent);
+      if (st && st.parentCount > 0 && st.pctParent !== null) treatPcts.push(st.pctParent);
     }
     if (basePcts.length === 0 || treatPcts.length === 0) continue;
 
@@ -1083,7 +1083,8 @@ export function analyzeStudy(options: {
   ];
   const leafPop = populationStats.filter((s) => s.gateId !== 'root').slice(-2);
   for (const st of leafPop) {
-    keyFindings.push(`${st.gateName}: ${st.count.toLocaleString()} events (${st.pctParent.toFixed(1)}% of parent).`);
+    const pctStr = st.pctParent !== null ? `${st.pctParent.toFixed(1)}% of parent` : 'N/A (empty parent)';
+    keyFindings.push(`${st.gateName}: ${st.count.toLocaleString()} events (${pctStr}).`);
   }
   if (comparison?.findings[0]) {
     keyFindings.push(comparison.findings[0]);

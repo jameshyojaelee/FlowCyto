@@ -11,17 +11,26 @@ export class SecurityError extends Error {
   }
 }
 
+const DEFAULT_ALLOWED_ORIGINS = new Set<string>([
+  'tauri://localhost',
+  'https://tauri.localhost',
+  'http://tauri.localhost',
+  'capacitor://localhost',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://[::1]:5173',
+]);
+
 /**
  * Strictly validate an HTTP/WebSocket `Origin` header.
  * Allows ONLY:
  * - Missing Origin (non-browser CLI / MCP / native clients)
- * - `http://localhost` or `http://localhost:<1..65535>`
- * - `http://127.0.0.1` or `http://127.0.0.1:<1..65535>`
- * - `tauri://localhost`
- * - `https://tauri.localhost`
+ * - Packaged app origins: `tauri://localhost`, `https://tauri.localhost`, `http://tauri.localhost`, `capacitor://localhost`
+ * - Exact FlowCyto local dev studio origins: `http://localhost:5173`, `http://127.0.0.1:5173`, `http://[::1]:5173`
+ * - Any exact origin explicitly allowlisted via `FLOWCYTO_ALLOWED_ORIGINS` (comma-separated)
  *
- * Strictly rejects spoofed domains (`http://localhost.evil.com`), `null`,
- * duplicate Origin headers, userinfo `@`, paths, or arbitrary origins.
+ * Strictly rejects arbitrary localhost ports (e.g. `http://localhost:8080`), spoofed domains
+ * (`http://localhost.evil.com`), `null`, duplicate Origin headers, userinfo `@`, paths, or external origins.
  */
 export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boolean {
   if (rawOrigin === undefined) return true;
@@ -35,44 +44,22 @@ export function isAllowedOrigin(rawOrigin: string | string[] | undefined): boole
   // Reject comma-separated duplicate origins or whitespace/userinfo tricks
   if (/[\s,@\\]/.test(trimmed)) return false;
 
-  if (
-    trimmed === 'tauri://localhost' ||
-    trimmed === 'https://tauri.localhost' ||
-    trimmed === 'http://tauri.localhost'
-  ) {
+  if (DEFAULT_ALLOWED_ORIGINS.has(trimmed)) {
     return true;
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-
-  if (parsed.protocol !== 'http:') return false;
-  if (parsed.username !== '' || parsed.password !== '') return false;
-  if (parsed.pathname !== '/' && parsed.pathname !== '') return false;
-  if (parsed.search !== '' || parsed.hash !== '') return false;
-  // Ensure raw string had no trailing path/slash spoofing beyond origin
-  if (parsed.origin !== trimmed) return false;
-
-  if (
-    parsed.hostname !== 'localhost' &&
-    parsed.hostname !== '127.0.0.1' &&
-    parsed.hostname !== '[::1]'
-  ) {
-    return false;
-  }
-
-  if (parsed.port !== '') {
-    const portNum = Number(parsed.port);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return false;
+  const extraEnv = process.env.FLOWCYTO_ALLOWED_ORIGINS;
+  if (extraEnv && extraEnv.trim().length > 0) {
+    const allowedExtra = extraEnv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedExtra.includes(trimmed)) {
+      return true;
     }
   }
 
-  return true;
+  return false;
 }
 
 /**
@@ -152,21 +139,56 @@ export function hasDuplicateOriginHeader(rawHeaders: readonly string[]): boolean
   return false;
 }
 
+/** Generate a cryptographically random 256-bit (64-hex-char) per-launch bearer/WS token. */
+export function generateLaunchToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+/** Write a secret token file with strict 0600 permissions (owner read/write only). */
+export function writeSecretFile0600(filePath: string, secret: string): string {
+  const resolved = path.resolve(filePath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(resolved)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  fs.writeFileSync(tmpPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    fs.chmodSync(tmpPath, 0o600);
+  }
+  fs.renameSync(tmpPath, resolved);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(resolved, 0o600);
+  }
+  return resolved;
+}
+
+/** Constant-time raw token equality check (fails closed on empty expected token). */
+export function verifyTokenConstantTime(
+  provided: string | undefined,
+  expected: string | undefined,
+): boolean {
+  if (!expected || expected.trim().length === 0) return false;
+  if (!provided || provided.length === 0) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 /** Constant-time bearer token check for Streamable HTTP MCP endpoints. */
 export function verifyBearerToken(
   authHeader: string | string[] | undefined,
   expectedToken: string | undefined,
 ): boolean {
-  if (expectedToken === undefined) return true;
+  if (expectedToken === undefined) return false;
   // Fail closed when token is configured as empty or whitespace-only (e.g. FLOWCYTO_MCP_TOKEN="").
   if (expectedToken.trim().length === 0) return false;
   if (!authHeader || Array.isArray(authHeader)) return false;
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!match) return false;
-  const provided = Buffer.from(match[1], 'utf8');
-  const expected = Buffer.from(expectedToken, 'utf8');
-  if (provided.length !== expected.length) return false;
-  return crypto.timingSafeEqual(provided, expected);
+  return verifyTokenConstantTime(match[1], expectedToken);
 }
 
 /**

@@ -366,12 +366,23 @@ describe('Adversarial scientific, codec, and numerical edge cases', () => {
     ];
 
     const stats = computePopulationStats(ds, emptyGates);
+    // P0-FC-6: empty_parent has non-zero parent (root) -> pctParent === 0 & estimable === true,
+    // while empty_child has parentCount === 0 -> pctParent === null & estimable === false (never fake 0%)!
+    const emptyParentSt = stats.find((s) => s.gateId === 'empty_parent')!;
+    const emptyChildSt = stats.find((s) => s.gateId === 'empty_child')!;
+    expect(emptyParentSt.count).toBe(0);
+    expect(emptyParentSt.estimable).toBe(true);
+    expect(emptyParentSt.pctParent).toBe(0);
+    expect(emptyParentSt.pctTotal).toBe(0);
+    expect(emptyChildSt.count).toBe(0);
+    expect(emptyChildSt.parentCount).toBe(0);
+    expect(emptyChildSt.estimable).toBe(false);
+    expect(emptyChildSt.pctParent).toBeNull();
+    expect(emptyChildSt.pctTotal).toBe(0);
+
     for (const st of stats.slice(1)) {
       expect(st.count).toBe(0);
-      expect(Number.isFinite(st.pctParent)).toBe(true);
-      expect(Number.isFinite(st.pctTotal)).toBe(true);
-      expect(st.pctParent).toBe(0);
-      expect(st.pctTotal).toBe(0);
+      expect(st.maskDigest).toMatch(/^[0-9a-f]{64}$/);
       for (const ch of Object.values(st.channels)) {
         for (const metric of [
           ch.mean,

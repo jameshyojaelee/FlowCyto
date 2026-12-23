@@ -44,6 +44,10 @@ pub enum InstallerError {
     SymlinkNotAllowed(String),
     #[error("target path is not a regular file: {0}")]
     NotARegularFile(String),
+    #[error("bundled FlowCyto MCP server script not found (refusing unpinned npx fallback)")]
+    MissingBundledMcpServer,
+    #[error("invalid workspace root for MCP installer: {0}")]
+    InvalidWorkspaceRoot(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -355,32 +359,6 @@ pub fn find_node_binary() -> String {
     "node".to_string()
 }
 
-fn find_npx_binary() -> String {
-    #[cfg(target_os = "windows")]
-    let exe_name = "npx.cmd";
-    #[cfg(not(target_os = "windows"))]
-    let exe_name = "npx";
-
-    if let Some(found) = find_in_path(exe_name) {
-        return clean_path_string(&found);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        for c in [
-            PathBuf::from("/opt/homebrew/bin/npx"),
-            PathBuf::from("/usr/local/bin/npx"),
-            PathBuf::from("/usr/bin/npx"),
-        ] {
-            if c.is_file() {
-                return clean_path_string(&c);
-            }
-        }
-    }
-
-    "npx".to_string()
-}
-
 fn collect_bundle_resource_roots(
     resource_dir: Option<&Path>,
     exe_path: Option<&Path>,
@@ -484,59 +462,115 @@ fn resolve_bundled_script(
     find_script_in_roots(&dev_roots, &dev_rels)
 }
 
-/// Resolves the MCP launcher configuration from Tauri's bundled `resources/flowcyto-mcp.cjs`
-/// (with dev and scoped `@flowcyto/mcp-server` fallbacks — NEVER bare `"flowcyto-mcp"` with
-/// empty `args: []`).
+/// Validates an explicit `workspace_root` for the MCP installer (P0-FC-5).
+/// Refuses missing/empty roots, filesystem roots (`/` or `C:\`), and `$HOME` so an external
+/// AI agent is never granted unrestricted access to the entire home directory or filesystem.
+pub fn validate_workspace_root(workspace_root: Option<&Path>) -> Result<PathBuf, InstallerError> {
+    let raw = workspace_root
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            InstallerError::InvalidWorkspaceRoot(
+                "an explicit non-home workspace_root is required".to_string(),
+            )
+        })?;
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') {
+        return Err(InstallerError::InvalidWorkspaceRoot(
+            "workspace_root must not be empty or contain NUL bytes".to_string(),
+        ));
+    }
+    let normalized = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    if normalized.parent().is_none() {
+        return Err(InstallerError::InvalidWorkspaceRoot(format!(
+            "refusing filesystem root as workspace_root: {}",
+            clean_path_string(&normalized)
+        )));
+    }
+    if let Some(home) = home_dir() {
+        let canon_home = fs::canonicalize(&home).unwrap_or(home);
+        if normalized == canon_home {
+            return Err(InstallerError::InvalidWorkspaceRoot(format!(
+                "refusing $HOME as workspace_root ({}); specify a dedicated vault or study directory",
+                clean_path_string(&normalized)
+            )));
+        }
+    }
+    Ok(raw.to_path_buf())
+}
+
+/// Resolves the MCP launcher configuration strictly from Tauri's bundled `resources/flowcyto-mcp.cjs`
+/// (or local dev workspace / installed `flowcyto-mcp` binary).
+/// Security (P0-FC-5): NEVER falls back to unpinned `npx -y ...` and NEVER defaults
+/// `workspace_root` to `$HOME` — fails closed with `InstallerError` instead.
 pub fn resolve_mcp_launcher(
     resource_dir: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> McpLauncherConfig {
-    let mcp_script = resolve_bundled_script(
-        resource_dir,
-        BUNDLED_MCP_FILENAME,
-        "packages/mcp-server/dist/index.js",
-    );
-    let cli_script = resolve_bundled_script(
-        resource_dir,
-        BUNDLED_CLI_FILENAME,
-        "packages/cli/dist/index.js",
-    );
-    let effective_root = workspace_root
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(home_dir);
+) -> Result<McpLauncherConfig, InstallerError> {
+    let effective_root = validate_workspace_root(workspace_root)?;
+    resolve_mcp_launcher_inner(resource_dir, &effective_root, true)
+}
+
+fn resolve_mcp_launcher_inner(
+    resource_dir: Option<&Path>,
+    effective_root: &Path,
+    allow_dev_fallback: bool,
+) -> Result<McpLauncherConfig, InstallerError> {
+    let mcp_script = if allow_dev_fallback {
+        resolve_bundled_script(
+            resource_dir,
+            BUNDLED_MCP_FILENAME,
+            "packages/mcp-server/dist/index.js",
+        )
+    } else {
+        resource_dir.and_then(|dir| {
+            let nested = format!("resources/{BUNDLED_MCP_FILENAME}");
+            find_script_in_roots(&[dir.to_path_buf()], &[nested.as_str(), BUNDLED_MCP_FILENAME])
+        })
+    };
+    let cli_script = if allow_dev_fallback {
+        resolve_bundled_script(
+            resource_dir,
+            BUNDLED_CLI_FILENAME,
+            "packages/cli/dist/index.js",
+        )
+    } else {
+        resource_dir.and_then(|dir| {
+            let nested = format!("resources/{BUNDLED_CLI_FILENAME}");
+            find_script_in_roots(&[dir.to_path_buf()], &[nested.as_str(), BUNDLED_CLI_FILENAME])
+        })
+    };
 
     let (command, mut args) = if let Some(ref script_path) = mcp_script {
         (find_node_binary(), vec![clean_path_string(script_path)])
-    } else if let Some(installed_bin) = find_in_path("flowcyto-mcp") {
-        (clean_path_string(&installed_bin), Vec::new())
+    } else if allow_dev_fallback {
+        if let Some(installed_bin) = find_in_path("flowcyto-mcp") {
+            (clean_path_string(&installed_bin), Vec::new())
+        } else {
+            return Err(InstallerError::MissingBundledMcpServer);
+        }
     } else {
-        (
-            find_npx_binary(),
-            vec!["-y".to_string(), "@flowcyto/mcp-server".to_string()],
-        )
+        return Err(InstallerError::MissingBundledMcpServer);
     };
 
-    if let Some(ref root) = effective_root {
-        args.push("--workspace-root".to_string());
-        args.push(clean_path_string(root));
-    }
+    args.push("--workspace-root".to_string());
+    args.push(clean_path_string(effective_root));
 
-    McpLauncherConfig {
+    Ok(McpLauncherConfig {
         command,
         args,
         mcp_script,
         cli_script,
-        workspace_root: effective_root,
-    }
+        workspace_root: Some(effective_root.to_path_buf()),
+    })
 }
 
 /// Non-destructively merges `servers.flowcyto` into VS Code's `mcp.json`, preserving all other entries.
 pub fn merge_vscode_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+    workspace_root: Option<&Path>,
 ) -> Result<String, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    let launcher = resolve_mcp_launcher(None, workspace_root)?;
     merge_vscode_mcp_config_with_launcher(existing, path_label, &launcher)
 }
 
@@ -599,8 +633,9 @@ pub fn merge_vscode_mcp_config_with_launcher(
 pub fn merge_json_mcp_config(
     existing: Option<&str>,
     path_label: &str,
+    workspace_root: Option<&Path>,
 ) -> Result<String, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    let launcher = resolve_mcp_launcher(None, workspace_root)?;
     merge_json_mcp_config_with_launcher(existing, path_label, &launcher)
 }
 
@@ -662,8 +697,9 @@ pub fn merge_json_mcp_config_with_launcher(
 pub fn merge_toml_codex_config(
     existing: Option<&str>,
     path_label: &str,
+    workspace_root: Option<&Path>,
 ) -> Result<String, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    let launcher = resolve_mcp_launcher(None, workspace_root)?;
     merge_toml_codex_config_with_launcher(existing, path_label, &launcher)
 }
 
@@ -719,28 +755,31 @@ pub fn merge_toml_codex_config_with_launcher(
 /// Non-destructively merges a delimited FlowCyto MCP / CLI block into a Markdown file
 /// (used for ChatGPT connector instructions and agent docs). Re-running replaces only the
 /// `<!-- flowcyto:start --> ... <!-- flowcyto:end -->` region while keeping all user text intact.
-pub fn merge_markdown_config(existing: Option<&str>) -> String {
-    let launcher = resolve_mcp_launcher(None, None);
-    merge_markdown_config_with_launcher(existing, &launcher)
+pub fn merge_markdown_config(
+    existing: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> Result<String, InstallerError> {
+    let launcher = resolve_mcp_launcher(None, workspace_root)?;
+    Ok(merge_markdown_config_with_launcher(existing, &launcher))
 }
 
 pub fn merge_markdown_config_with_launcher(
     existing: Option<&str>,
     launcher: &McpLauncherConfig,
 ) -> String {
+    let root_flag = launcher
+        .workspace_root
+        .as_ref()
+        .map(|r| format!(" --workspace-root \"{}\"", clean_path_string(r)))
+        .unwrap_or_default();
     let mcp_http_cmd = if let Some(ref script) = launcher.mcp_script {
         let script_str = clean_path_string(script);
-        let root_flag = launcher
-            .workspace_root
-            .as_ref()
-            .map(|r| format!(" --workspace-root \"{}\"", clean_path_string(r)))
-            .unwrap_or_default();
         format!(
             "\"{}\" \"{}\" --http --port 47832{root_flag}",
             launcher.command, script_str
         )
     } else {
-        "npx -y @flowcyto/cli mcp --http --port 47832".to_string()
+        format!("\"{}\" --http --port 47832{root_flag}", launcher.command)
     };
 
     let cli_inspect_cmd = if let Some(ref cli) = launcher.cli_script {
@@ -750,7 +789,7 @@ pub fn merge_markdown_config_with_launcher(
             clean_path_string(cli)
         )
     } else {
-        "npx -y @flowcyto/cli inspect <file.fcs> --json".to_string()
+        "flowcyto inspect <file.fcs> --json".to_string()
     };
 
     let section = format!(
@@ -835,9 +874,10 @@ fn check_target_not_symlink(path: &Path) -> Result<bool, InstallerError> {
 /// Installs/merges FlowCyto configuration for a single agent target at its standard OS config path.
 pub fn install_target(
     target: AgentTarget,
+    workspace_root: Option<&Path>,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    let launcher = resolve_mcp_launcher(None, workspace_root)?;
     install_target_inner(target, None, &launcher, dry_run)
 }
 
@@ -845,9 +885,10 @@ pub fn install_target(
 /// OS config paths. Rejects empty `targets` instead of silently installing all targets.
 pub fn install_targets(
     targets: &[AgentTarget],
+    workspace_root: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    install_targets_with_context(targets, None, None, dry_run)
+    install_targets_with_context(targets, None, workspace_root, dry_run)
 }
 
 /// Installs/merges FlowCyto configuration using an explicit Tauri `resource_dir` and pinned
@@ -858,7 +899,10 @@ pub fn install_targets_with_context(
     workspace_root: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    let launcher = resolve_mcp_launcher(resource_dir, workspace_root);
+    if targets.is_empty() {
+        return Err(InstallerError::EmptyTargets);
+    }
+    let launcher = resolve_mcp_launcher(resource_dir, workspace_root)?;
     install_targets_inner(targets, None, &launcher, dry_run)
 }
 
@@ -868,7 +912,9 @@ pub(crate) fn install_target_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<InstallReport, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    let vault = base_dir.join("vault");
+    let _ = fs::create_dir_all(&vault);
+    let launcher = resolve_mcp_launcher(None, Some(&vault))?;
     install_target_inner(target, Some(base_dir), &launcher, dry_run)
 }
 
@@ -878,7 +924,12 @@ pub(crate) fn install_targets_in_dir(
     base_dir: &Path,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    let launcher = resolve_mcp_launcher(None, None);
+    if targets.is_empty() {
+        return Err(InstallerError::EmptyTargets);
+    }
+    let vault = base_dir.join("vault");
+    let _ = fs::create_dir_all(&vault);
+    let launcher = resolve_mcp_launcher(None, Some(&vault))?;
     install_targets_inner(targets, Some(base_dir), &launcher, dry_run)
 }
 
@@ -890,7 +941,10 @@ pub(crate) fn install_targets_in_dir_with_context(
     workspace_root: Option<&Path>,
     dry_run: bool,
 ) -> Result<Vec<InstallReport>, InstallerError> {
-    let launcher = resolve_mcp_launcher(resource_dir, workspace_root);
+    if targets.is_empty() {
+        return Err(InstallerError::EmptyTargets);
+    }
+    let launcher = resolve_mcp_launcher(resource_dir, workspace_root)?;
     install_targets_inner(targets, Some(base_dir), &launcher, dry_run)
 }
 
@@ -1405,13 +1459,16 @@ args = ["-y", "@modelcontextprotocol/server-github"]
 
     #[test]
     fn toml_merge_returns_error_when_mcp_servers_is_not_a_table() {
+        let vault = tempdir().unwrap();
         for bad_toml in [
             "mcp_servers = \"not-a-table\"\n",
             "mcp_servers = 42\n",
             "mcp_servers = []\n",
             "mcp_servers = true\n",
         ] {
-            let err = merge_toml_codex_config(Some(bad_toml), "config.toml").unwrap_err();
+            let err =
+                merge_toml_codex_config(Some(bad_toml), "config.toml", Some(vault.path()))
+                    .unwrap_err();
             assert!(
                 matches!(err, InstallerError::TomlNotTable(_)),
                 "expected TomlNotTable for {bad_toml:?}, got {err:?}"
@@ -1609,6 +1666,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert_eq!(before.len(), AgentTarget::all().len());
         assert!(before.iter().all(|s| !s.configured && !s.mcp_script_valid));
 
+        let vault_dir = tempdir().unwrap();
         install_targets_in_dir_with_context(
             &[
                 AgentTarget::GeminiCli,
@@ -1619,7 +1677,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
             ],
             dir.path(),
             Some(res_dir.path()),
-            None,
+            Some(vault_dir.path()),
             false,
         )
         .unwrap();
@@ -1645,5 +1703,45 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         let gemini = broken.iter().find(|s| s.target == AgentTarget::GeminiCli).unwrap();
         assert!(gemini.configured);
         assert!(!gemini.mcp_script_valid);
+    }
+
+    #[test]
+    fn p0_fc_5_fails_closed_without_bundled_binary_and_rejects_root_or_home_workspace() {
+        let empty_res = tempdir().unwrap();
+        let valid_vault = tempdir().unwrap();
+
+        // 1. Missing bundled binary must fail closed (never fall back to unpinned npx)
+        let missing_err =
+            resolve_mcp_launcher_inner(Some(empty_res.path()), valid_vault.path(), false)
+                .unwrap_err();
+        assert!(matches!(missing_err, InstallerError::MissingBundledMcpServer));
+
+        // 2. Missing workspace_root, filesystem root (/), and $HOME must all be rejected
+        assert!(matches!(
+            validate_workspace_root(None),
+            Err(InstallerError::InvalidWorkspaceRoot(_))
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            validate_workspace_root(Some(Path::new("/"))),
+            Err(InstallerError::InvalidWorkspaceRoot(_))
+        ));
+        if let Some(home) = home_dir() {
+            assert!(matches!(
+                validate_workspace_root(Some(&home)),
+                Err(InstallerError::InvalidWorkspaceRoot(_))
+            ));
+        }
+
+        // 3. Markdown output must never contain unpinned `npx -y`
+        let launcher = McpLauncherConfig {
+            command: "/usr/local/bin/flowcyto-mcp".to_string(),
+            args: vec!["--workspace-root".to_string(), clean_path_string(valid_vault.path())],
+            mcp_script: None,
+            cli_script: None,
+            workspace_root: Some(valid_vault.path().to_path_buf()),
+        };
+        let md = merge_markdown_config_with_launcher(None, &launcher);
+        assert!(!md.contains("npx"), "Markdown must never emit unpinned npx: {md}");
     }
 }

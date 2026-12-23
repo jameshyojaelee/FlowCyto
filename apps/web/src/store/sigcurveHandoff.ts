@@ -1,3 +1,4 @@
+import type { PopulationStats, SampleMetadataRow } from '@flowcyto/cyto-core';
 import {
   APP_VERSION,
   bytesToBase64,
@@ -9,10 +10,69 @@ import {
   type SigCurveSendResult,
 } from './desktop';
 
+export const OSI_HANDOFF_PROTOCOL = 'osi-handoff-v2' as const;
 export const SIGCURVE_HANDOFF_PROTOCOL = 'sigcurve-handoff-v1' as const;
 export const SIGCURVE_BROADCAST_CHANNEL = 'biosuite-handoff-v1';
 export const DEFAULT_SIGCURVE_WEB_URL = 'https://jameshyojaelee.github.io/SigCurve/';
 const MAX_HASH_LENGTH = 60_000;
+
+export type OsiDesignSource = 'user_confirmed' | 'inferred_from_filename';
+
+export interface OsiDesignSample {
+  sampleId: string;
+  sampleName: string;
+  unitId: string;
+  condition: string;
+  donor?: string;
+  batch?: string;
+  timepoint?: string;
+  well?: string;
+  role: string;
+  qcPassed?: boolean;
+}
+
+export interface OsiDesignEnvelope {
+  source: OsiDesignSource;
+  confirmedByUser: boolean;
+  samples: OsiDesignSample[];
+}
+
+export interface OsiPopulationSnapshot {
+  sampleId: string;
+  sampleName: string;
+  populations: Array<{
+    gateId: string;
+    gateName: string;
+    parentId: string | null;
+    count: number;
+    parentCount: number;
+    totalCount: number;
+    pctParent: number | null;
+    pctTotal: number | null;
+    estimable: boolean;
+    maskDigest?: string;
+    channels: Record<string, { mean: number; gMFI: number; median: number; rSD: number }>;
+  }>;
+}
+
+export interface OsiVisualAssetV1 {
+  schema: 'osi.panel.svg-raster/1';
+  id: string;
+  title: string;
+  mimeType: 'image/svg+xml' | 'image/png';
+  widthMm: number;
+  heightMm: number;
+  content?: string;
+}
+
+export interface OsiHandoffProvenance {
+  workspaceId?: string;
+  workspaceUri?: string;
+  recipeSha256?: string;
+  rawInputSha256s?: Record<string, string>;
+  qcFilterApplied: boolean;
+  appVersion: string;
+}
 
 export interface SigCurveHandoffTable {
   id: string;
@@ -32,10 +92,12 @@ export interface SigCurveConditionAssignment {
   sampleName: string;
   condition: string;
   donor?: string;
+  source?: OsiDesignSource;
 }
 
 export interface SigCurveSuiteHandoffV1 {
-  protocol: 'sigcurve-handoff-v1';
+  protocol: 'osi-handoff-v2';
+  legacyProtocol: 'sigcurve-handoff-v1';
   sourceApp: 'FlowCyto';
   sourceVersion: string;
   handoffId: string;
@@ -44,6 +106,14 @@ export interface SigCurveSuiteHandoffV1 {
   metricChannel?: string;
   tables: SigCurveHandoffTable[];
   conditionAssignments?: SigCurveConditionAssignment[];
+  /** Explicit OSI v2 experimental design with user_confirmed vs inferred_from_filename provenance. */
+  design: OsiDesignEnvelope;
+  /** Full per-sample population stats (% parent, % total, counts, parent counts, multi-channel MFI/gMFI/rSD, hierarchy). */
+  populationSnapshots?: OsiPopulationSnapshot[];
+  /** Reproducibility & QC provenance envelope. */
+  provenance: OsiHandoffProvenance;
+  /** Publication figure assets ready for OSI Figure / SigCurve layout. */
+  visualAssets: OsiVisualAssetV1[];
   pzfxXml?: string;
 }
 
@@ -113,6 +183,22 @@ export function buildSigCurveHandoff(args: {
   metricChannel: string;
   groupTable: { headers: string[]; rows: Array<Array<string | number>> };
   pzfxXml?: string;
+  /** Confirmed workspace metadata rows (when present, tags design.source = 'user_confirmed'). */
+  sampleMetadata?: readonly SampleMetadataRow[];
+  /** Full per-sample population stats to preserve counts, % total, gMFI, rSD, hierarchy & mask digests. */
+  sampleStats?: ReadonlyArray<{
+    sampleId: string;
+    sampleName: string;
+    role?: string;
+    qcPassed?: boolean;
+    stats: readonly PopulationStats[];
+  }>;
+  workspaceId?: string;
+  workspaceUri?: string;
+  recipeSha256?: string;
+  rawInputSha256s?: Record<string, string>;
+  qcFilterApplied?: boolean;
+  visualAssets?: OsiVisualAssetV1[];
 }): SigCurveSuiteHandoffV1 {
   const { handoffId, studyTitle, metricChannel, groupTable, pzfxXml } = args;
   const rowTitles = groupTable.rows.map((r) => String(r[0] ?? 'Sample'));
@@ -172,9 +258,78 @@ export function buildSigCurveHandoff(args: {
     throw new Error('No population statistics available to send to SigCurve. Draw or load at least one gate first.');
   }
 
-  const conditionAssignments = inferConditionAssignments(rowTitles);
+  // P0-FC-8: Explicit user_confirmed vs inferred_from_filename design provenance
+  const metaByKey = new Map<string, SampleMetadataRow>();
+  for (const m of args.sampleMetadata ?? []) {
+    if (m.sampleId) metaByKey.set(m.sampleId, m);
+    if (m.sampleName) metaByKey.set(m.sampleName, m);
+  }
+  const hasConfirmedMetadata =
+    (args.sampleMetadata?.length ?? 0) > 0 &&
+    rowTitles.some((name) => Boolean(metaByKey.get(name)?.condition?.trim()));
+
+  const inferred = inferConditionAssignments(rowTitles);
+  const designSource: OsiDesignSource = hasConfirmedMetadata
+    ? 'user_confirmed'
+    : 'inferred_from_filename';
+
+  const designSamples: OsiDesignSample[] = rowTitles.map((sampleName, idx) => {
+    const sampleStat = args.sampleStats?.[idx];
+    const meta = metaByKey.get(sampleStat?.sampleId ?? sampleName) ?? metaByKey.get(sampleName);
+    const inf = inferred?.[idx];
+    const condition = hasConfirmedMetadata
+      ? (meta?.condition?.trim() || 'Unassigned')
+      : (inf?.condition ?? 'Unassigned');
+    const donor = hasConfirmedMetadata ? meta?.donor : inf?.donor;
+    return {
+      sampleId: sampleStat?.sampleId ?? sampleName,
+      sampleName,
+      unitId: donor || sampleStat?.sampleId || sampleName,
+      condition,
+      ...(donor ? { donor } : {}),
+      ...(meta?.batch ? { batch: meta.batch } : {}),
+      ...(meta?.timepoint ? { timepoint: meta.timepoint } : {}),
+      ...(meta?.well ? { well: meta.well } : {}),
+      role: sampleStat?.role ?? 'sample',
+      ...(sampleStat?.qcPassed !== undefined ? { qcPassed: sampleStat.qcPassed } : {}),
+    };
+  });
+
+  const conditionAssignments: SigCurveConditionAssignment[] | undefined = hasConfirmedMetadata
+    ? designSamples.map((s) => ({
+        sampleName: s.sampleName,
+        condition: s.condition,
+        ...(s.donor ? { donor: s.donor } : {}),
+        source: 'user_confirmed' as const,
+      }))
+    : inferred?.map((row) => ({ ...row, source: 'inferred_from_filename' as const }));
+
+  const populationSnapshots: OsiPopulationSnapshot[] | undefined = args.sampleStats?.map((entry) => ({
+    sampleId: entry.sampleId,
+    sampleName: entry.sampleName,
+    populations: entry.stats.map((st) => ({
+      gateId: st.gateId,
+      gateName: st.gateName,
+      parentId: st.parentId,
+      count: st.count,
+      parentCount: st.parentCount,
+      totalCount: st.totalCount,
+      pctParent: st.pctParent,
+      pctTotal: st.pctTotal,
+      estimable: st.estimable,
+      ...(st.maskDigest ? { maskDigest: st.maskDigest } : {}),
+      channels: Object.fromEntries(
+        Object.entries(st.channels).map(([chName, cs]) => [
+          chName,
+          { mean: cs.mean, gMFI: cs.gMFI, median: cs.median, rSD: cs.rSD },
+        ]),
+      ),
+    })),
+  }));
+
   return {
-    protocol: SIGCURVE_HANDOFF_PROTOCOL,
+    protocol: OSI_HANDOFF_PROTOCOL,
+    legacyProtocol: SIGCURVE_HANDOFF_PROTOCOL,
     sourceApp: 'FlowCyto',
     sourceVersion: APP_VERSION,
     handoffId,
@@ -183,6 +338,21 @@ export function buildSigCurveHandoff(args: {
     metricChannel,
     tables,
     ...(conditionAssignments ? { conditionAssignments } : {}),
+    design: {
+      source: designSource,
+      confirmedByUser: designSource === 'user_confirmed',
+      samples: designSamples,
+    },
+    ...(populationSnapshots && populationSnapshots.length > 0 ? { populationSnapshots } : {}),
+    provenance: {
+      ...(args.workspaceId ? { workspaceId: args.workspaceId } : {}),
+      ...(args.workspaceUri ? { workspaceUri: args.workspaceUri } : {}),
+      ...(args.recipeSha256 ? { recipeSha256: args.recipeSha256 } : {}),
+      ...(args.rawInputSha256s ? { rawInputSha256s: args.rawInputSha256s } : {}),
+      qcFilterApplied: Boolean(args.qcFilterApplied),
+      appVersion: APP_VERSION,
+    },
+    visualAssets: args.visualAssets ?? [],
     ...(pzfxXml ? { pzfxXml } : {}),
   };
 }

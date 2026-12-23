@@ -27,8 +27,8 @@ export function csv(
       r.gateName,
       r.parentId ?? 'root',
       r.count,
-      r.pctParent,
-      r.pctTotal,
+      r.pctParent ?? NaN,
+      r.pctTotal ?? NaN,
       channel,
       m?.mean ?? NaN,
       m?.gMFI ?? NaN,
@@ -90,7 +90,10 @@ export function groupStats(samples: Sample[], channel: string, exclude: boolean)
         if (!meta.has(row.gateId)) {
           meta.set(row.gateId, { name: row.gateName, parentId: row.parentId ?? null });
         }
-        values.set(row.gateId, [row.parentCount ? row.pctParent : NaN, row.channels[channel]?.mean ?? NaN]);
+        values.set(row.gateId, [
+          row.parentCount && row.pctParent !== null ? row.pctParent : NaN,
+          row.channels[channel]?.mean ?? NaN,
+        ]);
       }
       return { name: name || data.sampleName, values };
     });

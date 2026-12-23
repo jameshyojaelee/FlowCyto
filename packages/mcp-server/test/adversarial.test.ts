@@ -290,6 +290,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
             'Connection: Upgrade',
             `Sec-WebSocket-Key: ${key}`,
             'Sec-WebSocket-Version: 13',
+            `Authorization: Bearer ${bridge.token}`,
             '\r\n',
           ].join('\r\n'),
         );
@@ -404,6 +405,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
             'Connection: Upgrade',
             `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
             'Sec-WebSocket-Version: 13',
+            `Authorization: Bearer ${bridge.token}`,
             '\r\n',
           ].join('\r\n'),
         );
@@ -445,7 +447,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
 
     // WsBridgeClientRelay serializes sample:load before gate:propose
     received.length = 0;
-    const relay = new WsBridgeClientRelay({ host: '127.0.0.1', port });
+    const relay = new WsBridgeClientRelay({ host: '127.0.0.1', port, token: bridge.token });
     relay.broadcast({ type: 'sample:load', payload: { seq: 1 } });
     relay.broadcast({ type: 'gate:propose', payload: { seq: 2 } });
     relay.broadcast({ type: 'workspace:update', payload: { seq: 3 } });
@@ -514,7 +516,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
       cleanups.push(() => v6Bridge.stop());
       const v6Res = await pushWsBridgeEvent(
         { type: 'ping' },
-        { wsUrl: `ws://[::1]:${v6Port}` },
+        { wsUrl: `ws://[::1]:${v6Port}`, token: v6Bridge.token },
       );
       expect(v6Res.ok).toBe(true);
       expect(v6Res.statusCode).toBe(101);
@@ -740,6 +742,10 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     });
     cleanups.push(() => srv.close());
     const base = `http://127.0.0.1:${srv.port}`;
+    const authJson = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${srv.token}`,
+    };
 
     // CORS headers include Expose-Headers, MCP-Protocol-Version, DELETE
     const optResp = await fetch(`${base}/mcp`, {
@@ -754,7 +760,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // Missing jsonrpc: "2.0" returns -32600 and does NOT mint Mcp-Session-Id
     const badInit = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ id: 1, method: 'initialize', params: {} }),
     });
     expect(badInit.status).toBe(200);
@@ -764,7 +770,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // Notification initialize (no id) returns 202 with NO Content-Type and NO Mcp-Session-Id
     const notifInit = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: {} }),
     });
     expect(notifInit.status).toBe(202);
@@ -775,7 +781,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // All-notification batch returns 202 with empty body & no Content-Type
     const batchNotif = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify([
         { jsonrpc: '2.0', method: 'notifications/initialized' },
         { jsonrpc: '2.0', method: 'ping' },
@@ -788,7 +794,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // Mixed batch returns array of responses (skipping notifications)
     const mixedBatch = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify([
         { jsonrpc: '2.0', id: 1, method: 'ping' },
         { jsonrpc: '2.0', method: 'notifications/initialized' },
@@ -803,7 +809,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // Session lifecycle + DELETE /mcp
     const initResp = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }),
     });
     const sid = initResp.headers.get('mcp-session-id');
@@ -811,13 +817,13 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
 
     const delResp = await fetch(`${base}/mcp`, {
       method: 'DELETE',
-      headers: { 'Mcp-Session-Id': sid! },
+      headers: { Authorization: `Bearer ${srv.token}`, 'Mcp-Session-Id': sid! },
     });
     expect(delResp.status).toBe(204);
 
     const postAfterDel = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid! },
+      headers: { ...authJson, 'Mcp-Session-Id': sid! },
       body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }),
     });
     expect(postAfterDel.status).toBe(404);
@@ -825,20 +831,20 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     // FIFO eviction at 1024 sessions
     const firstInit = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'initialize', params: {} }),
     });
     const firstSid = firstInit.headers.get('mcp-session-id')!;
     for (let k = 0; k < 1024; k++) {
       await fetch(`${base}/mcp`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authJson,
         body: JSON.stringify({ jsonrpc: '2.0', id: 100 + k, method: 'initialize', params: {} }),
       });
     }
     const evictedCheck = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': firstSid },
+      headers: { ...authJson, 'Mcp-Session-Id': firstSid },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2000, method: 'ping' }),
     });
     expect(evictedCheck.status).toBe(404);
@@ -961,9 +967,13 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     });
     cleanups.push(() => httpSrv.close());
     const base = `http://127.0.0.1:${httpSrv.port}`;
+    const httpAuth = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${httpSrv.token}`,
+    };
     const initA = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: httpAuth,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
     });
     const sidA = initA.headers.get('mcp-session-id')!;
@@ -971,14 +981,14 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
 
     const initB = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: httpAuth,
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }),
     });
     const sidB = initB.headers.get('mcp-session-id')!;
 
     await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidA },
+      headers: { ...httpAuth, 'Mcp-Session-Id': sidA },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -988,7 +998,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     });
     const summaryBResp = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidB },
+      headers: { ...httpAuth, 'Mcp-Session-Id': sidB },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 4,
@@ -1025,7 +1035,11 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
       return new Response(JSON.stringify({ id: 'fu_1', status: 'uploaded' }), { status: 200 });
     }) as unknown as typeof fetch;
 
-    const notionEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, notionFetch: mockDbFetch });
+    const notionEngine = new FlowCytoMcpEngine({
+      workspaceRoot: tmp,
+      notionFetch: mockDbFetch,
+      preloadStarterFixture: true,
+    });
     const prevTok = process.env.NOTION_TOKEN;
     process.env.NOTION_TOKEN = 'ntn_db_schema_test';
     try {
@@ -1070,6 +1084,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
             'Connection: Upgrade',
             `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
             'Sec-WebSocket-Version: 13',
+            `Authorization: Bearer ${wsBridge.token}`,
             '\r\n',
           ].join('\r\n'),
         );

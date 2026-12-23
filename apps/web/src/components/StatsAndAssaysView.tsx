@@ -579,10 +579,15 @@ export function StatsAndAssaysView() {
             featureMeta.set(pop.gateId, { name: pop.gateName, parentId: pop.parentId ?? null });
           }
           let val = NaN;
-          if (cohortMetric === 'pctParent') val = pop.parentCount > 0 ? pop.pctParent : NaN;
-          else if (cohortMetric === 'pctTotal') val = pop.totalCount > 0 ? pop.pctTotal : NaN;
-          else if (cohortMetric === 'mfi') val = pop.channels[activeChannel]?.mean ?? NaN;
-          else val = pop.channels[activeChannel]?.median ?? NaN;
+          if (cohortMetric === 'pctParent') {
+            val = pop.parentCount > 0 && pop.pctParent !== null ? pop.pctParent : NaN;
+          } else if (cohortMetric === 'pctTotal') {
+            val = pop.totalCount > 0 && pop.pctTotal !== null ? pop.pctTotal : NaN;
+          } else if (cohortMetric === 'mfi') {
+            val = pop.channels[activeChannel]?.mean ?? NaN;
+          } else {
+            val = pop.channels[activeChannel]?.median ?? NaN;
+          }
           values.set(pop.gateId, val);
         }
         perSample.set(row.sampleId, values);
@@ -1058,12 +1063,28 @@ export function StatsAndAssaysView() {
       } catch {
         pzfxXml = undefined;
       }
+      const sampleStats = study.samples
+        .filter((sm) => sm.role === 'sample')
+        .map((sm) => ({
+          sampleId: sm.fileName || sm.name,
+          sampleName: sm.name,
+          role: sm.role,
+          qcPassed: sm.qc.passed,
+          stats: c.computePopulationStats(sm.data, sm.gates, {
+            transforms: study.workspace.transforms,
+            rootMask: s.exclude ? sm.qc.mask : undefined,
+          }),
+        }));
       const payload = buildSigCurveHandoff({
         handoffId,
         studyTitle: study.workspace.name || (study.fixture === 'local' ? 'FlowCyto Study' : study.fixture),
         metricChannel: activeChannel,
         groupTable,
         pzfxXml,
+        sampleMetadata: study.workspace.sampleMetadata,
+        sampleStats,
+        workspaceId: study.workspace.id,
+        qcFilterApplied: s.exclude,
       });
       const res = await sendHandoffToSigCurve(payload);
       syncedHandoffIds.add(handoffId);

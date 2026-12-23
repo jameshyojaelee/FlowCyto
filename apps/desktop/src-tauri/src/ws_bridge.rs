@@ -32,7 +32,92 @@ pub struct WsBridgeStatus {
     pub connected_clients: usize,
     pub allowed_origins: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+}
+
+/// Generate a 256-bit (64-hex-char) per-launch random secret token for authenticating
+/// local WebSocket clients against `:47831`.
+pub fn generate_ws_token() -> String {
+    let mut buf = [0u8; 32];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                filled = true;
+            }
+        }
+    }
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        for chunk in buf.chunks_exact_mut(8) {
+            let mut h = RandomState::new().build_hasher();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            h.write_u128(nanos);
+            h.write_u32(std::process::id());
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Constant-time byte comparison to prevent timing side-channels on bearer/query token checks.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_token(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&str> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn is_authorized_ws_request(req: &Request, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
+    if let Some(auth_val) = req.headers().get("authorization") {
+        if let Ok(auth_str) = auth_val.to_str() {
+            let trimmed = auth_str.trim();
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                let candidate = trimmed[7..].trim();
+                if constant_time_eq(candidate.as_bytes(), expected_token.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(q_tok) = extract_query_token(req.uri()) {
+        if constant_time_eq(q_tok.as_bytes(), expected_token.as_bytes()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strict WebSocket `Host` header allowlist to prevent DNS rebinding attacks against the
@@ -79,16 +164,13 @@ pub fn is_allowed_host(host: Option<&str>, expected_port: u16) -> bool {
 
 /// Strict WebSocket `Origin` header allowlist for the localhost `:47831` canvas bridge.
 ///
-/// Allowed:
-/// - `None` (no `Origin` header — non-browser CLI / MCP clients)
-/// - `http://localhost` or `http://localhost:<1..=65535>`
-/// - `http://127.0.0.1` or `http://127.0.0.1:<1..=65535>`
-/// - `tauri://localhost`
-/// - `http://tauri.localhost` (Tauri v2 Windows default WebView2 origin)
-/// - `https://tauri.localhost`
+/// Allowed (P0-FC-3):
+/// - `None` (no `Origin` header — non-browser CLI / MCP clients, still requires Bearer/query token)
+/// - Packaged app origins: `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`, `capacitor://localhost`
+/// - Exact FlowCyto local dev studio origins: `http://localhost:5173`, `http://127.0.0.1:5173`, `http://[::1]:5173`
 ///
-/// Everything else (including `null`, `http://localhost.evil.com`, `https://evil.example`,
-/// paths, userinfo, control chars, or invalid ports) is strictly rejected.
+/// Arbitrary localhost ports (e.g. `http://localhost:8080`, `http://localhost:3000`) and all
+/// external/spoofed origins are strictly rejected.
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     let raw = match origin {
         None => return true,
@@ -107,56 +189,27 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     }
 
     let lower = raw.to_ascii_lowercase();
-    if lower == "tauri://localhost"
-        || lower == "http://tauri.localhost"
-        || lower == "https://tauri.localhost"
-    {
-        return true;
-    }
-
-    let rest = match lower.strip_prefix("http://") {
-        Some(r) => r,
-        None => return false,
-    };
-
-    // Reject any path component or trailing slash.
-    if rest.contains('/') {
-        return false;
-    }
-
-    let (host, port_opt) = match rest.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (rest, None),
-    };
-
-    if host != "localhost" && host != "127.0.0.1" {
-        return false;
-    }
-
-    match port_opt {
-        None => true,
-        Some(port_str) => {
-            if port_str.is_empty()
-                || port_str.starts_with('0')
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-            {
-                return false;
-            }
-            match port_str.parse::<u16>() {
-                Ok(port) => port >= 1,
-                Err(_) => false,
-            }
-        }
-    }
+    matches!(
+        lower.as_str(),
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "capacitor://localhost"
+            | "http://localhost:5173"
+            | "http://127.0.0.1:5173"
+            | "http://[::1]:5173"
+    )
 }
 
 pub fn allowed_origin_patterns() -> Vec<String> {
     vec![
-        "http://localhost:*".to_string(),
-        "http://127.0.0.1:*".to_string(),
         "tauri://localhost".to_string(),
         "http://tauri.localhost".to_string(),
         "https://tauri.localhost".to_string(),
+        "capacitor://localhost".to_string(),
+        "http://localhost:5173".to_string(),
+        "http://127.0.0.1:5173".to_string(),
+        "http://[::1]:5173".to_string(),
     ]
 }
 
@@ -202,6 +255,7 @@ impl Drop for ClientCounterGuard {
 
 pub struct WsBridgeHandle {
     addr: SocketAddr,
+    token: Arc<String>,
     running: Arc<AtomicBool>,
     connected_clients: Arc<AtomicUsize>,
     broadcast_tx: broadcast::Sender<BroadcastEnvelope>,
@@ -225,6 +279,7 @@ impl WsBridgeHandle {
         let local_addr = listener.local_addr()?;
         let bound_port = local_addr.port();
 
+        let token = Arc::new(generate_ws_token());
         let running = Arc::new(AtomicBool::new(true));
         let connected_clients = Arc::new(AtomicUsize::new(0));
         let next_client_id = Arc::new(AtomicU64::new(1));
@@ -235,6 +290,7 @@ impl WsBridgeHandle {
         let running_bg = Arc::clone(&running);
         let clients_bg = Arc::clone(&connected_clients);
         let next_id_bg = Arc::clone(&next_client_id);
+        let token_bg = Arc::clone(&token);
         let tx_bg = broadcast_tx.clone();
 
         tokio::spawn(async move {
@@ -270,11 +326,13 @@ impl WsBridgeHandle {
                         let client_id = next_id_bg.fetch_add(1, Ordering::SeqCst);
                         let clients = Arc::clone(&clients_bg);
                         let tx = tx_bg.clone();
+                        let expected_token = Arc::clone(&token_bg);
                         let client_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             handle_connection(
                                 client_id,
                                 bound_port,
+                                expected_token,
                                 stream,
                                 permit,
                                 clients,
@@ -292,6 +350,7 @@ impl WsBridgeHandle {
 
         Ok(Self {
             addr: local_addr,
+            token,
             running,
             connected_clients,
             broadcast_tx,
@@ -301,6 +360,10 @@ impl WsBridgeHandle {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn token(&self) -> &str {
+        self.token.as_str()
     }
 
     pub fn broadcast(&self, payload: String) {
@@ -321,6 +384,7 @@ impl WsBridgeHandle {
             url: format!("ws://{}:{}", self.addr.ip(), self.addr.port()),
             connected_clients: self.connected_clients.load(Ordering::SeqCst),
             allowed_origins: allowed_origin_patterns(),
+            token: Some(self.token.as_str().to_string()),
             last_error: None,
         }
     }
@@ -352,6 +416,7 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 async fn handle_connection(
     client_id: u64,
     expected_port: u16,
+    expected_token: Arc<String>,
     stream: tokio::net::TcpStream,
     _permit: OwnedSemaphorePermit,
     connected_clients: Arc<AtomicUsize>,
@@ -426,6 +491,15 @@ async fn handle_connection(
                 let resp = Response::builder()
                     .status(StatusCode::FORBIDDEN)
                     .body(Some("Forbidden Origin".to_string()))
+                    .unwrap();
+                return Err(resp);
+            }
+
+            // 3. Validate mandatory per-launch Bearer or ?token= shared secret (P0-FC-3).
+            if !is_authorized_ws_request(req, expected_token.as_str()) {
+                let resp = Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Some("Unauthorized: missing or invalid WS bridge token".to_string()))
                     .unwrap();
                 return Err(resp);
             }
@@ -604,16 +678,20 @@ mod tests {
     #[test]
     fn allows_valid_localhost_tauri_and_missing_origins() {
         assert!(is_allowed_origin(None));
-        assert!(is_allowed_origin(Some("http://localhost")));
         assert!(is_allowed_origin(Some("http://localhost:5173")));
-        assert!(is_allowed_origin(Some("http://localhost:47831")));
-        assert!(is_allowed_origin(Some("http://127.0.0.1")));
         assert!(is_allowed_origin(Some("http://127.0.0.1:5173")));
+        assert!(is_allowed_origin(Some("http://[::1]:5173")));
         assert!(is_allowed_origin(Some("tauri://localhost")));
         assert!(is_allowed_origin(Some("http://tauri.localhost")));
         assert!(is_allowed_origin(Some("https://tauri.localhost")));
-        assert!(is_allowed_origin(Some("HTTP://LOCALHOST:3000")));
+        assert!(is_allowed_origin(Some("capacitor://localhost")));
         assert!(is_allowed_origin(Some("HTTP://TAURI.LOCALHOST")));
+
+        // P0-FC-3: Arbitrary localhost ports must be rejected
+        assert!(!is_allowed_origin(Some("http://localhost")));
+        assert!(!is_allowed_origin(Some("http://localhost:3000")));
+        assert!(!is_allowed_origin(Some("http://localhost:8080")));
+        assert!(!is_allowed_origin(Some("http://127.0.0.1:47831")));
     }
 
     #[test]
@@ -683,9 +761,23 @@ mod tests {
     async fn live_ws_bridge_rejects_spoofed_origin_and_host_and_broadcasts_valid_clients() {
         let mut bridge = WsBridgeHandle::start(0).await.unwrap();
         let url = bridge.status().url;
+        let tok = bridge.token().to_string();
+        let authed_url = format!("{url}/?token={tok}");
 
-        // 1. Spoofed origin must be rejected with HTTP 403.
-        let mut evil_req = url.as_str().into_client_request().unwrap();
+        // 0. Unauthenticated connection (missing or wrong token) must be rejected with 401.
+        assert!(
+            connect_async(url.as_str()).await.is_err(),
+            "unauthenticated WS upgrade must be rejected"
+        );
+        assert!(
+            connect_async(format!("{url}/?token=wrong-token").as_str())
+                .await
+                .is_err(),
+            "wrong WS token must be rejected"
+        );
+
+        // 1. Spoofed origin must be rejected with HTTP 403 even with valid token.
+        let mut evil_req = authed_url.as_str().into_client_request().unwrap();
         evil_req.headers_mut().insert(
             "Origin",
             HeaderValue::from_static("http://localhost.evil.com"),
@@ -695,14 +787,14 @@ mod tests {
             "spoofed origin handshake must fail"
         );
 
-        let mut evil_https_req = url.as_str().into_client_request().unwrap();
+        let mut evil_https_req = authed_url.as_str().into_client_request().unwrap();
         evil_https_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("https://evil.com"));
         assert!(connect_async(evil_https_req).await.is_err());
 
         // 1b. DNS-rebinding Host header must be rejected with HTTP 403.
-        let mut rebind_req = url.as_str().into_client_request().unwrap();
+        let mut rebind_req = authed_url.as_str().into_client_request().unwrap();
         rebind_req.headers_mut().insert(
             "Host",
             HeaderValue::from_str(&format!("evil.example:{}", bridge.addr().port())).unwrap(),
@@ -712,8 +804,8 @@ mod tests {
             "DNS-rebinding Host header must be rejected"
         );
 
-        // 1c. Windows Tauri v2 http://tauri.localhost origin must be accepted.
-        let mut win_tauri_req = url.as_str().into_client_request().unwrap();
+        // 1c. Windows Tauri v2 http://tauri.localhost origin with valid query token must be accepted.
+        let mut win_tauri_req = authed_url.as_str().into_client_request().unwrap();
         win_tauri_req.headers_mut().insert(
             "Origin",
             HeaderValue::from_static("http://tauri.localhost"),
@@ -721,14 +813,18 @@ mod tests {
         let (mut win_ws, _) = connect_async(win_tauri_req).await.unwrap();
         let _ = win_ws.close(None).await;
 
-        // 2. Valid localhost browser origin and CLI (no Origin) connect and exchange events.
-        let mut browser_req = url.as_str().into_client_request().unwrap();
+        // 2. Valid localhost browser origin (query token) and CLI (Bearer token, no Origin) connect and exchange events.
+        let mut browser_req = authed_url.as_str().into_client_request().unwrap();
         browser_req
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
         let (mut browser_ws, _) = connect_async(browser_req).await.unwrap();
 
-        let cli_req = url.as_str().into_client_request().unwrap();
+        let mut cli_req = url.as_str().into_client_request().unwrap();
+        cli_req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
         let (mut cli_ws, _) = connect_async(cli_req).await.unwrap();
 
         let payload = r#"{"type":"gate:propose","gateId":"cd3_pos"}"#;
@@ -806,15 +902,15 @@ mod tests {
         };
         let mut bridge = WsBridgeHandle::start_inner(0, 2, timeouts).await.unwrap();
         let addr = bridge.addr();
-        let url = bridge.status().url;
+        let authed_url = format!("{}/?token={}", bridge.status().url, bridge.token());
 
-        // Open max_clients (2) valid WebSocket connections.
-        let (mut c1, _) = connect_async(url.as_str()).await.unwrap();
-        let (mut c2, _) = connect_async(url.as_str()).await.unwrap();
+        // Open max_clients (2) valid authenticated WebSocket connections.
+        let (mut c1, _) = connect_async(authed_url.as_str()).await.unwrap();
+        let (mut c2, _) = connect_async(authed_url.as_str()).await.unwrap();
 
         // 3rd connection must be rejected due to cap.
         assert!(
-            connect_async(url.as_str()).await.is_err(),
+            connect_async(authed_url.as_str()).await.is_err(),
             "connection exceeding max_clients cap must be rejected"
         );
 
@@ -828,7 +924,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(350)).await;
 
         // A valid client can now connect again.
-        let (mut c3, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut c3, _) = connect_async(authed_url.as_str()).await.unwrap();
         assert_eq!(bridge.status().connected_clients, 2);
 
         bridge.shutdown();

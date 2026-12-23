@@ -1,4 +1,5 @@
 import { evaluateGateDag, type GateEvaluationResult } from './gating.js';
+import { sha256Hex } from './verify.js';
 import type {
   ChannelMeta,
   ChannelStats,
@@ -302,6 +303,24 @@ export function computeStainIndex(
 }
 
 /**
+ * Compute a deterministic SHA-256 digest of a boolean event mask (combining QC + gate mask).
+ * Returns a consistent digest across `stats` and `plot` for identical event masks.
+ */
+export function computeMaskDigest(mask: Uint8Array | null | undefined, eventCount: number): string {
+  const n = Math.max(0, Math.floor(eventCount));
+  const normalized = new Uint8Array(n);
+  if (!mask) {
+    normalized.fill(1);
+  } else {
+    const len = Math.min(n, mask.length);
+    for (let i = 0; i < len; i++) {
+      normalized[i] = mask[i] ? 1 : 0;
+    }
+  }
+  return sha256Hex(normalized);
+}
+
+/**
  * Compute live population statistics across the root population and every gate in a DAG.
  */
 export function computePopulationStats(
@@ -351,8 +370,10 @@ export function computePopulationStats(
       count: totalCount,
       parentCount: totalCount,
       totalCount,
-      pctParent: totalCount > 0 ? 100 : 0,
-      pctTotal: totalCount > 0 ? 100 : 0,
+      pctParent: totalCount > 0 ? 100 : null,
+      pctTotal: totalCount > 0 ? 100 : null,
+      estimable: totalCount > 0,
+      maskDigest: computeMaskDigest(effectiveRootMask, dataset.eventCount),
       channels: buildChannelMap(effectiveRootMask),
     });
   }
@@ -366,6 +387,7 @@ export function computePopulationStats(
     const parentCount = gate.parentId
       ? evaluation.counts.get(gate.parentId) ?? totalCount
       : totalCount;
+    const estimable = parentCount > 0;
 
     results.push({
       gateId: gate.id,
@@ -374,8 +396,10 @@ export function computePopulationStats(
       count,
       parentCount,
       totalCount,
-      pctParent: parentCount > 0 ? (count / parentCount) * 100 : 0,
-      pctTotal: totalCount > 0 ? (count / totalCount) * 100 : 0,
+      pctParent: estimable ? (count / parentCount) * 100 : null,
+      pctTotal: totalCount > 0 ? (count / totalCount) * 100 : null,
+      estimable,
+      maskDigest: computeMaskDigest(mask, dataset.eventCount),
       channels: buildChannelMap(mask),
     });
   }

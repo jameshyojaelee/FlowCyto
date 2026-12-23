@@ -298,7 +298,9 @@ describe('cohort_stats', () => {
     expect(res.rows[0].delta).toBeCloseTo(21.25, 10);
     expect(res.rows[0].pValue).toBeCloseTo(direct.pValue!, 12);
     expect(run('cohort_stats', { ...input, nonParametric: true }, ctx).test).toBe('wilcoxon-signed-rank');
-    expect(ctx.workspace.provenance).toEqual([]);
+    // P0-FC-7: cohort_stats records provenance entries for auditability
+    expect(ctx.workspace.provenance.length).toBe(2);
+    expect(ctx.workspace.provenance.every((p) => p.tool === 'cohort_stats')).toBe(true);
   });
 
   it('runs ANOVA with Tukey or Dunnett, and Kruskal-Wallis', () => {

@@ -41,10 +41,13 @@ function formatUrlHost(host: string): string {
 export async function runMcpCli(argv: string[]): Promise<void> {
   const valueFlags = new Set([
     '--token',
+    '--token-file',
+    '--ws-token',
     '--port',
     '--ws-port',
     '--ws-url',
     '--workspace-root',
+    '--privacy-tier',
   ]);
   const flagValues = new Map<string, string>();
   const boolFlags = new Set<string>();
@@ -98,11 +101,24 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   const workspaceRoot = rawWorkspaceRoot ?? process.cwd();
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
   const token = rawToken ?? (hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined);
+  const rawTokenFile = flagValues.get('--token-file');
+  const rawWsToken = flagValues.get('--ws-token') ?? process.env.FLOWCYTO_WS_TOKEN;
+  const rawPrivacyTier = flagValues.get('--privacy-tier') ?? process.env.FLOWCYTO_PRIVACY_TIER;
+  const privacyTier =
+    rawPrivacyTier === 'open_local_default' || rawPrivacyTier === 'summary_only'
+      ? rawPrivacyTier
+      : 'summary_only';
   const noWs = boolFlags.has('--no-ws');
-  const noFixtures =
+  const explicitNoFixtures =
     boolFlags.has('--no-fixtures') ||
     process.env.FLOWCYTO_NO_FIXTURES === '1' ||
     process.env.FLOWCYTO_NO_FIXTURES === 'true';
+  const explicitDemo =
+    boolFlags.has('--demo') ||
+    process.env.FLOWCYTO_DEMO === '1' ||
+    process.env.FLOWCYTO_DEMO === 'true';
+  // P0-FC-2: Default to empty session; preload synthetic fixtures ONLY on explicit --demo / FLOWCYTO_DEMO=1 opt-in.
+  const preloadStarterFixture = !explicitNoFixtures && explicitDemo;
 
   if (isHttp && token !== undefined && token.trim().length === 0) {
     throw new Error('FLOWCYTO_MCP_TOKEN must not be empty');
@@ -111,19 +127,22 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   let wsBridge: WsBridgeBroadcaster | undefined;
   if (!noWs) {
     try {
+      const wsTokenFile = path.join(workspaceRoot, '.flowcyto-ws.token');
       const resolved = await createWsBridgeOrRelay({
         host: wsEndpoint.host,
         port: wsEndpoint.port,
+        token: rawWsToken,
+        tokenFile: rawWsToken ? undefined : wsTokenFile,
       });
       wsBridge = resolved.bridge;
       const wsDisplayHost = formatUrlHost(resolved.host);
       if (resolved.mode === 'server') {
         process.stderr.write(
-          `[flowcyto-mcp] Canvas WS bridge listening on ws://${wsDisplayHost}:${resolved.port}\n`,
+          `[flowcyto-mcp] Canvas WS bridge listening on ws://${wsDisplayHost}:${resolved.port} (token: ${rawWsToken ? 'provided' : wsTokenFile})\n`,
         );
       } else {
         process.stderr.write(
-          `[flowcyto-mcp] Canvas WS bridge already hosted on ws://${wsDisplayHost}:${resolved.port}; relaying live updates in client mode\n`,
+          `[flowcyto-mcp] Canvas WS bridge already hosted on ws://${wsDisplayHost}:${resolved.port}; relaying authenticated live updates in client mode\n`,
         );
       }
     } catch (err) {
@@ -135,21 +154,26 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   }
 
   if (isHttp) {
+    const effectiveTokenFile =
+      rawTokenFile ?? (token === undefined ? path.join(workspaceRoot, '.flowcyto-mcp.token') : undefined);
     const srv = await startHttpMcpServer({
       port,
       workspaceRoot,
       token,
+      tokenFile: effectiveTokenFile,
       wsBridge,
-      preloadStarterFixture: !noFixtures,
+      preloadStarterFixture,
+      privacyTier,
     });
     process.stderr.write(
-      `[flowcyto-mcp] Streamable HTTP MCP listening on http://${formatUrlHost(srv.host)}:${srv.port}/mcp\n`,
+      `[flowcyto-mcp] Streamable HTTP MCP listening on http://${formatUrlHost(srv.host)}:${srv.port}/mcp (Bearer auth enabled${srv.tokenFile ? `; token file: ${srv.tokenFile}` : ''})\n`,
     );
   } else {
     startStdioMcpServer({
       workspaceRoot,
       wsBridge,
-      preloadStarterFixture: !noFixtures,
+      preloadStarterFixture,
+      privacyTier,
     });
   }
 }

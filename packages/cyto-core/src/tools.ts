@@ -65,7 +65,7 @@ import {
   resolveChannelIndex,
 } from './gating.js';
 import { runTimeSeriesQc } from './qc.js';
-import { computePopulationStats } from './stats.js';
+import { computeMaskDigest, computePopulationStats } from './stats.js';
 import { verifyGatingReproducibility } from './verify.js';
 import type {
   CompensationMatrix,
@@ -416,9 +416,11 @@ export function buildCohortFeatureMatrix(
     for (const f of features) {
       const row = stats.get(f.gateId);
       let value = Number.NaN;
-      if (row && metric === 'pctParent' && row.parentCount > 0) value = row.pctParent;
-      else if (row && metric === 'pctTotal' && row.totalCount > 0) value = row.pctTotal;
-      else if (row && metric === 'mfi' && row.count >= minMfiEvents) {
+      if (row && metric === 'pctParent' && row.parentCount > 0 && row.pctParent !== null) {
+        value = row.pctParent;
+      } else if (row && metric === 'pctTotal' && row.totalCount > 0 && row.pctTotal !== null) {
+        value = row.pctTotal;
+      } else if (row && metric === 'mfi' && row.count >= minMfiEvents) {
         value = row.channels[channelNames[s][channelQueries.indexOf(f.channel!)]][mfiStatistic];
       }
       if (Number.isFinite(value)) f.valuesBySample[id] = value;
@@ -499,6 +501,7 @@ export const TOOL_SCHEMAS = {
     sampleId: z.string().optional(),
     channels: z.array(z.string()).optional(),
     format: z.enum(['json', 'csv', 'tsv', 'prism']).optional(),
+    excludeQc: z.boolean().optional(),
   }),
   dimred: z.object({
     sampleId: z.string().optional(),
@@ -539,6 +542,7 @@ export const TOOL_SCHEMAS = {
     xTransform: TransformSpecSchema.optional(),
     yTransform: TransformSpecSchema.optional(),
     gateId: z.string().optional(),
+    excludeQc: z.boolean().optional(),
   }),
   convert: z.object({
     sampleId: z.string().optional(),
@@ -668,6 +672,7 @@ export const TOOL_SCHEMAS = {
       nonParametric: z.boolean().optional(),
       postHoc: z.enum(['tukey', 'dunnett']).optional(),
       alpha: z.number().gt(0).lt(1).optional(),
+      designSource: z.enum(['user_confirmed', 'inferred_from_filename']).optional(),
     })
     .strict(),
 } as const;
@@ -894,7 +899,11 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       });
       if (provenanceSummary !== null) {
         ctx.workspace.gates = candidateGates;
-        recordProvenance(ctx, 'gate', provenanceSummary);
+        recordProvenance(ctx, 'gate', provenanceSummary, {
+          action: input.action,
+          ...(input.gate ? { gate: input.gate } : {}),
+          ...(input.gateId ? { gateId: input.gateId } : {}),
+        });
       }
       return {
         order: ev.order,
@@ -970,9 +979,11 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
     inputSchema: TOOL_SCHEMAS.stats,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
+      const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
       const stats = computePopulationStats(ds, ctx.workspace.gates, {
         channels: input.channels,
         transforms: ctx.workspace.transforms,
+        rootMask,
       });
       const fmt = input.format ?? 'json';
       if (fmt === 'csv' || fmt === 'tsv') {
@@ -1134,17 +1145,21 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
     inputSchema: TOOL_SCHEMAS.plot,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
-      let mask: Uint8Array | null = null;
+      const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
+      let mask: Uint8Array | null = rootMask;
       if (input.gateId) {
         const ev = evaluateGateDag(ds, ctx.workspace.gates, {
           transforms: ctx.workspace.transforms,
+          rootMask,
         });
-        mask = ev.masks.get(input.gateId) ?? null;
+        mask = ev.masks.get(input.gateId) ?? rootMask;
       }
+      const maskDigest = computeMaskDigest(mask, ds.eventCount);
       const format = input.format ?? 'svg';
       if (format === 'ascii') {
         return {
           format: 'ascii',
+          maskDigest,
           content: renderAsciiPlot(ds, {
             xChannel: input.xChannel,
             yChannel: input.yChannel,
@@ -1166,7 +1181,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           gates: ctx.workspace.gates,
           mask,
         });
-        return { format: 'pdf', byteLength: bytes.length, bytes };
+        return { format: 'pdf', maskDigest, byteLength: bytes.length, bytes };
       }
       const svg = exportPlotSvg(ds, {
         xChannel: input.xChannel,
@@ -1179,7 +1194,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         gates: ctx.workspace.gates,
         mask,
       });
-      return { format: 'svg', content: svg };
+      return { format: 'svg', maskDigest, content: svg };
     },
   },
 
@@ -1485,7 +1500,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       'Compare population frequencies, log2 fold-changes, MFI ratios, and Welch t-test p-values across baseline vs treatment sample cohorts.',
     inputSchema: TOOL_SCHEMAS.compare_samples,
     execute(input, ctx) {
-      return compareSamples({
+      const result = compareSamples({
         baseline: input.baselineIds.map((id: string) => ({ id, dataset: getDataset(ctx, id) })),
         treatment: input.treatmentIds.map((id: string) => ({ id, dataset: getDataset(ctx, id) })),
         gates: ctx.workspace.gates,
@@ -1493,6 +1508,18 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         channels: input.channels,
         minAbsDeltaPct: input.minAbsDeltaPct,
       });
+      recordProvenance(
+        ctx,
+        'compare_samples',
+        `Compared ${input.baselineIds.length} baseline vs ${input.treatmentIds.length} treatment sample(s) (${result.populations.length} populations)`,
+        {
+          baselineIds: input.baselineIds,
+          treatmentIds: input.treatmentIds,
+          channels: input.channels,
+          minAbsDeltaPct: input.minAbsDeltaPct,
+        },
+      );
+      return result;
     },
   },
 
@@ -1915,6 +1942,19 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       'Test gated population frequencies (% parent or % total) or MFIs across conditions using sample metadata: Welch/paired t, Mann-Whitney/Wilcoxon, one-way ANOVA with Tukey or Dunnett, or Kruskal-Wallis with Dunn, with Benjamini-Hochberg q-values across features.',
     inputSchema: TOOL_SCHEMAS.cohort_stats,
     execute(input: z.infer<typeof TOOL_SCHEMAS.cohort_stats>, ctx) {
+      if (input.designSource === 'inferred_from_filename') {
+        return {
+          status: 'refused' as const,
+          code: 'DESIGN_UNCONFIRMED' as const,
+          executed: false,
+          design: input.design,
+          designSource: input.designSource,
+          message:
+            'Refused inferential p-value computation: experimental design metadata was inferred from filenames and has not been confirmed by the user (designSource="inferred_from_filename"). Confirm sample conditions/donors in the UI or pass designSource="user_confirmed".',
+          rows: [],
+          warnings: ['Inferential statistics refused until design metadata is user_confirmed.'],
+        };
+      }
       const metric = input.metric ?? 'pctParent';
       if (metric !== 'mfi' && (input.channels || input.mfiStatistic)) {
         throw new Error('channels and mfiStatistic apply only to metric "mfi"');
@@ -1962,6 +2002,22 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         postHoc: input.postHoc,
         alpha: input.alpha,
       });
+      recordProvenance(
+        ctx,
+        'cohort_stats',
+        `Ran ${input.design} (${metric}) across ${metadata.length} sample(s) and ${features.length} feature(s)`,
+        {
+          design: input.design,
+          metric,
+          sampleIds: metadata.map((m) => m.sampleId),
+          baselineCondition: input.baselineCondition,
+          treatmentCondition: input.treatmentCondition,
+          nonParametric: input.nonParametric,
+          postHoc: input.postHoc,
+          alpha: input.alpha,
+          designSource: input.designSource ?? 'user_confirmed',
+        },
+      );
       return {
         metric,
         ...(metric === 'mfi' ? { mfiStatistic: input.mfiStatistic ?? 'median' } : {}),

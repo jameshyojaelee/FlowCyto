@@ -21,10 +21,11 @@ Install from source (`npm install && npm run build && npm link -w @flowcyto/cli 
 - `flowcyto init-agent .` (non-destructively merges `SKILL.md` and `AGENTS.md` with `.bak` backups)
 - `flowcyto install-agent --target all --workspace-root <dir>` (9 agent targets: Claude Code, Claude Desktop, Codex, Antigravity, ChatGPT, Cursor, Windsurf, Gemini CLI, VS Code; writes absolute Node + resolved `@flowcyto/mcp-server` paths)
 
-## MCP Server (`flowcyto-mcp`) — 25 Tools, 7 Resources, 5 Prompts
-- Supports STDIO and origin-hardened Streamable HTTP (JSON `POST`/`DELETE` on `127.0.0.1:47832/mcp` with per-session isolation) plus live WebSocket studio sync (`ws://127.0.0.1:47831` for Desktop App or local `http://localhost:5173` Web Studio — not HTTPS GitHub Pages due to browser mixed-content rules).
+## MCP Server (`flowcyto-mcp`) — 29 Tools, 7 Resources, 5 Prompts
+- Supports STDIO (`--no-ws --no-fixtures --workspace-root <dir>`) and origin-hardened Streamable HTTP (`POST`/`DELETE` on `127.0.0.1:47832/mcp` with mandatory per-launch `0600` Bearer token and per-session isolation) plus authenticated WebSocket studio sync (`ws://127.0.0.1:47831` for Desktop App or local `http://localhost:5173` Web Studio).
+- Starts with an empty workspace by default (opt-in `--demo` for synthetic starter fixtures) and rejects unknown/misspelled tool arguments with `UNKNOWN_ARGUMENT` + `did_you_mean` suggestions before execution.
 - Every tool includes official MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and standard MCP `isError: true` tool error responses.
-- `plot(format="png")` returns native multimodal 512x512 `image/png` blocks with axes, ticks, labels, and gate overlays for visual inspection by AI models.
+- Cohort & batch tools: `cohort_highdim`, `batch_normalize` (CytoNorm), `cohort_stats` (Welch/paired t, Mann-Whitney/Wilcoxon, ANOVA/Tukey/Dunnett, Kruskal-Wallis/Dunn with BH FDR).
 - Agentic macro tools: `analyze_study`, `compare_samples`, `diagnose_panel`, `notion_export`, `notion_publish`.
 - Live workspace resources: `flowcyto://workspace/current`, `flowcyto://workspace/summary`, `flowcyto://workspace/stats`, `flowcyto://workspace/provenance`, `flowcyto://fixtures/list`, `flowcyto://fluorophores`, `flowcyto://templates`.
 

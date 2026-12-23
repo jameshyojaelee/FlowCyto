@@ -12,7 +12,7 @@ import {
   notionEmbed,
   onSyncConflict,
 } from './windowManager';
-import { watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
+import { invoke, watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
 import { applySampleNaming, resolveSampleName } from './sampleNaming';
@@ -1241,15 +1241,30 @@ export function useWorkspace() {
     const ds = base.samples[target].data;
     await run('validate', ds, merged, base.workspace.transforms);
     checkBridgeWorkspace();
-    if (type === 'gate:propose') {
+    // P0-FC-3: Stage external MCP workspace:update mutations as reviewable proposals instead of silently overwriting active gates.
+    const requiresProposalReview =
+      type === 'gate:propose' ||
+      (type === 'workspace:update' &&
+        p.autoApply !== true &&
+        (p.source === 'mcp' ||
+          p.requiresReview === true ||
+          (typeof p.tool === 'string' && p.tool !== 'load_workspace')));
+    if (requiresProposalReview) {
       if (target !== index) change(study, target);
+      const proposalSource = type === 'gate:propose' ? list : merged;
       setProposal({
-        proposals: list.map((gate, i) => ({
+        proposals: proposalSource.map((gate, i) => ({
           gate,
-          confidence: Number(input[i].confidence ?? gate.metadata?.confidence),
-          rationale: String(input[i].rationale ?? gate.metadata?.rationale ?? ''),
-          estimatedCount: Number(input[i].estimatedCount),
-          estimatedPctParent: Number(input[i].estimatedPctParent),
+          confidence: Number(input[i]?.confidence ?? gate.metadata?.confidence ?? 0.9),
+          rationale: String(
+            input[i]?.rationale ??
+              gate.metadata?.rationale ??
+              (typeof p.tool === 'string'
+                ? `External MCP "${p.tool}" update staged for review`
+                : 'External bridge update staged for review'),
+          ),
+          estimatedCount: Number(input[i]?.estimatedCount ?? 0),
+          estimatedPctParent: Number(input[i]?.estimatedPctParent ?? 0),
         })),
         check: undefined,
       });
@@ -1273,37 +1288,69 @@ export function useWorkspace() {
       t: number,
       disposed = false;
     let incoming = Promise.resolve();
-    function connect() {
+    async function resolveWsBridgeUrl(): Promise<string> {
+      const base = 'ws://127.0.0.1:47831';
       try {
-        ws = new WebSocket('ws://127.0.0.1:47831');
-        ws.onopen = () => setConnected(true);
-        ws.onmessage = (e) => {
-          try {
-            const m = JSON.parse(e.data);
-            incoming = incoming
-              .then(async () => {
-                if (disposed) return;
-                await handler.current(m.type, m.payload ?? m);
-                // Yield via timer (not rAF) so backgrounded/minimized Studio tabs never stall WS updates.
-                await new Promise<void>((resolve) => setTimeout(resolve, 0));
-              })
-              .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'));
-          } catch (e) {
-            notify(e instanceof Error ? e.message : String(e), 'error');
+        if (typeof window !== 'undefined' && window.__TAURI__) {
+          const st = await invoke<{ url?: string; token?: string }>('ws_bridge_status');
+          const url = st?.url || base;
+          if (st?.token) {
+            return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(st.token)}`;
           }
-        };
-        ws.onerror = () => {
-          setConnected(false);
-          setConnectedAgents([]);
-        };
-        ws.onclose = () => {
-          setConnected(false);
-          setConnectedAgents([]);
-          if (!disposed) t = window.setTimeout(connect, 10000);
-        };
+          return url;
+        }
+        if (typeof window !== 'undefined') {
+          const urlTok = new URLSearchParams(window.location.search).get('wsToken');
+          const storedTok = (() => {
+            try {
+              return window.localStorage.getItem('flowcyto:ws-token');
+            } catch {
+              return null;
+            }
+          })();
+          const tok = urlTok || storedTok;
+          if (tok) return `${base}?token=${encodeURIComponent(tok)}`;
+        }
       } catch {
-        setConnected(false);
+        /* Fall back to base URL */
       }
+      return base;
+    }
+    function connect() {
+      void (async () => {
+        try {
+          const wsUrl = await resolveWsBridgeUrl();
+          if (disposed) return;
+          ws = new WebSocket(wsUrl);
+          ws.onopen = () => setConnected(true);
+          ws.onmessage = (e) => {
+            try {
+              const m = JSON.parse(e.data);
+              incoming = incoming
+                .then(async () => {
+                  if (disposed) return;
+                  await handler.current(m.type, m.payload ?? m);
+                  // Yield via timer (not rAF) so backgrounded/minimized Studio tabs never stall WS updates.
+                  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                })
+                .catch((error) => notify(error instanceof Error ? error.message : String(error), 'error'));
+            } catch (e) {
+              notify(e instanceof Error ? e.message : String(e), 'error');
+            }
+          };
+          ws.onerror = () => {
+            setConnected(false);
+            setConnectedAgents([]);
+          };
+          ws.onclose = () => {
+            setConnected(false);
+            setConnectedAgents([]);
+            if (!disposed) t = window.setTimeout(connect, 10000);
+          };
+        } catch {
+          setConnected(false);
+        }
+      })();
     }
     connect();
     return () => {

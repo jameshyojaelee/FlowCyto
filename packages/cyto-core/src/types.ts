@@ -301,8 +301,10 @@ export interface PopulationStats {
   count: number;
   parentCount: number;
   totalCount: number;
-  pctParent: number;
-  pctTotal: number;
+  pctParent: number | null;
+  pctTotal: number | null;
+  estimable: boolean;
+  maskDigest?: string;
   channels: Record<string, ChannelStats>;
 }
 

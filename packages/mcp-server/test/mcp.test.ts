@@ -31,6 +31,7 @@ function connectRawWs(options: {
   port: number;
   rawHeaders?: string[];
   origin?: string;
+  token?: string;
 }): Promise<{ statusCode: number; socket: net.Socket; messages: unknown[] }> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port: options.port });
@@ -49,6 +50,7 @@ function connectRawWs(options: {
         `Sec-WebSocket-Key: ${key}`,
         'Sec-WebSocket-Version: 13',
         ...(options.origin !== undefined ? [`Origin: ${options.origin}`] : []),
+        ...(options.token !== undefined ? [`Authorization: Bearer ${options.token}`] : []),
       ];
       socket.write(lines.join('\r\n') + '\r\n\r\n');
     });
@@ -110,12 +112,15 @@ describe('@flowcyto/mcp-server', () => {
 
   it('validates strict Origin allowlist and path-traversal containment', () => {
     expect(isAllowedOrigin(undefined)).toBe(true);
-    expect(isAllowedOrigin('http://localhost')).toBe(true);
     expect(isAllowedOrigin('http://localhost:5173')).toBe(true);
-    expect(isAllowedOrigin('http://127.0.0.1:47831')).toBe(true);
+    expect(isAllowedOrigin('http://127.0.0.1:5173')).toBe(true);
     expect(isAllowedOrigin('tauri://localhost')).toBe(true);
     expect(isAllowedOrigin('https://tauri.localhost')).toBe(true);
 
+    // P0-FC-3: Arbitrary localhost ports must be rejected
+    expect(isAllowedOrigin('http://localhost')).toBe(false);
+    expect(isAllowedOrigin('http://127.0.0.1:47831')).toBe(false);
+    expect(isAllowedOrigin('http://localhost:8080')).toBe(false);
     expect(isAllowedOrigin('http://localhost.evil.com')).toBe(false);
     expect(isAllowedOrigin('http://127.0.0.1.evil.com')).toBe(false);
     expect(isAllowedOrigin('https://evil.example')).toBe(false);
@@ -189,7 +194,7 @@ describe('@flowcyto/mcp-server', () => {
     const tmpRoot = makeTempDir('flowcyto-mcp-stdio-');
     cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
-    const proc = spawn(process.execPath, [MCP_BIN, '--no-ws', '--workspace-root', tmpRoot], {
+    const proc = spawn(process.execPath, [MCP_BIN, '--no-ws', '--demo', '--workspace-root', tmpRoot], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     cleanups.push(() => {
@@ -358,16 +363,27 @@ describe('@flowcyto/mcp-server', () => {
     });
     expect(dupRes.statusCode).toBe(403);
 
-    // 2. WS Bridge oversized payload rejected with RFC 6455 close 1009
+    // 2. WS Bridge rejects missing token (401), and rejects oversized authenticated payload with RFC 6455 close 1009
+    const noTokRes = await pushWsBridgeEvent(
+      { type: 'ping' },
+      { port: wsPort, origin: 'http://localhost:5173' },
+    );
+    expect(noTokRes.ok).toBe(false);
+    expect(noTokRes.statusCode).toBe(401);
+
     const bigRes = await pushWsBridgeEvent(
       { type: 'workspace:update', payload: { blob: 'x'.repeat(3000) } },
-      { port: wsPort, origin: 'http://localhost:5173' },
+      { port: wsPort, origin: 'http://localhost:5173', token: bridge.token },
     );
     expect(bigRes.ok).toBe(false);
     expect(bigRes.statusCode).toBe(1009);
 
-    // 3. Connect legitimate Studio client on allowed origin and verify live broadcast from MCP HTTP mutation
-    const studioClient = await connectRawWs({ port: wsPort, origin: 'http://localhost:5173' });
+    // 3. Connect legitimate authenticated Studio client on allowed origin and verify live broadcast from MCP HTTP mutation
+    const studioClient = await connectRawWs({
+      port: wsPort,
+      origin: 'http://localhost:5173',
+      token: bridge.token,
+    });
     expect(studioClient.statusCode).toBe(101);
     cleanups.push(() => {
       studioClient.socket.destroy();
@@ -481,17 +497,30 @@ describe('@flowcyto/mcp-server', () => {
       url: 'ws://localhost:49999',
     });
 
-    // 2. Host WS bridge (simulating FlowCyto.app Desktop) + client fallback on EADDRINUSE
+    // 2. Host WS bridge (simulating FlowCyto.app Desktop) + authenticated client fallback on EADDRINUSE
     const hostBridge = new CanvasWsBridge({ port: 0, maxPayloadBytes: 512_000 });
     const hostPort = await hostBridge.start();
-    const studioClient = await connectRawWs({ port: hostPort, origin: 'tauri://localhost' });
+    const studioClient = await connectRawWs({
+      port: hostPort,
+      origin: 'tauri://localhost',
+      token: hostBridge.token,
+    });
     expect(studioClient.statusCode).toBe(101);
     cleanups.push(async () => {
       studioClient.socket.destroy();
       await hostBridge.stop();
     });
 
-    const fallback = await createWsBridgeOrRelay({ host: '127.0.0.1', port: hostPort });
+    // P0-FC-3: Unauthenticated relay on EADDRINUSE must fail closed (anti-port-squatter)
+    await expect(
+      createWsBridgeOrRelay({ host: '127.0.0.1', port: hostPort }),
+    ).rejects.toThrow(/refusing unauthenticated relay/i);
+
+    const fallback = await createWsBridgeOrRelay({
+      host: '127.0.0.1',
+      port: hostPort,
+      token: hostBridge.token,
+    });
     expect(fallback.mode).toBe('client');
     expect(fallback.port).toBe(hostPort);
 
@@ -530,8 +559,16 @@ describe('@flowcyto/mcp-server', () => {
     // 3. RFC 6455 fragmented frame reassembly (FIN=0 + 0x0 continuation frames) & maxPayloadBytes cap
     const fragBridge = new CanvasWsBridge({ port: 0, maxPayloadBytes: 256 });
     const fragPort = await fragBridge.start();
-    const receiver = await connectRawWs({ port: fragPort, origin: 'http://localhost:5173' });
-    const sender = await connectRawWs({ port: fragPort, origin: 'http://localhost:5173' });
+    const receiver = await connectRawWs({
+      port: fragPort,
+      origin: 'http://localhost:5173',
+      token: fragBridge.token,
+    });
+    const sender = await connectRawWs({
+      port: fragPort,
+      origin: 'http://localhost:5173',
+      token: fragBridge.token,
+    });
     cleanups.push(async () => {
       receiver.socket.destroy();
       sender.socket.destroy();
@@ -609,7 +646,11 @@ describe('@flowcyto/mcp-server', () => {
     const receivedEvents: any[] = [];
     const bridge = new CanvasWsBridge({ port: 0 });
     const wsPort = await bridge.start();
-    const client = await connectRawWs({ port: wsPort, origin: 'http://localhost:5173' });
+    const client = await connectRawWs({
+      port: wsPort,
+      origin: 'http://localhost:5173',
+      token: bridge.token,
+    });
     cleanups.push(async () => {
       client.socket.destroy();
       await bridge.stop();
@@ -841,7 +882,11 @@ describe('@flowcyto/mcp-server', () => {
       );
     }) as unknown as typeof fetch;
 
-    const engine = new FlowCytoMcpEngine({ notionFetch: mockFetch });
+    const engine = new FlowCytoMcpEngine({
+      notionFetch: mockFetch,
+      preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
+    });
 
     // Vision PNG returns image block + metadata text block with true 512x512 IHDR dimensions
     const visionRes: any = engine.handleRequest({
@@ -940,5 +985,214 @@ describe('@flowcyto/mcp-server', () => {
       if (prevToken === undefined) delete process.env.NOTION_TOKEN;
       else process.env.NOTION_TOKEN = prevToken;
     }
+  });
+
+  it('P0-FC-1..7 & OSI v2: enforces cohort cap, empty default session, 0600 HTTP token, closed schemas, provenance, and summary_only privacy', async () => {
+    const tmp = makeTempDir('flowcyto-mcp-p0-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const pbmc = generatePbmcStarterBundle(300);
+
+    // P0-FC-2: Default engine starts completely empty (no silent PBMC demo fallback)
+    const emptyEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp });
+    expect(emptyEngine.context.datasets.size).toBe(0);
+    const emptyInspect: any = emptyEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'inspect', arguments: {} },
+    });
+    expect(emptyInspect.result.isError).toBe(true);
+    expect(emptyInspect.result.content[0].text).toMatch(/No dataset loaded/i);
+
+    // Default STDIO CLI (without --demo) also starts empty
+    const stdioProc = spawn(process.execPath, [MCP_BIN, '--no-ws', '--workspace-root', tmp], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    cleanups.push(() => stdioProc.kill());
+    const stdioResp = await new Promise<any>((resolve, reject) => {
+      let rx = '';
+      const timer = setTimeout(() => reject(new Error('default empty STDIO timed out')), 5000);
+      stdioProc.stdout.on('data', (chunk: Buffer) => {
+        rx += chunk.toString('utf8');
+        if (rx.includes('\n')) {
+          clearTimeout(timer);
+          resolve(JSON.parse(rx.split('\n')[0]));
+        }
+      });
+      stdioProc.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'resources/read',
+          params: { uri: 'flowcyto://workspace/current' },
+        }) + '\n',
+      );
+    });
+    expect(JSON.parse(stdioResp.result.contents[0].text).samples).toHaveLength(0);
+
+    // P0-FC-1: load_folder exceeding maxCachedDatasets throws DATASET_CAP_EXCEEDED (never silently evicts!)
+    const cohortDir = path.join(tmp, 'cohort4');
+    fs.mkdirSync(cohortDir, { recursive: true });
+    for (let i = 1; i <= 4; i++) {
+      fs.writeFileSync(path.join(cohortDir, `s${i}.fcs`), pbmc.files['PBMC_Healthy_Donor1.fcs']);
+    }
+    const cappedEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, maxCachedDatasets: 3 });
+    const overCapFolder: any = cappedEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'load_folder', arguments: { dir: 'cohort4' } },
+    });
+    expect(overCapFolder.result.isError).toBe(true);
+    expect(overCapFolder.result.content[0].text).toContain('DATASET_CAP_EXCEEDED');
+
+    // Cohort compare_samples exceeding cap also fails loudly
+    const overCapCmp: any = cappedEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'compare_samples',
+        arguments: {
+          baselineIds: ['cohort4/s1.fcs', 'cohort4/s2.fcs'],
+          treatmentIds: ['cohort4/s3.fcs', 'cohort4/s4.fcs'],
+        },
+      },
+    });
+    expect(overCapCmp.result.isError).toBe(true);
+    expect(overCapCmp.result.content[0].text).toContain('DATASET_CAP_EXCEEDED');
+
+    // Single-sample LRU eviction transparently reloads disk-backed sample on demand
+    for (let i = 1; i <= 4; i++) {
+      cappedEngine.handleRequest({
+        jsonrpc: '2.0',
+        id: 10 + i,
+        method: 'tools/call',
+        params: { name: 'inspect', arguments: { filePath: `cohort4/s${i}.fcs` } },
+      });
+    }
+    expect(cappedEngine.context.datasets.has('s1.fcs')).toBe(false);
+    const reloadedS1: any = cappedEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 15,
+      method: 'tools/call',
+      params: { name: 'inspect', arguments: { sampleId: 's1.fcs' } },
+    });
+    expect(reloadedS1.result.isError).toBe(false);
+    expect(reloadedS1.result.structuredContent.eventCount).toBe(300);
+
+    // P0-FC-4: startHttpMcpServer auto-generates 256-bit Bearer token and persists with 0600 permissions
+    const tokPath = path.join(tmp, 'http.token');
+    const autoAuthSrv = await startHttpMcpServer({
+      port: 0,
+      workspaceRoot: tmp,
+      tokenFile: tokPath,
+    });
+    cleanups.push(() => autoAuthSrv.close());
+    expect(autoAuthSrv.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(fs.readFileSync(tokPath, 'utf8').trim()).toBe(autoAuthSrv.token);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(tokPath).mode & 0o777).toBe(0o600);
+    }
+    const denied = await fetch(`http://127.0.0.1:${autoAuthSrv.port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    expect(denied.status).toBe(401);
+
+    // P0-FC-7: Closed-schema unknown-arg rejection with did_you_mean + executed:false
+    const demoEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, preloadStarterFixture: true });
+    const badArgRes: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: {
+        name: 'stats',
+        arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', exludeQc: true },
+      },
+    });
+    expect(badArgRes.result.isError).toBe(true);
+    expect(badArgRes.result.structuredContent.code).toBe('UNKNOWN_ARGUMENT');
+    expect(badArgRes.result.structuredContent.executed).toBe(false);
+    expect(badArgRes.result.structuredContent.did_you_mean.exludeQc).toBe('excludeQc');
+
+    // P0-FC-7: gate coordinates and compare_samples logged in workspace.provenance + compact content[0].text
+    const gateAdd: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: {
+        name: 'gate',
+        arguments: {
+          action: 'add',
+          gate: {
+            id: 'g_prov',
+            name: 'Cells',
+            parentId: null,
+            type: 'rectangle',
+            xChannel: 'FSC-A',
+            yChannel: 'SSC-A',
+            xMin: 0.1,
+            xMax: 0.9,
+            yMin: 0.1,
+            yMax: 0.9,
+          },
+        },
+      },
+    });
+    expect(gateAdd.result.isError).toBe(false);
+    // Compact text summary does NOT duplicate full JSON
+    expect(gateAdd.result.content[0].text.startsWith('{')).toBe(false);
+    const gateProv = demoEngine.context.workspace.provenance.find((e) => e.tool === 'gate');
+    expect(gateProv?.params?.gate).toMatchObject({ id: 'g_prov', xMin: 0.1, xMax: 0.9 });
+
+    demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'tools/call',
+      params: {
+        name: 'compare_samples',
+        arguments: {
+          baselineIds: ['PBMC_Healthy_Donor1.fcs'],
+          treatmentIds: ['PBMC_Stimulated_Donor1.fcs'],
+        },
+      },
+    });
+    expect(demoEngine.context.workspace.provenance.some((e) => e.tool === 'compare_samples')).toBe(true);
+
+    // OSI v2 summary_only default: plot(format="png") omits inline base64 image block & writes local artifact + maskDigest
+    const statsQc: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 23,
+      method: 'tools/call',
+      params: {
+        name: 'stats',
+        arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', excludeQc: true },
+      },
+    });
+    const plotPngQc: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 24,
+      method: 'tools/call',
+      params: {
+        name: 'plot',
+        arguments: {
+          sampleId: 'PBMC_Healthy_Donor1.fcs',
+          xChannel: 'FSC-A',
+          yChannel: 'SSC-A',
+          format: 'png',
+          gateId: 'g_prov',
+          excludeQc: true,
+        },
+      },
+    });
+    expect(plotPngQc.result.isError).toBe(false);
+    expect(plotPngQc.result.content[0].type).toBe('text');
+    expect(plotPngQc.result.structuredContent.inlineImageOmitted).toBe(true);
+    expect(plotPngQc.result.structuredContent.privacyTier).toBe('summary_only');
+    expect(fs.existsSync(path.join(tmp, plotPngQc.result.structuredContent.outPath))).toBe(true);
+    const gateRow = statsQc.result.structuredContent.stats.find((r: any) => r.gateId === 'g_prov');
+    expect(plotPngQc.result.structuredContent.maskDigest).toBe(gateRow.maskDigest);
   });
 });

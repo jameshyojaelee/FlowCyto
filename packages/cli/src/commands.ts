@@ -15,6 +15,7 @@ import {
   checkFmoBoundary,
   classifySampleRole,
   compareSamples,
+  computeMaskDigest,
   computePopulationStats,
   computeSpilloverFromControls,
   createEmptyWorkspace,
@@ -406,7 +407,12 @@ async function maybeSync(
   if (!parsed.sync) return;
   const res = await pushWsBridgeEvent(
     { type, payload },
-    { host: parsed.wsHost, port: parsed.wsPort, timeoutMs: 1500 },
+    {
+      host: parsed.wsHost,
+      port: parsed.wsPort,
+      token: process.env.FLOWCYTO_WS_TOKEN,
+      timeoutMs: 1500,
+    },
   );
   if (!res.ok && !parsed.quiet) {
     process.stderr.write(`[flowcyto --sync] warning: ${res.error ?? 'bridge unavailable'}\n`);
@@ -649,8 +655,9 @@ function resolveGateMaskOrThrow(
   ds: FcsDataset,
   ws: FlowCytoWorkspace,
   gateId: string | undefined,
+  rootMask?: Uint8Array | null,
 ): Uint8Array | null {
-  if (!gateId) return null;
+  if (!gateId) return rootMask ?? null;
   if (!ws.gates.some((g) => g.id === gateId)) {
     const available = ws.gates.map((g) => g.id).join(', ');
     throw new CliError(
@@ -658,7 +665,10 @@ function resolveGateMaskOrThrow(
       EXIT_USAGE,
     );
   }
-  const ev = evaluateGateDag(ds, ws.gates, { transforms: ws.transforms });
+  const ev = evaluateGateDag(ds, ws.gates, {
+    transforms: ws.transforms,
+    rootMask: rootMask ?? null,
+  });
   const mask = ev.masks.get(gateId);
   if (!mask) {
     throw new CliError(`Gate "${gateId}" could not be evaluated on "${ds.sampleName}"`, EXIT_USAGE);
@@ -908,8 +918,8 @@ function exportMultiSampleStatsTable(
     }
     return s;
   };
-  const fmtNum = (v: number, digits: number): string | number =>
-    Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
+  const fmtNum = (v: number | null | undefined, digits: number): string | number =>
+    typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
 
   const channelOrder: string[] = [];
   const channelSet = new Set<string>();
@@ -2479,7 +2489,7 @@ export async function runCli(argv: string[]): Promise<number> {
             `=== ${s.sampleName} ===`,
             ...s.stats.map(
               (st) =>
-                `${st.gateName.padEnd(28)} count=${String(st.count).padStart(7)}  %parent=${st.pctParent.toFixed(1).padStart(5)}%  %total=${st.pctTotal.toFixed(1).padStart(5)}%`,
+                `${st.gateName.padEnd(28)} count=${String(st.count).padStart(7)}  %parent=${st.pctParent !== null ? `${st.pctParent.toFixed(1).padStart(5)}%` : '  N/A '}  %total=${st.pctTotal !== null ? `${st.pctTotal.toFixed(1).padStart(5)}%` : '  N/A '}`,
             ),
           ].join('\n'),
         )
@@ -2994,11 +3004,22 @@ export async function runCli(argv: string[]): Promise<number> {
 
     case 'plot': {
       if (positionals.length === 0) {
-        throw new CliError('Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii]', EXIT_USAGE);
+        throw new CliError(
+          'Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii] [--gate <id>] [--exclude-qc]',
+          EXIT_USAGE,
+        );
       }
+      const hasExistingWs = Boolean(
+        parsed.workspacePath && fs.existsSync(path.resolve(parsed.workspacePath)),
+      );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
-      const ds = maybeCompensateDataset(loadDatasetFile(positionals[0]), ws, rawFlag);
+      const excludeQc = Boolean(flags['exclude-qc']);
+      const rawDs = loadDatasetFile(positionals[0]);
+      const ds = maybeCompensateDataset(rawDs, ws, rawFlag, {
+        hasExplicitWorkspace: hasExistingWs,
+        sampleKey: path.basename(positionals[0]),
+      });
       const xChannel = strFlag(flags, 'x') ?? ds.channels[0].name;
       const yChannel = strFlag(flags, 'y');
       const format = strFlag(flags, 'format') ?? 'svg';
@@ -3008,7 +3029,9 @@ export async function runCli(argv: string[]): Promise<number> {
       const gateId = strFlag(flags, 'gate');
       const outPath = strFlag(flags, 'out');
 
-      const mask = resolveGateMaskOrThrow(ds, ws, gateId);
+      const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+      const mask = resolveGateMaskOrThrow(ds, ws, gateId, rootMask);
+      const maskDigest = computeMaskDigest(mask, ds.eventCount);
       const xIdx = resolveChannelIndex(ds, xChannel);
       const xChName = xIdx >= 0 ? ds.channels[xIdx].name : xChannel;
       const xTransform = ws.transforms[xChName] ?? ws.transforms[xChannel];
@@ -3029,7 +3052,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (format === 'ascii') {
         const ascii = renderAsciiPlot(ds, { xChannel, yChannel, xTransform, yTransform, mask });
         if (outPath) writeCliOutputFile(outPath, ascii);
-        emitOutput(parsed, { format: 'ascii', content: ascii }, ascii);
+        emitOutput(parsed, { format: 'ascii', excludeQc, maskDigest, content: ascii }, ascii);
         return EXIT_OK;
       }
       if (format === 'svg') {
@@ -3045,7 +3068,11 @@ export async function runCli(argv: string[]): Promise<number> {
           mask,
         });
         if (outPath) writeCliOutputFile(outPath, svg);
-        emitOutput(parsed, { format: 'svg', outputFile: outPath ?? null, byteLength: svg.length }, outPath ? `Wrote SVG to ${outPath}` : svg);
+        emitOutput(
+          parsed,
+          { format: 'svg', excludeQc, maskDigest, outputFile: outPath ?? null, byteLength: svg.length },
+          outPath ? `Wrote SVG to ${outPath}` : svg,
+        );
         return EXIT_OK;
       }
       if (format === 'pdf') {
@@ -3063,7 +3090,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if (outPath) writeCliOutputFile(outPath, pdf);
         emitOutput(
           parsed,
-          { format: 'pdf', outputFile: outPath ?? null, byteLength: pdf.length },
+          { format: 'pdf', excludeQc, maskDigest, outputFile: outPath ?? null, byteLength: pdf.length },
           `Generated PDF (${pdf.length} bytes)${outPath ? ` -> ${outPath}` : ''}`,
         );
         return EXIT_OK;
@@ -3084,7 +3111,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if (outPath) writeCliOutputFile(outPath, png);
         emitOutput(
           parsed,
-          { format: 'png', outputFile: outPath ?? null, byteLength: png.length },
+          { format: 'png', excludeQc, maskDigest, outputFile: outPath ?? null, byteLength: png.length },
           `Generated PNG (${png.length} bytes)${outPath ? ` -> ${outPath}` : ''}`,
         );
         return EXIT_OK;

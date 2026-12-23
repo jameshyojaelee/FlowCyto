@@ -254,16 +254,30 @@ function Studio() {
       const headers = ['Sample'];
       for (const g of gateList) headers.push(`${g.name} % Parent`);
       const prismSamples: Array<{ sampleName: string; stats: ReturnType<typeof computePopulationStats> }> = [];
+      const sampleStats: Array<{
+        sampleId: string;
+        sampleName: string;
+        role: string;
+        qcPassed: boolean;
+        stats: ReturnType<typeof computePopulationStats>;
+      }> = [];
       const rows = samples.map((sample) => {
         const stats = computePopulationStats(sample.data, sample.gates, {
           transforms: s.study.workspace.transforms,
           rootMask: s.exclude ? sample.qc.mask : undefined,
         });
         prismSamples.push({ sampleName: sample.name, stats });
+        sampleStats.push({
+          sampleId: sample.fileName || sample.name,
+          sampleName: sample.name,
+          role: sample.role,
+          qcPassed: sample.qc.passed,
+          stats,
+        });
         const row: Array<string | number> = [sample.name];
         for (const g of gateList) {
           const st = stats.find((x) => x.gateId === g.id);
-          row.push(st ? st.pctParent : 0);
+          row.push(st && st.pctParent !== null ? st.pctParent : Number.NaN);
         }
         return row;
       });
@@ -279,6 +293,10 @@ function Studio() {
         metricChannel,
         groupTable: { headers, rows },
         pzfxXml,
+        sampleMetadata: s.study.workspace.sampleMetadata,
+        sampleStats,
+        workspaceId: s.study.workspace.id,
+        qcFilterApplied: s.exclude,
       });
       await sendHandoffToSigCurve(payload);
     } catch (e) {

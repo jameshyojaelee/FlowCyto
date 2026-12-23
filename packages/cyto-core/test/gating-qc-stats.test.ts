@@ -14,10 +14,14 @@ import {
   applyGateTemplate,
   checkFmoBoundary,
   computeChannelStats,
+  computeMaskDigest,
   computePopulationStats,
   computeStainIndex,
+  createEmptyWorkspace,
   detectBimodalThreshold,
   evaluateGateDag,
+  executeCytoTool,
+  OKABE_ITO_PALETTE,
   parseFcs,
   proposeGatingStrategy,
   resolveChannelIndex,
@@ -794,5 +798,88 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     expect(qcCoarse.flaggedBinCount).toBe(0);
     expect(qcCoarse.passed).toBe(true);
     expect(qcCoarse.warnings.some((w) => /coarse/i.test(w))).toBe(true);
+  });
+
+  it('P0-FC-6 & OSI v2: marks empty-parent pctParent=null/estimable=false, matches maskDigest across stats/plot, enforces Okabe-Ito & design confirmation', () => {
+    const bundle = generatePbmcStarterBundle(1000);
+    const ds = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    const qc = runTimeSeriesQc(ds);
+
+    const gates: GateNode[] = [
+      {
+        id: 'empty_parent',
+        name: 'Empty Parent',
+        parentId: null,
+        type: 'range',
+        xChannel: 'FSC-A',
+        min: 999_999,
+        max: 1_000_000,
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'empty_child',
+        name: 'Child of Empty',
+        parentId: 'empty_parent',
+        type: 'range',
+        xChannel: 'FITC-A',
+        min: 0,
+        max: 50_000,
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'cells',
+        name: 'Cells',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        xMin: 0.1,
+        xMax: 0.9,
+        yMin: 0.1,
+        yMax: 0.9,
+        coordinateSpace: 'display',
+      },
+    ];
+
+    const stats = computePopulationStats(ds, gates, { rootMask: qc.mask });
+    const child = stats.find((s) => s.gateId === 'empty_child')!;
+    expect(child.parentCount).toBe(0);
+    expect(child.pctParent).toBeNull();
+    expect(child.estimable).toBe(false);
+    expect(child.maskDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const cellsRow = stats.find((s) => s.gateId === 'cells')!;
+    expect(cellsRow.estimable).toBe(true);
+    expect(typeof cellsRow.pctParent).toBe('number');
+
+    const ctx = {
+      datasets: new Map([[ds.sampleName, ds]]),
+      activeSampleId: ds.sampleName,
+      workspace: { ...createEmptyWorkspace('P0 Test'), gates },
+    };
+    const plotRes = executeCytoTool(
+      'plot',
+      { xChannel: 'FSC-A', yChannel: 'SSC-A', gateId: 'cells', excludeQc: true, format: 'svg' },
+      ctx,
+    ) as { maskDigest: string };
+    expect(plotRes.maskDigest).toBe(cellsRow.maskDigest);
+    expect(computeMaskDigest(qc.mask, ds.eventCount)).toBe(stats[0].maskDigest);
+
+    // OSI v2 default CVD-safe palette
+    expect(OKABE_ITO_PALETTE[0]).toBe('#E69F00');
+    expect(OKABE_ITO_PALETTE).toHaveLength(8);
+
+    // OSI v2 design confirmation gate: cohort_stats refuses inferential p-values when inferred_from_filename
+    const refused = executeCytoTool(
+      'cohort_stats',
+      {
+        design: 'two-group-unpaired',
+        designSource: 'inferred_from_filename',
+      },
+      ctx,
+    ) as { status: string; code: string; executed: boolean };
+    expect(refused.status).toBe('refused');
+    expect(refused.code).toBe('DESIGN_UNCONFIRMED');
+    expect(refused.executed).toBe(false);
   });
 });

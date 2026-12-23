@@ -958,8 +958,8 @@ function stats(
           : NaN;
       return {
         ...row,
-        pctParent: row.parentCount ? row.pctParent : NaN,
-        pctTotal: row.totalCount ? row.pctTotal : NaN,
+        pctParent: row.parentCount && row.pctParent !== null ? row.pctParent : NaN,
+        pctTotal: row.totalCount && row.pctTotal !== null ? row.pctTotal : NaN,
         stain,
       };
     });

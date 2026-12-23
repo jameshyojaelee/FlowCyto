@@ -289,11 +289,51 @@ fn home_dir_os() -> Option<PathBuf> {
 }
 
 fn default_vault_root() -> PathBuf {
-    if let Some(home) = home_dir_os() {
-        home.join(".flowcyto").join("vault")
-    } else {
-        std::env::temp_dir().join("flowcyto-vault")
+    if let Some(override_root) = std::env::var_os("OSI_VAULT_ROOT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_root);
     }
+    if let Some(home) = home_dir_os() {
+        home.join("OSI-Vault")
+    } else {
+        std::env::temp_dir().join("osi-vault")
+    }
+}
+
+fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte: 0x{c:02x}")),
+        }
+    };
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("invalid base64 padding".to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Strips Windows verbatim path prefixes (`\\?\`, `\\?\UNC\`, `//?/`, `//?/UNC/`) so
@@ -1610,6 +1650,7 @@ pub mod commands {
                 url: format!("ws://{DEFAULT_WS_HOST}:{DEFAULT_WS_PORT}"),
                 connected_clients: 0,
                 allowed_origins: allowed_origin_patterns(),
+                token: None,
                 last_error,
             })
         }
@@ -1954,14 +1995,27 @@ pub mod commands {
         app: tauri::AppHandle,
         state: tauri::State<'_, DesktopState>,
         default_name: String,
-        content: Vec<u8>,
+        content: Option<Vec<u8>>,
+        content_base64: Option<String>,
         filter_name: Option<String>,
         extensions: Option<Vec<String>>,
         initial_dir: Option<String>,
         remember_workspace: Option<bool>,
     ) -> Result<Option<SavedFileResult>, String> {
         require_main_window(&window)?;
-        if (content.len() as u64) > MAX_SAVE_FILE_BYTES {
+        let bytes: Vec<u8> = if let Some(b64) = content_base64 {
+            if b64.len() > ((MAX_SAVE_FILE_BYTES as usize) / 3 + 1) * 4 {
+                return Err(format!(
+                    "file exceeds maximum allowed save size of {MAX_SAVE_FILE_BYTES} bytes"
+                ));
+            }
+            decode_base64_strict(&b64)?
+        } else if let Some(raw) = content {
+            raw
+        } else {
+            return Err("save_file_dialog requires either content_base64 or content".to_string());
+        };
+        if (bytes.len() as u64) > MAX_SAVE_FILE_BYTES {
             return Err(format!(
                 "file exceeds maximum allowed save size of {MAX_SAVE_FILE_BYTES} bytes"
             ));
@@ -2018,7 +2072,7 @@ pub mod commands {
 
         let target_for_write = target.clone();
         let saved = tauri::async_runtime::spawn_blocking(move || {
-            write_bytes_atomic(&target_for_write, &content)
+            write_bytes_atomic(&target_for_write, &bytes)
         })
         .await
         .map_err(|e| format!("failed to join save_file_dialog write task: {e}"))??;

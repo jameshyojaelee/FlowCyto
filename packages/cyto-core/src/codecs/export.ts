@@ -23,6 +23,18 @@ import type {
 import { crc32 } from './acs.js';
 import { escapeXml } from './xml.js';
 
+/** OSI v2 default CVD-safe categorical palette (Okabe-Ito). */
+export const OKABE_ITO_PALETTE = [
+  '#E69F00',
+  '#56B4E9',
+  '#009E73',
+  '#F0E442',
+  '#0072B2',
+  '#D55E00',
+  '#CC79A7',
+  '#000000',
+] as const;
+
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 const XML_ILLEGAL_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
 
@@ -71,8 +83,8 @@ export function exportStatsTable(
     ...orderedChannels.flatMap((c) => [`${c}_MFI`, `${c}_gMFI`, `${c}_Median`, `${c}_rSD`]),
   ];
 
-  const fmtNum = (v: number, digits: number): string | number =>
-    Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
+  const fmtNum = (v: number | null | undefined, digits: number): string | number =>
+    v !== null && v !== undefined && Number.isFinite(v) ? Number(v.toFixed(digits)) : '';
 
   const rows = [header.map(esc).join(sep)];
   for (const s of stats) {
@@ -258,7 +270,7 @@ export function exportPrismPzfx(
 
   const emptySubCol = `        <Subcolumn>\n${orderedIds.map(() => '          <d></d>').join('\n')}\n        </Subcolumn>`;
 
-  const formatMetricVal = (v: number | undefined): string => {
+  const formatMetricVal = (v: number | null | undefined): string => {
     if (typeof v !== 'number' || !Number.isFinite(v)) return '';
     return metric === 'count' ? Math.round(v).toString() : v.toFixed(3);
   };
@@ -573,7 +585,7 @@ function findChannelIndex(dataset: FcsDataset, query: string): number {
 const SAFE_SVG_COLOR_RE =
   /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|hsl)a?\(\s*[0-9.]+%?(?:\s*,\s*[0-9.]+%?){2}(?:\s*,\s*[0-9.]+%?)?\s*\)|[a-zA-Z]{3,20})$/;
 
-function sanitizeSvgColor(color: string | undefined, fallback = '#2563eb'): string {
+function sanitizeSvgColor(color: string | undefined, fallback: string = OKABE_ITO_PALETTE[4]): string {
   if (!color) return fallback;
   const trimmed = color.trim();
   return SAFE_SVG_COLOR_RE.test(trimmed) ? trimmed : fallback;

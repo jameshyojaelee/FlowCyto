@@ -217,8 +217,8 @@ function tableBlocks(headers: string[], rows: string[][]): NotionBlock[] {
   }));
 }
 
-function formatNum(value: number, digits = 1): string {
-  return Number.isFinite(value) ? value.toFixed(digits) : '—';
+function formatNum(value: number | null | undefined, digits = 1): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
 }
 
 function primaryPopulation(stats: readonly PopulationStats[]): PopulationStats | undefined {
@@ -677,9 +677,11 @@ export function buildNotionDatabaseProperties(
     props[propertyMap.primaryPopulation ?? 'Primary Population'] = {
       rich_text: richText(top.gateName),
     };
-    props[propertyMap.primaryPctParent ?? 'Primary % Parent'] = {
-      number: Number(top.pctParent.toFixed(2)),
-    };
+    if (top.pctParent !== null && Number.isFinite(top.pctParent)) {
+      props[propertyMap.primaryPctParent ?? 'Primary % Parent'] = {
+        number: Number(top.pctParent.toFixed(2)),
+      };
+    }
   }
   return props;
 }

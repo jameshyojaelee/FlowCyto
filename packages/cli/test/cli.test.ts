@@ -26,9 +26,13 @@ function runFlowCyto(args: string[], cwd?: string) {
 function runFlowCytoAsync(
   args: string[],
   cwd?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI_BIN, ...args], { cwd });
+    const child = spawn(process.execPath, [CLI_BIN, ...args], {
+      cwd,
+      env: env ? { ...process.env, ...env } : process.env,
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
@@ -149,17 +153,21 @@ describe('@flowcyto/cli E2E', () => {
     const hookPort = await bridgeWithHook.start();
 
     try {
-      const gateRes = await runFlowCytoAsync([
-        'gate',
-        compOut,
-        '--propose',
-        '--workspace',
-        wsPath,
-        '--sync',
-        '--ws-port',
-        String(hookPort),
-        '--json',
-      ]);
+      const gateRes = await runFlowCytoAsync(
+        [
+          'gate',
+          compOut,
+          '--propose',
+          '--workspace',
+          wsPath,
+          '--sync',
+          '--ws-port',
+          String(hookPort),
+          '--json',
+        ],
+        undefined,
+        { FLOWCYTO_WS_TOKEN: bridgeWithHook.token },
+      );
       expect(gateRes.status).toBe(0);
       expect(JSON.parse(gateRes.stdout).proposedCount).toBeGreaterThan(0);
       expect(fs.existsSync(wsPath)).toBe(true);
@@ -583,5 +591,33 @@ describe('@flowcyto/cli E2E', () => {
     expect(verifyJson.results[0].checks.deterministicRepeat.maxEventDrift).toBe(0);
     expect(verifyJson.results[0].checks.workspaceJsonRoundtrip.maxEventDrift).toBe(0);
     expect(verifyJson.results[0].checks.gatingMlRoundtrip.maxEventDrift).toBe(0);
+
+    // P0-FC-6: CLI stats --exclude-qc and plot --exclude-qc emit identical maskDigest
+    const statsQcRes = runFlowCyto(['stats', healthyPath, '--workspace', wsPath, '--exclude-qc', '--json']);
+    expect(statsQcRes.status).toBe(0);
+    const statsQcJson = JSON.parse(statsQcRes.stdout);
+    const firstGate = statsQcJson.samples[0].stats.find((r: any) => r.gateId !== 'root');
+    expect(firstGate.maskDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const plotQcRes = runFlowCyto([
+      'plot',
+      healthyPath,
+      '--workspace',
+      wsPath,
+      '--x',
+      'FSC-A',
+      '--y',
+      'SSC-A',
+      '--gate',
+      firstGate.gateId,
+      '--exclude-qc',
+      '--format',
+      'svg',
+      '--json',
+    ]);
+    expect(plotQcRes.status).toBe(0);
+    const plotQcJson = JSON.parse(plotQcRes.stdout);
+    expect(plotQcJson.excludeQc).toBe(true);
+    expect(plotQcJson.maskDigest).toBe(firstGate.maskDigest);
   });
 });

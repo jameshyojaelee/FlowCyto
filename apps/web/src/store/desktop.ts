@@ -15,7 +15,7 @@ export interface SafeAreaInsets {
 export interface OsiHostContext {
   readonly schemaVersion: 1;
   readonly hostVersion: string;
-  readonly platform: 'ios' | 'ipados';
+  readonly platform: 'macos' | 'windows' | 'linux' | 'ios' | 'ipados';
   readonly studioSlug: string;
   readonly vaultRoot: string;
   readonly safeAreaInsets: SafeAreaInsets;
@@ -301,7 +301,7 @@ export async function saveFileDialog(args: {
   }
   return invoke<SavedFileResult | null | undefined>('save_file_dialog', {
     defaultName: args.defaultName,
-    content: Array.from(args.content),
+    contentBase64: bytesToBase64(args.content),
     filterName: args.filterName,
     extensions: args.extensions,
     initialDir: args.initialDir,

@@ -11,6 +11,7 @@ import {
   checkFmoBoundary,
   classifySampleRole,
   compareSamples,
+  computeMaskDigest,
   computePopulationStats,
   createEmptyWorkspace,
   CYTO_TOOL_NAMES,
@@ -54,6 +55,7 @@ import {
 } from '@flowcyto/cyto-data';
 import { exportPlotPng } from './png.js';
 import {
+  generateLaunchToken,
   hasDuplicateOriginHeader,
   isAllowedHost,
   isAllowedOrigin,
@@ -61,6 +63,7 @@ import {
   resolveSafeWorkspacePath,
   SecurityError,
   verifyBearerToken,
+  writeSecretFile0600,
 } from './security.js';
 import {
   formatMcpClientDisplayName,
@@ -84,13 +87,17 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+export type PrivacyTier = 'summary_only' | 'open_local_default';
+
 export interface McpServerOptions {
   workspaceRoot?: string;
   wsBridge?: WsBridgeBroadcaster;
   preloadStarterFixture?: boolean;
   notionFetch?: typeof fetch;
-  /** Maximum number of FCS/LMD datasets held simultaneously in memory (LRU eviction, default 32). */
+  /** Maximum number of FCS/LMD datasets held simultaneously in memory (default 32). */
   maxCachedDatasets?: number;
+  /** OSI v2 privacy tier: 'summary_only' (default) redacts identifying FCS keywords and writes PNGs to disk instead of inline base64. */
+  privacyTier?: PrivacyTier;
   /** Internal: share immutable preloaded starter datasets across isolated HTTP sessions. */
   preloadedStarterDatasets?: ReadonlyMap<string, FcsDataset>;
 }
@@ -346,10 +353,12 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
       unstainedId: { type: 'string' },
+      unstained: { type: 'string', description: 'Alias for unstainedId' },
       singleStainMap: { type: 'object', additionalProperties: { type: 'string' } },
       useEmbeddedSpillover: { type: 'boolean' },
       outputSampleId: { type: 'string' },
     },
+    additionalProperties: false,
   },
   unmix: {
     type: 'object',
@@ -357,6 +366,7 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
       unstainedId: { type: 'string' },
+      unstained: { type: 'string', description: 'Alias for unstainedId' },
       singleStainMap: { type: 'object', additionalProperties: { type: 'string' } },
       detectors: { type: 'array', items: { type: 'string' } },
       method: { type: 'string', enum: ['ols', 'wls', 'nnls'] },
@@ -364,6 +374,7 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       outputSampleId: { type: 'string' },
     },
     required: ['singleStainMap'],
+    additionalProperties: false,
   },
   gate: {
     type: 'object',
@@ -406,7 +417,9 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       filePath: { type: 'string' },
       channels: { type: 'array', items: { type: 'string' } },
       format: { type: 'string', enum: ['json', 'csv', 'tsv', 'prism'] },
+      excludeQc: { type: 'boolean', description: 'Exclude PeacoQC-flagged events before computing stats' },
     },
+    additionalProperties: false,
   },
   dimred: {
     type: 'object',
@@ -467,12 +480,14 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       theme: { type: 'string', enum: ['light', 'dark'] },
       colormap: { type: 'string', enum: ['viridis', 'turbo', 'plasma', 'magma', 'jet'] },
       gateId: { type: 'string', description: 'Existing workspace gate ID to subset plotted events' },
+      excludeQc: { type: 'boolean', description: 'Exclude PeacoQC-flagged events identically to stats' },
       outPath: {
         type: 'string',
         description: 'Optional workspace-contained path to write plot directly to disk and return { outPath, bytes }',
       },
     },
     required: ['xChannel'],
+    additionalProperties: false,
   },
   convert: {
     type: 'object',
@@ -493,13 +508,16 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
     properties: {
       sourceType: {
         type: 'string',
-        enum: ['wsp', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'],
+        enum: ['wsp', 'xit', 'acs', 'gatingml', 'matrix', 'cytobank', 'omiq', 'fcs-express'],
       },
       fileName: { type: 'string' },
       filePath: { type: 'string' },
       content: { type: 'string' },
+      contentBytes: { type: 'array', items: { type: 'integer' } },
+      contentBase64: { type: 'string' },
       applyToWorkspace: { type: 'boolean' },
     },
+    additionalProperties: false,
   },
   diff: {
     type: 'object',
@@ -507,8 +525,11 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       kind: { type: 'string', enum: ['fcs', 'workspace'] },
       leftId: { type: 'string' },
       rightId: { type: 'string' },
+      leftWorkspace: { type: 'object' },
+      rightWorkspace: { type: 'object' },
     },
     required: ['kind', 'leftId', 'rightId'],
+    additionalProperties: false,
   },
   analyze_study: {
     type: 'object',
@@ -519,7 +540,13 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       applyToWorkspace: { type: 'boolean' },
       runComparison: { type: 'boolean' },
       channels: { type: 'array', items: { type: 'string' } },
+      baselineIds: { type: 'array', items: { type: 'string' } },
+      treatmentIds: { type: 'array', items: { type: 'string' } },
+      baselinePattern: { type: 'string' },
+      treatmentPattern: { type: 'string' },
+      excludeQc: { type: 'boolean' },
     },
+    additionalProperties: false,
   },
   compare_samples: {
     type: 'object',
@@ -637,6 +664,11 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       nonParametric: { type: 'boolean', description: 'Use the rank-based test for the chosen design' },
       postHoc: { type: 'string', enum: ['tukey', 'dunnett'], description: 'Parametric multi-group-anova only (default tukey)' },
       alpha: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1 },
+      designSource: {
+        type: 'string',
+        enum: ['user_confirmed', 'inferred_from_filename'],
+        description: 'Provenance of design labels; inferential p-values are refused when inferred_from_filename',
+      },
     },
     required: ['design'],
     additionalProperties: false,
@@ -757,19 +789,176 @@ export const MCP_PROMPTS = [
   },
 ] as const;
 
-function sanitizeForJson(value: unknown): unknown {
+function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return dp[m][n];
+}
+
+function getAllowedArgKeys(toolName: AllMcpToolName): Set<string> {
+  const schema = isWorkspaceTool(toolName)
+    ? WORKSPACE_TOOL_SCHEMAS[toolName]
+    : TOOL_JSON_SCHEMAS[toolName];
+  const props = (schema?.properties ?? {}) as Record<string, unknown>;
+  return new Set(Object.keys(props));
+}
+
+function validateClosedToolArgs(
+  toolName: AllMcpToolName,
+  args: Record<string, unknown>,
+): {
+  code: 'UNKNOWN_ARGUMENT';
+  executed: false;
+  tool: AllMcpToolName;
+  unknownArguments: string[];
+  did_you_mean: Record<string, string | null>;
+  allowedArguments: string[];
+  message: string;
+} | null {
+  const allowed = getAllowedArgKeys(toolName);
+  const unknown = Object.keys(args).filter((k) => !allowed.has(k));
+  if (unknown.length === 0) return null;
+  const allowedList = [...allowed].sort();
+  const did_you_mean: Record<string, string | null> = {};
+  for (const key of unknown) {
+    const lowKey = key.toLowerCase();
+    let best: string | null = null;
+    let bestDist = Infinity;
+    for (const cand of allowedList) {
+      const dist = damerauLevenshtein(lowKey, cand.toLowerCase());
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+    const maxDist = Math.max(2, Math.floor(Math.max(key.length, (best ?? '').length) * 0.45));
+    did_you_mean[key] = best !== null && bestDist <= maxDist ? best : null;
+  }
+  const hints = unknown
+    .map((u) => (did_you_mean[u] ? `"${u}" (did you mean "${did_you_mean[u]}"?)` : `"${u}"`))
+    .join(', ');
+  return {
+    code: 'UNKNOWN_ARGUMENT',
+    executed: false,
+    tool: toolName,
+    unknownArguments: unknown,
+    did_you_mean,
+    allowedArguments: allowedList,
+    message: `Unknown argument(s) for tool "${toolName}": ${hints}. Tool was NOT executed. Allowed arguments: ${allowedList.join(', ')}.`,
+  };
+}
+
+const SENSITIVE_FCS_KEYWORD_RE =
+  /(?:^|\$)(?:PATID|PATIENT|SUBJECT|OP|INST|COM|DONOR_NAME|MRN|DOB|SSN|EMAIL|PHONE|ADDRESS)/i;
+
+function redactSensitiveFcsKeywords(
+  keywords: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!keywords) return keywords;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(keywords)) {
+    if (SENSITIVE_FCS_KEYWORD_RE.test(k)) {
+      out[k] = '[REDACTED_SUMMARY_ONLY]';
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function summarizeToolResult(toolName: string, result: unknown): string {
+  if (!result || typeof result !== 'object') {
+    return `${toolName}: ${String(result)}`;
+  }
+  const r = result as Record<string, unknown>;
+  if (typeof r.code === 'string' && r.executed === false && typeof r.message === 'string') {
+    return r.message;
+  }
+  if (typeof r.outPath === 'string') {
+    const bytes = typeof r.bytes === 'number' ? r.bytes : typeof r.byteLength === 'number' ? r.byteLength : undefined;
+    const sha = typeof r.sha256 === 'string' ? ` sha256=${r.sha256.slice(0, 12)}` : '';
+    const mask = typeof r.maskDigest === 'string' ? ` maskDigest=${r.maskDigest.slice(0, 12)}` : '';
+    return `${toolName}: wrote ${r.outPath}${bytes !== undefined ? ` (${bytes} bytes)` : ''}${sha}${mask}`;
+  }
+  if (toolName === 'inspect') {
+    return `inspect: ${String(r.sampleName ?? 'sample')} (${String(r.modality ?? 'unknown')}, ${String(r.eventCount ?? '?')} events)`;
+  }
+  if (toolName === 'qc') {
+    const frac = typeof r.goodEventFraction === 'number' ? `${(r.goodEventFraction * 100).toFixed(1)}%` : '?';
+    return `qc: ${r.passed ? 'PASS' : 'WARN'} (${frac} good events)`;
+  }
+  if (toolName === 'stats' && Array.isArray(r.stats)) {
+    return `stats: computed ${r.stats.length} population(s) for ${String(r.sampleName ?? 'active sample')}`;
+  }
+  if (toolName === 'gate') {
+    return `gate: workspace now has ${String(r.gateCount ?? '?')} gate(s)`;
+  }
+  if (toolName === 'load_folder') {
+    return `load_folder: loaded ${String(r.loadedCount ?? 0)} sample(s) from ${String(r.directory ?? '.')}`;
+  }
+  if (toolName === 'list_files') {
+    return `list_files: found ${String(r.count ?? 0)} file(s) in ${String(r.directory ?? '.')}`;
+  }
+  if (toolName === 'load_workspace') {
+    return `load_workspace: loaded ${String(r.name ?? r.filePath)} (${String(r.gateCount ?? 0)} gates, ${String(r.reloadedSampleCount ?? 0)} samples)`;
+  }
+  if (toolName === 'save_workspace') {
+    return `save_workspace: saved ${String(r.filePath)} (${String(r.bytes ?? 0)} bytes)`;
+  }
+  if (toolName === 'cohort_stats' && Array.isArray(r.rows)) {
+    return `cohort_stats: ${String(r.test ?? r.design ?? 'completed')} across ${r.rows.length} feature(s)`;
+  }
+  if (toolName === 'cohort_highdim') {
+    return `cohort_highdim: ${String(r.totalSampledEvents ?? '?')} events, ${String(r.clusterCount ?? '?')} clusters`;
+  }
+  if (toolName === 'batch_normalize') {
+    return `batch_normalize: model ${String(r.modelId ?? 'fitted')} (${Array.isArray(r.normalizedSamples) ? r.normalizedSamples.length : 0} sample(s) normalized)`;
+  }
+  const keys = Object.keys(r).slice(0, 6).join(', ');
+  return `${toolName}: ok (${keys})`;
+}
+
+const MAX_INLINE_BINARY_BYTES = 16 * 1024;
+
+function sanitizeForJson(
+  value: unknown,
+  persistArtifact?: (bytes: Uint8Array, ext: string) => { outPath: string; sha256: string },
+): unknown {
   if (value instanceof Uint8Array) {
+    if (persistArtifact && value.byteLength > MAX_INLINE_BINARY_BYTES) {
+      const saved = persistArtifact(value, '.bin');
+      return {
+        encoding: 'file',
+        outPath: saved.outPath,
+        sha256: saved.sha256,
+        byteLength: value.byteLength,
+      };
+    }
     return {
       encoding: 'base64',
       byteLength: value.byteLength,
       base64: Buffer.from(value).toString('base64'),
     };
   }
-  if (Array.isArray(value)) return value.map(sanitizeForJson);
+  if (Array.isArray(value)) return value.map((v) => sanitizeForJson(v, persistArtifact));
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = sanitizeForJson(v);
+      out[k] = sanitizeForJson(v, persistArtifact);
     }
     return out;
   }
@@ -1192,7 +1381,10 @@ export class FlowCytoMcpEngine {
   readonly wsBridge?: WsBridgeBroadcaster;
   readonly notionFetch?: typeof fetch;
   readonly maxCachedDatasets: number;
+  readonly privacyTier: PrivacyTier;
   private readonly samplePaths = new Map<string, string>();
+  /** Persistent disk path index preserved across single-sample LRU eviction for transparent on-demand reload. */
+  private readonly allKnownSamplePaths = new Map<string, string>();
   private accessCounter = 0;
   private readonly datasetAccessOrder = new Map<string, number>();
   private readonly compensatedCache = new WeakMap<
@@ -1218,15 +1410,14 @@ export class FlowCytoMcpEngine {
       1,
       Math.floor(options.maxCachedDatasets ?? DEFAULT_MAX_CACHED_DATASETS),
     );
+    this.privacyTier = options.privacyTier ?? 'summary_only';
     this.context = {
       datasets: new Map<string, FcsDataset>(),
       workspace: createEmptyWorkspace('FlowCyto MCP Session'),
     };
 
-    const envNoFixtures =
-      process.env.FLOWCYTO_NO_FIXTURES === '1' || process.env.FLOWCYTO_NO_FIXTURES === 'true';
-    const shouldPreload =
-      options.preloadStarterFixture !== undefined ? options.preloadStarterFixture : !envNoFixtures;
+    // P0-FC-2: Never preload synthetic starter fixtures unless explicitly opted in (preloadStarterFixture: true).
+    const shouldPreload = options.preloadStarterFixture === true;
 
     if (shouldPreload) {
       let healthy: FcsDataset;
@@ -1307,11 +1498,32 @@ export class FlowCytoMcpEngine {
     }
   }
 
+  private persistArtifactFile(
+    bytes: Uint8Array,
+    prefix: string,
+    ext: string,
+  ): { outPath: string; sha256: string } {
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const relOut = `.flowcyto-artifacts/${prefix}-${sha256.slice(0, 16)}${ext}`;
+    const absOut = path.resolve(this.canonicalRoot(), relOut);
+    writeFileAtomic(absOut, bytes);
+    return { outPath: relOut, sha256 };
+  }
+
+  private assertCohortFitsCap(requestedCount: number, toolName: string): void {
+    if (requestedCount > this.maxCachedDatasets) {
+      throw new Error(
+        `DATASET_CAP_EXCEEDED: ${toolName} requested ${requestedCount} sample(s), exceeding maxCachedDatasets=${this.maxCachedDatasets} (count_requested=${requestedCount}, count_processed=0). Refusing silent LRU eviction; raise maxCachedDatasets or process in smaller cohorts.`,
+      );
+    }
+  }
+
   private putDataset(key: string, ds: FcsDataset, relPath?: string): void {
     this.context.datasets.set(key, ds);
     this.datasetAccessOrder.set(key, ++this.accessCounter);
     if (relPath !== undefined) {
       this.samplePaths.set(key, relPath);
+      this.allKnownSamplePaths.set(key, relPath);
     }
     this.enforceDatasetCacheLimit();
   }
@@ -1437,6 +1649,19 @@ export class FlowCytoMcpEngine {
 
   /** Normalize compensated/unmixed data, then copy the outputs from that temporary context into the session. */
   private executeBatchNormalize(args: Record<string, unknown>): unknown {
+    const inPlace = Boolean(args.inPlace);
+    const requestedOutCount = Array.isArray(args.sampleIds)
+      ? new Set(args.sampleIds.filter((s): s is string => typeof s === 'string')).size
+      : args.sampleBatchMap && typeof args.sampleBatchMap === 'object'
+        ? Object.keys(args.sampleBatchMap as Record<string, unknown>).length
+        : 0;
+    if (!inPlace && requestedOutCount > 0) {
+      const projectedTotal = this.context.datasets.size + requestedOutCount;
+      if (projectedTotal > this.maxCachedDatasets) {
+        this.assertCohortFitsCap(projectedTotal, 'batch_normalize');
+      }
+    }
+
     const evalCtx = this.buildCompensatedContext();
     const result = executeCytoTool('batch_normalize', args, evalCtx) as {
       normalizedSamples: Array<{ outputSampleId: string }>;
@@ -1445,14 +1670,13 @@ export class FlowCytoMcpEngine {
     const outputIds = result.normalizedSamples.map((s) => s.outputSampleId);
     if (outputIds.length === 0) return result;
 
-    const before = [...this.context.datasets.keys()];
-    for (const id of outputIds) this.putDataset(id, evalCtx.datasets.get(id)!);
-    const evicted = [...new Set([...before, ...outputIds])].filter((id) => !this.context.datasets.has(id));
-    if (evicted.length > 0) {
-      result.warnings.push(
-        `Dataset cache limit (${this.maxCachedDatasets}) unloaded: ${evicted.join(', ')}. Normalize fewer samples per call.`,
-      );
+    const existingKeys = new Set(this.context.datasets.keys());
+    const netNew = outputIds.filter((id) => !existingKeys.has(id)).length;
+    if (existingKeys.size + netNew > this.maxCachedDatasets) {
+      this.assertCohortFitsCap(existingKeys.size + netNew, 'batch_normalize');
     }
+
+    for (const id of outputIds) this.putDataset(id, evalCtx.datasets.get(id)!);
     result.warnings.push(
       'Normalized events exist only in this session. The workspace saves the model, not the events: after load_workspace, run batch_normalize again.',
     );
@@ -1613,6 +1837,8 @@ export class FlowCytoMcpEngine {
       const files = this.listWorkspaceFiles(dir, recursive, (name) =>
         /\.(fcs|lmd)$/i.test(name),
       );
+      // P0-FC-1: Never silently evict files from a folder load; fail loudly when folder exceeds cache cap.
+      this.assertCohortFitsCap(files.length, 'load_folder');
       const samples: Array<{
         sampleId: string;
         sampleName: string;
@@ -1633,6 +1859,8 @@ export class FlowCytoMcpEngine {
       }
       return {
         directory: dir,
+        count_requested: files.length,
+        count_processed: samples.length,
         loadedCount: samples.length,
         activeSampleId: this.context.activeSampleId ?? null,
         samples,
@@ -1661,6 +1889,7 @@ export class FlowCytoMcpEngine {
       this.context.datasets.clear();
       this.datasetAccessOrder.clear();
       this.samplePaths.clear();
+      this.allKnownSamplePaths.clear();
       this.context.activeSampleId = undefined;
       const relPath = this.toRelativePath(safePath);
       const wsDir = path.dirname(safePath);
@@ -1884,6 +2113,16 @@ export class FlowCytoMcpEngine {
     if (direct) {
       this.touchDataset(requestedKey);
       return { key: requestedKey, dataset: direct };
+    }
+    // P0-FC-1: Transparently reload disk-backed single-sample datasets that were previously evicted.
+    const knownPath = this.allKnownSamplePaths.get(requestedKey);
+    if (knownPath) {
+      const reloadedKey = this.loadFileIntoContext(knownPath, { setActive: false });
+      const reloadedDs = this.context.datasets.get(reloadedKey);
+      if (reloadedDs) {
+        this.touchDataset(reloadedKey);
+        return { key: reloadedKey, dataset: reloadedDs };
+      }
     }
     const matches: Array<{ key: string; dataset: FcsDataset }> = [];
     for (const [k, candidate] of this.context.datasets.entries()) {
@@ -2212,12 +2451,30 @@ export class FlowCytoMcpEngine {
       ) {
         try {
           const args = { ...((rpc.params?.arguments as Record<string, unknown>) ?? {}) };
+          if (Object.prototype.hasOwnProperty.call(args, 'token')) {
+            throw new SecurityError(
+              'Passing raw Notion tokens in tool arguments is disallowed; set NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env var',
+              400,
+            );
+          }
+          const unknownErr = validateClosedToolArgs('notion_publish', args);
+          if (unknownErr) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: unknownErr.message }],
+                structuredContent: unknownErr,
+                isError: true,
+              },
+            };
+          }
           const pubRes = await this.executeNotionPublish(args);
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(pubRes, null, 2) }],
+              content: [{ type: 'text', text: summarizeToolResult('notion_publish', pubRes) }],
               structuredContent: pubRes,
               isError: false,
             },
@@ -2384,13 +2641,13 @@ export class FlowCytoMcpEngine {
                 ...CYTO_TOOL_NAMES.map((name) => ({
                   name,
                   description: CYTO_TOOLS[name].description,
-                  inputSchema: TOOL_JSON_SCHEMAS[name],
+                  inputSchema: { ...TOOL_JSON_SCHEMAS[name], additionalProperties: false },
                   annotations: TOOL_ANNOTATIONS[name],
                 })),
                 ...WORKSPACE_TOOL_NAMES.map((name) => ({
                   name,
                   description: WORKSPACE_TOOL_DESCRIPTIONS[name],
-                  inputSchema: WORKSPACE_TOOL_SCHEMAS[name],
+                  inputSchema: { ...WORKSPACE_TOOL_SCHEMAS[name], additionalProperties: false },
                   annotations: TOOL_ANNOTATIONS[name],
                 })),
               ],
@@ -2422,13 +2679,27 @@ export class FlowCytoMcpEngine {
           }
 
           try {
+            // P0-FC-7: Closed-schema unknown-argument rejection BEFORE tool execution
+            const unknownErr = validateClosedToolArgs(rawName as AllMcpToolName, args);
+            if (unknownErr) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  content: [{ type: 'text', text: unknownErr.message }],
+                  structuredContent: unknownErr,
+                  isError: true,
+                },
+              };
+            }
+
             if (isWorkspaceTool(rawName)) {
               const wsRes = this.executeWorkspaceTool(rawName, args);
               return {
                 jsonrpc: '2.0',
                 id,
                 result: {
-                  content: [{ type: 'text', text: JSON.stringify(wsRes, null, 2) }],
+                  content: [{ type: 'text', text: summarizeToolResult(rawName, wsRes) }],
                   structuredContent: wsRes,
                   isError: false,
                 },
@@ -2436,6 +2707,39 @@ export class FlowCytoMcpEngine {
             }
 
             const toolName = rawName as CytoToolName;
+
+            // P0-FC-1: Enforce count_processed == count_requested before auto-loading cohort sample lists
+            if (
+              toolName === 'analyze_study' ||
+              toolName === 'compare_samples' ||
+              toolName === 'cohort_highdim' ||
+              toolName === 'cohort_stats' ||
+              toolName === 'batch_normalize'
+            ) {
+              const requestedCohortIds = new Set<string>();
+              for (const listField of ['sampleIds', 'baselineIds', 'treatmentIds'] as const) {
+                if (Array.isArray(args[listField])) {
+                  for (const item of args[listField] as unknown[]) {
+                    if (typeof item === 'string' && item.length > 0) requestedCohortIds.add(item);
+                  }
+                }
+              }
+              if (toolName === 'batch_normalize') {
+                if (args.anchorBatchMap && typeof args.anchorBatchMap === 'object' && !Array.isArray(args.anchorBatchMap)) {
+                  for (const v of Object.values(args.anchorBatchMap as Record<string, unknown>)) {
+                    if (typeof v === 'string' && v.length > 0) requestedCohortIds.add(v);
+                  }
+                }
+                if (args.sampleBatchMap && typeof args.sampleBatchMap === 'object' && !Array.isArray(args.sampleBatchMap)) {
+                  for (const k of Object.keys(args.sampleBatchMap as Record<string, unknown>)) {
+                    if (k.length > 0) requestedCohortIds.add(k);
+                  }
+                }
+              }
+              if (requestedCohortIds.size > 0) {
+                this.assertCohortFitsCap(requestedCohortIds.size, toolName);
+              }
+            }
 
             // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
             const outPath =
@@ -2643,16 +2947,19 @@ export class FlowCytoMcpEngine {
               }
               const { key: plotKey, dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
               const { dataset: ds } = this.getEvaluatedDataset(rawDs, plotKey);
-              let mask: Uint8Array | null = null;
+              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              let mask: Uint8Array | null = rootMask;
               if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
                 const ev = evaluateGateDag(ds, this.context.workspace.gates, {
                   transforms: this.context.workspace.transforms,
+                  rootMask,
                 });
                 mask = ev.masks.get(parsedPlot.gateId) ?? null;
                 if (!mask) {
                   throw new Error(`Gate "${parsedPlot.gateId}" not found in workspace`);
                 }
               }
+              const maskDigest = computeMaskDigest(mask, ds.eventCount);
               const xIdx = resolveChannelIndex(ds, parsedPlot.xChannel);
               const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
               const xTransform =
@@ -2683,7 +2990,7 @@ export class FlowCytoMcpEngine {
                 gates: this.context.workspace.gates,
                 mask,
               });
-              rawResult = { format: 'png', byteLength: bytes.length, bytes };
+              rawResult = { format: 'png', maskDigest, byteLength: bytes.length, bytes };
             } else if (toolName === 'analyze_study') {
               // Safely single-compensate datasets ONCE while running PeacoQC on RAW pre-compensation data
               const requestedIds = Array.isArray(args.sampleIds) && args.sampleIds.length > 0
@@ -3029,22 +3336,43 @@ export class FlowCytoMcpEngine {
               }
               safeResult = {
                 format: rawResult?.format ?? args.to ?? args.format,
+                ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
                 outPath: relOut,
                 bytes: writtenBytes,
               };
             } else if (toolName === 'plot' && args.format === 'png' && rawResult?.bytes instanceof Uint8Array) {
               const pngBytes: Uint8Array = rawResult.bytes;
-              inlinePngBytes = pngBytes;
               const dims = readPngDimensions(pngBytes);
-              inlinePngMeta = {
-                format: 'png',
-                xChannel: args.xChannel,
-                yChannel: args.yChannel,
-                byteLength: rawResult.byteLength,
-                width: dims.width,
-                height: dims.height,
-              };
-              safeResult = inlinePngMeta;
+              if (this.privacyTier === 'summary_only') {
+                // OSI v2 Summary-Only privacy default: persist raster artifact locally instead of sending inline base64 image blocks
+                const saved = this.persistArtifactFile(pngBytes, 'plot', '.png');
+                inlinePngMeta = {
+                  format: 'png',
+                  xChannel: args.xChannel,
+                  yChannel: args.yChannel,
+                  byteLength: rawResult.byteLength,
+                  width: dims.width,
+                  height: dims.height,
+                  maskDigest: rawResult.maskDigest,
+                  outPath: saved.outPath,
+                  sha256: saved.sha256,
+                  privacyTier: 'summary_only',
+                  inlineImageOmitted: true,
+                };
+                safeResult = inlinePngMeta;
+              } else {
+                inlinePngBytes = pngBytes;
+                inlinePngMeta = {
+                  format: 'png',
+                  xChannel: args.xChannel,
+                  yChannel: args.yChannel,
+                  byteLength: rawResult.byteLength,
+                  width: dims.width,
+                  height: dims.height,
+                  maskDigest: rawResult.maskDigest,
+                };
+                safeResult = inlinePngMeta;
+              }
             } else {
               if (toolName === 'convert') {
                 const inlineSize =
@@ -3059,7 +3387,21 @@ export class FlowCytoMcpEngine {
                   );
                 }
               }
-              safeResult = sanitizeForJson(rawResult);
+              if (
+                toolName === 'inspect' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
+                typeof rawResult === 'object' &&
+                rawResult.keywords
+              ) {
+                rawResult = {
+                  ...rawResult,
+                  keywords: redactSensitiveFcsKeywords(rawResult.keywords as Record<string, string>),
+                };
+              }
+              safeResult = sanitizeForJson(rawResult, (bytes, ext) =>
+                this.persistArtifactFile(bytes, toolName, ext),
+              );
             }
 
             const sampleMeta = this.resolveSampleMeta(args.sampleId);
@@ -3118,6 +3460,8 @@ export class FlowCytoMcpEngine {
                     ]
                   : undefined;
               this.emitWs('workspace:update', {
+                source: 'mcp',
+                requiresReview: true,
                 tool: toolName,
                 action: toolName === 'gate' ? args.action : undefined,
                 replace: toolName === 'gate' && args.action === 'remove' ? true : undefined,
@@ -3152,9 +3496,9 @@ export class FlowCytoMcpEngine {
                         data: Buffer.from(inlinePngBytes).toString('base64'),
                         mimeType: 'image/png',
                       },
-                      { type: 'text', text: JSON.stringify(inlinePngMeta, null, 2) },
+                      { type: 'text', text: summarizeToolResult(toolName, inlinePngMeta) },
                     ]
-                  : [{ type: 'text', text: JSON.stringify(safeResult, null, 2) }],
+                  : [{ type: 'text', text: summarizeToolResult(toolName, safeResult) }],
                 structuredContent: safeResult,
                 isError: false,
               },
@@ -3395,7 +3739,10 @@ export function startStdioMcpServer(options: McpServerOptions = {}): FlowCytoMcp
 export interface HttpMcpServerOptions extends McpServerOptions {
   port?: number;
   host?: string;
+  /** Bearer token required on every `/mcp` request. Auto-generated (256-bit hex) if omitted. */
   token?: string;
+  /** Optional path to write the active Bearer token with strict 0600 permissions. */
+  tokenFile?: string;
   maxBodyBytes?: number;
   /** Idle session TTL in milliseconds before automatic eviction (default 15 minutes). */
   sessionTtlMs?: number;
@@ -3404,13 +3751,16 @@ export interface HttpMcpServerOptions extends McpServerOptions {
 export interface RunningHttpMcpServer {
   port: number;
   host: string;
+  token: string;
+  tokenFile?: string;
   engine: FlowCytoMcpEngine;
   close: () => Promise<void>;
 }
 
 /**
  * Start MCP Streamable HTTP server bound strictly to `127.0.0.1`
- * with strict Host/Origin validation, optional Bearer auth, and payload size limits.
+ * with strict Host/Origin validation, mandatory per-launch Bearer auth (0600 token file optional),
+ * and payload size limits.
  */
 export async function startHttpMcpServer(
   options: HttpMcpServerOptions = {},
@@ -3427,11 +3777,16 @@ export async function startHttpMcpServer(
   }
   const maxBodyBytes = options.maxBodyBytes ?? 4_194_304;
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
-  const expectedToken =
+  const providedToken =
     options.token !== undefined ? options.token : hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined;
-  if (expectedToken !== undefined && expectedToken.trim().length === 0) {
+  if (providedToken !== undefined && providedToken.trim().length === 0) {
     throw new SecurityError('FLOWCYTO_MCP_TOKEN must not be empty', 400);
   }
+  // P0-FC-4: Always enforce mandatory Bearer auth on HTTP MCP; auto-generate a 256-bit per-launch token when omitted.
+  const expectedToken = providedToken ?? generateLaunchToken();
+  const persistedTokenFile = options.tokenFile
+    ? writeSecretFile0600(options.tokenFile, expectedToken)
+    : undefined;
   const defaultEngine = new FlowCytoMcpEngine(options);
   const sharedPreloadedStarter =
     defaultEngine.context.datasets.size > 0
@@ -3677,6 +4032,8 @@ export async function startHttpMcpServer(
   return {
     port: actualPort,
     host,
+    token: expectedToken,
+    tokenFile: persistedTokenFile,
     engine: defaultEngine,
     close: () => {
       clearInterval(sessionSweepTimer);

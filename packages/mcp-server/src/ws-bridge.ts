@@ -2,9 +2,14 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import {
+  generateLaunchToken,
   hasDuplicateOriginHeader,
   isAllowedHost,
   isAllowedOrigin,
+  SecurityError,
+  verifyBearerToken,
+  verifyTokenConstantTime,
+  writeSecretFile0600,
 } from './security.js';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -182,6 +187,10 @@ export interface CanvasWsBridgeOptions {
   port?: number;
   host?: string;
   wsUrl?: string;
+  /** Per-launch shared secret required on every WebSocket upgrade (auto-generated 256-bit hex if omitted). */
+  token?: string;
+  /** Optional path where the launch token is written with mode 0600. */
+  tokenFile?: string;
   maxPayloadBytes?: number;
   maxClients?: number;
   onMessage?: (msg: WsBridgeMessage) => void;
@@ -267,6 +276,8 @@ function encodeCloseFrame(code: number, reason = ''): Buffer {
 export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly host: string;
   private readonly requestedPort: number;
+  private readonly authToken: string;
+  private readonly tokenFile?: string;
   private readonly maxPayloadBytes: number;
   private readonly maxClients: number;
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
@@ -281,8 +292,13 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       port: options.port,
       wsUrl: options.wsUrl,
     });
+    if (options.token !== undefined && options.token.trim().length === 0) {
+      throw new SecurityError('WS bridge token must not be empty', 400);
+    }
     this.host = endpoint.host;
     this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
+    this.authToken = options.token ?? generateLaunchToken();
+    this.tokenFile = options.tokenFile;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 1_048_576; // 1 MiB
     this.maxClients = options.maxClients ?? 16;
     this.onMessage = options.onMessage;
@@ -292,8 +308,28 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     return this.actualPort;
   }
 
+  get token(): string {
+    return this.authToken;
+  }
+
   get clientCount(): number {
     return this.clients.size;
+  }
+
+  private isAuthorizedUpgrade(req: http.IncomingMessage): boolean {
+    if (verifyBearerToken(req.headers.authorization, this.authToken)) {
+      return true;
+    }
+    try {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const queryToken = parsed.searchParams.get('token') ?? undefined;
+      if (verifyTokenConstantTime(queryToken, this.authToken)) {
+        return true;
+      }
+    } catch {
+      // ignore malformed URL
+    }
+    return false;
   }
 
   async start(): Promise<number> {
@@ -338,6 +374,14 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       ) {
         socket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nForbidden Origin or Host',
+        );
+        socket.destroy();
+        return;
+      }
+
+      if (!this.isAuthorizedUpgrade(req)) {
+        socket.write(
+          'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized: missing or invalid WS bridge token',
         );
         socket.destroy();
         return;
@@ -432,6 +476,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         resolve();
       });
     });
+
+    if (this.tokenFile) {
+      writeSecretFile0600(this.tokenFile, this.authToken);
+    }
 
     // Periodically send RFC 6455 Ping frames so idle Studio connections stay alive across 5-minute timeouts
     this.keepaliveTimer = setInterval(() => {
@@ -709,7 +757,14 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
  */
 export async function pushWsBridgeEvent(
   event: WsBridgeMessage,
-  options: { host?: string; port?: number; wsUrl?: string; origin?: string; timeoutMs?: number } = {},
+  options: {
+    host?: string;
+    port?: number;
+    wsUrl?: string;
+    origin?: string;
+    token?: string;
+    timeoutMs?: number;
+  } = {},
 ): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
   const endpoint = resolveWsBridgeEndpoint({
     host: options.host,
@@ -759,6 +814,9 @@ export async function pushWsBridgeEvent(
       ];
       if (options.origin !== undefined) {
         headers.push(`Origin: ${options.origin}`);
+      }
+      if (options.token !== undefined && options.token.length > 0) {
+        headers.push(`Authorization: Bearer ${options.token}`);
       }
       socket.write(headers.join('\r\n') + '\r\n\r\n');
     });
@@ -883,15 +941,19 @@ export async function pushWsBridgeEvent(
 export class WsBridgeClientRelay implements WsBridgeBroadcaster {
   readonly host: string;
   readonly port: number;
+  private readonly token?: string;
   private readonly timeoutMs: number;
   private readonly pending = new Set<Promise<void>>();
   private queue: Promise<void> = Promise.resolve();
   lastError: string | null = null;
 
-  constructor(options: { host?: string; port?: number; wsUrl?: string; timeoutMs?: number } = {}) {
+  constructor(
+    options: { host?: string; port?: number; wsUrl?: string; token?: string; timeoutMs?: number } = {},
+  ) {
     const endpoint = resolveWsBridgeEndpoint(options);
     this.host = endpoint.host;
     this.port = endpoint.port;
+    this.token = options.token;
     this.timeoutMs = options.timeoutMs ?? 2000;
   }
 
@@ -905,6 +967,7 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
       pushWsBridgeEvent(enriched, {
         host: this.host,
         port: this.port,
+        token: this.token,
         timeoutMs: this.timeoutMs,
       })
         .then((res) => {
@@ -938,13 +1001,21 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
 }
 
 /**
- * Start a local WS bridge server on `host:port`; if the port is already bound
- * (`EADDRINUSE`, e.g., by `FlowCyto.app`), automatically fall back to a
- * `WsBridgeClientRelay` pointing at the existing bridge instead of disabling live sync.
+ * Start a local authenticated WS bridge server on `host:port`.
+ * Security (P0-FC-3): if the port is already bound (`EADDRINUSE`), fail closed unless
+ * an explicit `token` (or `FLOWCYTO_WS_TOKEN`) is supplied and authenticated against
+ * the running listener via a verified ping handshake. Never relay blindly to an
+ * unverified port squatter.
  */
 export async function createWsBridgeOrRelay(
   options: CanvasWsBridgeOptions = {},
-): Promise<{ mode: 'server' | 'client'; bridge: WsBridgeBroadcaster; host: string; port: number }> {
+): Promise<{
+  mode: 'server' | 'client';
+  bridge: WsBridgeBroadcaster;
+  host: string;
+  port: number;
+  token: string;
+}> {
   const endpoint = resolveWsBridgeEndpoint({
     host: options.host,
     port: options.port,
@@ -962,19 +1033,39 @@ export async function createWsBridgeOrRelay(
       bridge: serverBridge,
       host: endpoint.host,
       port: boundPort,
+      token: serverBridge.token,
     };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'EADDRINUSE') {
+      const relayToken = options.token ?? process.env.FLOWCYTO_WS_TOKEN;
+      if (!relayToken || relayToken.trim().length === 0) {
+        throw new SecurityError(
+          `WS bridge port ${endpoint.host}:${endpoint.port} is already in use and no verified WS token was supplied; refusing unauthenticated relay to prevent port-squatter exfiltration`,
+          401,
+        );
+      }
+      const probe = await pushWsBridgeEvent(
+        { type: 'ping' },
+        { host: endpoint.host, port: endpoint.port, token: relayToken, timeoutMs: 1500 },
+      );
+      if (!probe.ok) {
+        throw new SecurityError(
+          `Refusing WS relay to ${endpoint.host}:${endpoint.port}: listener rejected token (${probe.error ?? `status ${probe.statusCode ?? 'unknown'}`})`,
+          401,
+        );
+      }
       const relay = new WsBridgeClientRelay({
         host: endpoint.host,
         port: endpoint.port,
+        token: relayToken,
       });
       return {
         mode: 'client',
         bridge: relay,
         host: endpoint.host,
         port: endpoint.port,
+        token: relayToken,
       };
     }
     throw err;

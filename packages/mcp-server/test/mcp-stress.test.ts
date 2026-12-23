@@ -357,11 +357,23 @@ describe('@flowcyto/mcp-server stress regressions', () => {
     });
     cleanups.push(() => srv.close());
     const url = `http://127.0.0.1:${srv.port}/mcp`;
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${srv.token}`,
+    };
+
+    // 0. Unauthenticated request must fail with 401 (P0-FC-4)
+    const unauthResp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} }),
+    });
+    expect(unauthResp.status).toBe(401);
 
     // 1. Idle session TTL eviction
     const initResp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
     });
     expect(initResp.status).toBe(200);
@@ -371,7 +383,7 @@ describe('@flowcyto/mcp-server stress regressions', () => {
     await new Promise((r) => setTimeout(r, 220));
     const expiredResp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid! },
+      headers: { ...authHeaders, 'Mcp-Session-Id': sid! },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
     });
     expect(expiredResp.status).toBe(404);
@@ -379,7 +391,7 @@ describe('@flowcyto/mcp-server stress regressions', () => {
     // 2. Sessionless requests (omitting Mcp-Session-Id) do NOT leak state across calls
     const addGateResp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,
@@ -405,7 +417,7 @@ describe('@flowcyto/mcp-server stress regressions', () => {
 
     const summaryResp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 4,
