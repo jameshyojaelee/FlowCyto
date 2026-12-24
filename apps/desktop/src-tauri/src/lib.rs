@@ -78,9 +78,9 @@ pub fn validate_sigcurve_handoff_payload(
     let parsed: serde_json::Value =
         serde_json::from_str(payload_json).map_err(|e| format!("invalid SigCurve handoff JSON: {e}"))?;
     let protocol = parsed.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-    if protocol != "sigcurve-handoff-v1" {
+    if protocol != "sigcurve-handoff-v1" && protocol != "osi-handoff-v2" {
         return Err(format!(
-            "unsupported SigCurve handoff protocol '{protocol}' (expected 'sigcurve-handoff-v1')"
+            "unsupported SigCurve handoff protocol '{protocol}' (expected 'osi-handoff-v2' or 'sigcurve-handoff-v1')"
         ));
     }
     let handoff_id = parsed

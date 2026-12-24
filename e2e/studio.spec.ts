@@ -1114,12 +1114,14 @@ test('Send to SigCurve live BroadcastChannel sync and URL-hash raw-deflate hando
   const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
   const inflated = JSON.parse(inflateRawSync(Buffer.from(padded, 'base64')).toString('utf8')) as {
     protocol: string;
+    legacyProtocol?: string;
     sourceApp: string;
     handoffId: string;
     tables: Array<{ id: string; rowTitles: string[]; columns: Array<{ name: string; values: unknown[] }> }>;
     pzfxXml?: string;
   };
-  expect(inflated.protocol).toBe('sigcurve-handoff-v1');
+  expect(inflated.protocol).toBe('osi-handoff-v2');
+  expect(inflated.legacyProtocol).toBe('sigcurve-handoff-v1');
   expect(inflated.sourceApp).toBe('FlowCyto');
   expect(inflated.pzfxXml).toBeUndefined();
   expect(inflated.tables.map((t) => t.id)).toEqual(['fc-pct-parent', 'fc-mfi']);

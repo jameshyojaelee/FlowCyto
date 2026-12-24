@@ -936,7 +936,7 @@ describe('Gating, Bio-Modality, Assay, Agentic, Tools & Export Stress Regression
       expect(JSON.stringify(compTable)).toContain('3.32e-3');
     });
 
-    it('emits CreatedByVersion="0.1.13" in Prism .pzfx exports', () => {
+    it('emits CreatedByVersion="0.1.14" in Prism .pzfx exports', () => {
       const pzfx = exportPrismPzfx([
         {
           groupName: 'Control',
@@ -960,7 +960,7 @@ describe('Gating, Bio-Modality, Assay, Agentic, Tools & Export Stress Regression
           ],
         },
       ]);
-      expect(pzfx).toContain('CreatedByVersion="0.1.13"');
+      expect(pzfx).toContain('CreatedByVersion="0.1.14"');
       expect(pzfx).not.toContain('CreatedByVersion="0.1.0"');
 
       const pzfxTables = exportPrismTablesPzfx([
@@ -971,7 +971,7 @@ describe('Gating, Bio-Modality, Assay, Agentic, Tools & Export Stress Regression
           columns: [{ title: 'Control', values: [50] }],
         },
       ]);
-      expect(pzfxTables).toContain('CreatedByVersion="0.1.13"');
+      expect(pzfxTables).toContain('CreatedByVersion="0.1.14"');
       expect(pzfxTables).not.toContain('CreatedByVersion="0.1.0"');
     });
   });
