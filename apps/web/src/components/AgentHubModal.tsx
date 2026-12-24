@@ -43,10 +43,76 @@ type LocalAiCliInfo = {
 type LocalCliPromptResult = {
   ok: boolean;
   cliId: string;
+  model?: string | null;
   stdout: string;
   stderr: string;
   exitCode?: number | null;
 };
+
+type CliModelOption = {
+  id: string;
+  label: string;
+};
+
+const CUSTOM_MODEL_SENTINEL = '__custom__';
+const CLI_MODEL_STORAGE_KEY = 'flowcyto:local-cli-models';
+
+const LOCAL_CLI_MODEL_OPTIONS: Record<string, readonly CliModelOption[]> = {
+  claude: [
+    { id: '', label: 'CLI default' },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (science-friendly)' },
+    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (science-friendly)' },
+    { id: 'claude-sonnet-5-0', label: 'Claude Sonnet 5.0' },
+    { id: 'claude-opus-5-0', label: 'Claude Opus 5.0' },
+    { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
+    { id: 'claude-opus-4-5', label: 'Claude Opus 4.5' },
+    { id: 'claude-sonnet-4-0', label: 'Claude Sonnet 4.0' },
+    { id: 'claude-opus-4-0', label: 'Claude Opus 4.0' },
+    { id: 'sonnet', label: 'Sonnet (latest CLI alias)' },
+    { id: 'opus', label: 'Opus (latest CLI alias)' },
+    { id: 'haiku', label: 'Haiku (fast)' },
+  ],
+  codex: [
+    { id: '', label: 'CLI default' },
+    { id: 'gpt-5.4', label: 'GPT-5.4' },
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+    { id: 'gpt-5.2', label: 'GPT-5.2' },
+    { id: 'o3', label: 'o3' },
+    { id: 'o4-mini', label: 'o4-mini' },
+  ],
+  gemini: [
+    { id: '', label: 'CLI default' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro Preview' },
+  ],
+};
+
+function loadSavedCliModels(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(CLI_MODEL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.fromEntries(
+        Object.entries(parsed as Record<string, unknown>).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        ),
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function saveCliModels(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(CLI_MODEL_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const AI_APPS = [
   { id: 'claude-desktop', label: 'Claude Desktop', hint: 'Claude Pro / Max', cliCheck: null },
@@ -82,12 +148,28 @@ export function AgentHubModal({ close }: { close: () => void }) {
   // Desktop direct in-app Local CLI chat state
   const [localClis, setLocalClis] = useState<LocalAiCliInfo[]>([]);
   const [selectedCli, setSelectedCli] = useState<string>('claude');
+  const [cliModels, setCliModels] = useState<Record<string, string>>(() => loadSavedCliModels());
+  const [customModelOpen, setCustomModelOpen] = useState<Record<string, boolean>>({});
   const [strictOffline, setStrictOffline] = useState<boolean>(false);
   const [cliPrompt, setCliPrompt] = useState<string>('');
   const [includeContext, setIncludeContext] = useState<boolean>(true);
   const [cliRunning, setCliRunning] = useState<boolean>(false);
   const [cliReply, setCliReply] = useState<string>('');
+  const [cliReplyModel, setCliReplyModel] = useState<string | null>(null);
   const [cliError, setCliError] = useState<string>('');
+
+  const activeModelPresets = LOCAL_CLI_MODEL_OPTIONS[selectedCli] ?? [{ id: '', label: 'CLI default' }];
+  const currentCliModel = cliModels[selectedCli] ?? '';
+  const isPresetModel = activeModelPresets.some((opt) => opt.id === currentCliModel);
+  const usingCustomModel = Boolean(customModelOpen[selectedCli]) || (currentCliModel !== '' && !isPresetModel);
+
+  function updateCliModel(cliId: string, nextModel: string) {
+    setCliModels((prev) => {
+      const next = { ...prev, [cliId]: nextModel };
+      saveCliModels(next);
+      return next;
+    });
+  }
 
   async function refreshAgentStatuses() {
     try {
@@ -139,22 +221,29 @@ export function AgentHubModal({ close }: { close: () => void }) {
     if (!trimmed || cliRunning) return;
     setCliError('');
     setCliReply('');
+    setCliReplyModel(null);
     setCliRunning(true);
     try {
       const fullPrompt = includeContext
         ? `${trimmed}\n\nCurrent FlowCyto sample context (metadata & counts only, no raw FCS uploaded):\n\`\`\`json\n${JSON.stringify(buildContextSnapshot(), null, 2)}\n\`\`\``
         : trimmed;
+      const chosenModel = currentCliModel.trim();
       const res = await invoke<LocalCliPromptResult>('run_local_cli_prompt', {
         cliId: selectedCli,
         prompt: fullPrompt,
+        ...(chosenModel ? { model: chosenModel } : {}),
       });
       if (!res) {
         setCliError('Local CLI returned no response.');
       } else if (!res.ok) {
         setCliError(res.stderr?.trim() || `CLI exited with code ${res.exitCode ?? 'unknown'}.`);
-        if (res.stdout?.trim()) setCliReply(res.stdout.trim());
+        if (res.stdout?.trim()) {
+          setCliReply(res.stdout.trim());
+          setCliReplyModel(res.model ?? (chosenModel || null));
+        }
       } else {
         setCliReply(res.stdout?.trim() || '(Empty response)');
+        setCliReplyModel(res.model ?? (chosenModel || null));
       }
     } catch (e) {
       setCliError(e instanceof Error ? e.message : String(e));
@@ -386,7 +475,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
           <div className="aiHowItem">
             <strong>1. Chat in Claude Desktop / Cursor / Gemini (MCP)</strong>
             <span className="smallText">
-              Open your linked AI app side-by-side and type prompts there — it calls FlowCyto&apos;s 26 local MCP
+              Open your linked AI app side-by-side and type prompts there — it calls FlowCyto&apos;s 29 local MCP
               tools and updates plots &amp; gates live here (<code>⌘Z</code> to undo).
             </span>
           </div>
@@ -458,6 +547,55 @@ export function AgentHubModal({ close }: { close: () => void }) {
           ) : (
             availableLocalClis.length > 0 && (
               <>
+                <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+                  <label className="smallText row" style={{ gap: 6, alignItems: 'center' }}>
+                    <span>Model</span>
+                    <select
+                      data-testid="local-cli-model-select"
+                      aria-label="Select AI model"
+                      value={usingCustomModel ? CUSTOM_MODEL_SENTINEL : currentCliModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === CUSTOM_MODEL_SENTINEL) {
+                          setCustomModelOpen((prev) => ({ ...prev, [selectedCli]: true }));
+                        } else {
+                          setCustomModelOpen((prev) => ({ ...prev, [selectedCli]: false }));
+                          updateCliModel(selectedCli, val);
+                        }
+                      }}
+                    >
+                      {activeModelPresets.map((opt) => (
+                        <option key={opt.id || 'default'} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
+                    </select>
+                  </label>
+                  {usingCustomModel && (
+                    <input
+                      type="text"
+                      data-testid="local-cli-custom-model-input"
+                      aria-label="Custom model ID"
+                      placeholder={
+                        selectedCli === 'claude'
+                          ? 'e.g. claude-sonnet-5-5 or claude-opus-4-5'
+                          : selectedCli === 'codex'
+                            ? 'e.g. gpt-5.4'
+                            : 'e.g. gemini-2.5-pro'
+                      }
+                      value={currentCliModel}
+                      onChange={(e) => updateCliModel(selectedCli, e.target.value)}
+                      style={{ minWidth: 220, flex: '1 1 220px' }}
+                    />
+                  )}
+                </div>
+                {selectedCli === 'claude' && (
+                  <span className="smallText muted" data-testid="claude-model-tip">
+                    Tip: Pin an earlier Claude series (e.g. 5.5, 5.0, 4.5, or a custom snapshot ID) if newer default
+                    models trigger over-cautious bio/science warnings on cytometry prompts.
+                  </span>
+                )}
                 <textarea
                   className="aiCliInput"
                   rows={2}
@@ -499,7 +637,10 @@ export function AgentHubModal({ close }: { close: () => void }) {
                 {cliReply && (
                   <div className="diagBox" data-testid="local-cli-reply">
                     <div className="row spread">
-                      <strong>{activeCliInfo?.label ?? selectedCli} response</strong>
+                      <strong>
+                        {activeCliInfo?.label ?? selectedCli}
+                        {cliReplyModel ? ` (${cliReplyModel})` : ''} response
+                      </strong>
                       <button
                         type="button"
                         className="flat"
