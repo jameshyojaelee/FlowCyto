@@ -2,6 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import type * as c from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
 import { invoke, isOsiMobileHost } from '../store/desktop';
+import {
+  CUSTOM_MODEL_SENTINEL,
+  getCliModelPresets,
+  isClaude56OrRollingSelection,
+  loadSavedCliModels,
+  resolveCliModelSelection,
+  resolveEffectiveCliModel,
+  saveCliModels,
+} from '../store/localCliModels';
 import { popout } from '../store/windowManager';
 import { useStudio } from '../store/workspaceStore';
 import { run } from '../store/compute';
@@ -49,71 +58,6 @@ type LocalCliPromptResult = {
   exitCode?: number | null;
 };
 
-type CliModelOption = {
-  id: string;
-  label: string;
-};
-
-const CUSTOM_MODEL_SENTINEL = '__custom__';
-const CLI_MODEL_STORAGE_KEY = 'flowcyto:local-cli-models';
-
-const LOCAL_CLI_MODEL_OPTIONS: Record<string, readonly CliModelOption[]> = {
-  claude: [
-    { id: '', label: 'CLI default' },
-    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (science-friendly)' },
-    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (science-friendly)' },
-    { id: 'claude-sonnet-5-0', label: 'Claude Sonnet 5.0' },
-    { id: 'claude-opus-5-0', label: 'Claude Opus 5.0' },
-    { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-    { id: 'claude-opus-4-5', label: 'Claude Opus 4.5' },
-    { id: 'claude-sonnet-4-0', label: 'Claude Sonnet 4.0' },
-    { id: 'claude-opus-4-0', label: 'Claude Opus 4.0' },
-    { id: 'sonnet', label: 'Sonnet (latest CLI alias)' },
-    { id: 'opus', label: 'Opus (latest CLI alias)' },
-    { id: 'haiku', label: 'Haiku (fast)' },
-  ],
-  codex: [
-    { id: '', label: 'CLI default' },
-    { id: 'gpt-5.4', label: 'GPT-5.4' },
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
-    { id: 'gpt-5.2', label: 'GPT-5.2' },
-    { id: 'o3', label: 'o3' },
-    { id: 'o4-mini', label: 'o4-mini' },
-  ],
-  gemini: [
-    { id: '', label: 'CLI default' },
-    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-    { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro Preview' },
-  ],
-};
-
-function loadSavedCliModels(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(CLI_MODEL_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return Object.fromEntries(
-        Object.entries(parsed as Record<string, unknown>).filter(
-          (entry): entry is [string, string] => typeof entry[1] === 'string',
-        ),
-      );
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return {};
-}
-
-function saveCliModels(map: Record<string, string>): void {
-  try {
-    localStorage.setItem(CLI_MODEL_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
 const AI_APPS = [
   { id: 'claude-desktop', label: 'Claude Desktop', hint: 'Claude Pro / Max', cliCheck: null },
   { id: 'claude-code', label: 'Claude Code', hint: 'Terminal & IDE', cliCheck: 'claude mcp list' },
@@ -158,10 +102,11 @@ export function AgentHubModal({ close }: { close: () => void }) {
   const [cliReplyModel, setCliReplyModel] = useState<string | null>(null);
   const [cliError, setCliError] = useState<string>('');
 
-  const activeModelPresets = LOCAL_CLI_MODEL_OPTIONS[selectedCli] ?? [{ id: '', label: 'CLI default' }];
-  const currentCliModel = cliModels[selectedCli] ?? '';
+  const activeModelPresets = getCliModelPresets(selectedCli);
+  const currentCliModel = resolveCliModelSelection(selectedCli, cliModels);
   const isPresetModel = activeModelPresets.some((opt) => opt.id === currentCliModel);
   const usingCustomModel = Boolean(customModelOpen[selectedCli]) || (currentCliModel !== '' && !isPresetModel);
+  const showClaude56Hint = isClaude56OrRollingSelection(selectedCli, currentCliModel);
 
   function updateCliModel(cliId: string, nextModel: string) {
     setCliModels((prev) => {
@@ -227,7 +172,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
       const fullPrompt = includeContext
         ? `${trimmed}\n\nCurrent FlowCyto sample context (metadata & counts only, no raw FCS uploaded):\n\`\`\`json\n${JSON.stringify(buildContextSnapshot(), null, 2)}\n\`\`\``
         : trimmed;
-      const chosenModel = currentCliModel.trim();
+      const chosenModel = resolveEffectiveCliModel(currentCliModel);
       const res = await invoke<LocalCliPromptResult>('run_local_cli_prompt', {
         cliId: selectedCli,
         prompt: fullPrompt,
@@ -579,10 +524,10 @@ export function AgentHubModal({ close }: { close: () => void }) {
                       aria-label="Custom model ID"
                       placeholder={
                         selectedCli === 'claude'
-                          ? 'e.g. claude-sonnet-5-5 or claude-opus-4-5'
+                          ? 'e.g. claude-opus-5-5[1m] or claude-mythos-5-2[1m]'
                           : selectedCli === 'codex'
-                            ? 'e.g. gpt-5.4'
-                            : 'e.g. gemini-2.5-pro'
+                            ? 'e.g. gpt-6.3-astra'
+                            : 'e.g. gemini-4-neon'
                       }
                       value={currentCliModel}
                       onChange={(e) => updateCliModel(selectedCli, e.target.value)}
@@ -590,11 +535,52 @@ export function AgentHubModal({ close }: { close: () => void }) {
                     />
                   )}
                 </div>
-                {selectedCli === 'claude' && (
-                  <span className="smallText muted" data-testid="claude-model-tip">
-                    Tip: Pin an earlier Claude series (e.g. 5.5, 5.0, 4.5, or a custom snapshot ID) if newer default
-                    models trigger over-cautious bio/science warnings on cytometry prompts.
-                  </span>
+                {showClaude56Hint && (
+                  <div
+                    className="infoBanner"
+                    role="note"
+                    data-testid="claude-56-hint"
+                    style={{
+                      padding: '7px 9px',
+                      fontSize: 11.5,
+                      lineHeight: 1.4,
+                      color: 'var(--mute)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <span>
+                      Note: Claude 5.6 (and latest aliases) can trigger extra bio/science warnings on routine cytometry
+                      prompts.
+                    </span>
+                    <div className="row wrap" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="flat"
+                        data-testid="claude-switch-sonnet-5-5"
+                        style={{ fontSize: 11, padding: '2px 8px' }}
+                        onClick={() => {
+                          setCustomModelOpen((prev) => ({ ...prev, claude: false }));
+                          updateCliModel('claude', 'claude-sonnet-5-5');
+                        }}
+                      >
+                        Use Sonnet 5.5
+                      </button>
+                      <button
+                        type="button"
+                        className="flat"
+                        data-testid="claude-switch-opus-5-5"
+                        style={{ fontSize: 11, padding: '2px 8px' }}
+                        onClick={() => {
+                          setCustomModelOpen((prev) => ({ ...prev, claude: false }));
+                          updateCliModel('claude', 'claude-opus-5-5');
+                        }}
+                      >
+                        Use Opus 5.5
+                      </button>
+                    </div>
+                  </div>
                 )}
                 <textarea
                   className="aiCliInput"

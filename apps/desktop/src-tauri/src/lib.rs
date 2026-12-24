@@ -1180,14 +1180,18 @@ pub fn validate_local_cli_model(raw: Option<&str>) -> Result<Option<String>, Str
             "Model identifier exceeds maximum length of {MAX_LOCAL_CLI_MODEL_LEN} characters."
         ));
     }
-    if trimmed.starts_with('-') {
-        return Err("Model identifier must not start with '-'.".to_string());
+    if !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(
+            "Model identifier must start with an ASCII letter or digit (leading '-' or punctuation is not allowed)."
+                .to_string(),
+        );
     }
     if !trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@')
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@' | b'[' | b']')
     }) {
         return Err(
-            "Model identifier contains invalid characters (allowed: A-Z, a-z, 0-9, -, _, ., :, /, @)."
+            "Model identifier contains invalid characters (allowed: A-Z, a-z, 0-9, -, _, ., :, /, @, [, ])."
                 .to_string(),
         );
     }
@@ -3049,37 +3053,64 @@ mod tests {
             )
         );
         assert_eq!(
-            validate_local_cli_request(&state, "codex", "Summarize gates", Some("gpt-5.4")).unwrap(),
+            validate_local_cli_request(
+                &state,
+                "claude",
+                "Summarize gates",
+                Some("claude-mythos-5-2[1m]")
+            )
+            .unwrap(),
+            (
+                "claude",
+                vec![
+                    "-p".to_string(),
+                    "--output-format".to_string(),
+                    "text".to_string(),
+                    "--model".to_string(),
+                    "claude-mythos-5-2[1m]".to_string(),
+                ],
+                Some("claude-mythos-5-2[1m]".to_string())
+            )
+        );
+        assert_eq!(
+            validate_local_cli_request(&state, "codex", "Summarize gates", Some("gpt-6.3-astra"))
+                .unwrap(),
             (
                 "codex",
                 vec![
                     "exec".to_string(),
                     "--model".to_string(),
-                    "gpt-5.4".to_string(),
+                    "gpt-6.3-astra".to_string(),
                     "-".to_string(),
                 ],
-                Some("gpt-5.4".to_string())
+                Some("gpt-6.3-astra".to_string())
             )
         );
         assert_eq!(
-            validate_local_cli_request(&state, "gemini", "Summarize gates", Some("gemini-2.5-pro"))
+            validate_local_cli_request(&state, "gemini", "Summarize gates", Some("gemini-4-neon"))
                 .unwrap(),
             (
                 "gemini",
                 vec![
                     "--model".to_string(),
-                    "gemini-2.5-pro".to_string(),
+                    "gemini-4-neon".to_string(),
                     "-p".to_string(),
                     String::new(),
                 ],
-                Some("gemini-2.5-pro".to_string())
+                Some("gemini-4-neon".to_string())
             )
         );
 
-        // Model flag injection and invalid characters rejected
+        // Model flag injection, non-alphanumeric leading chars, and shell metacharacters rejected
         assert!(validate_local_cli_request(&state, "claude", "Hi", Some("--dangerously-skip-permissions")).is_err());
         assert!(validate_local_cli_request(&state, "claude", "Hi", Some("-p")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some(" --model=evil")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some("[1m]")).is_err());
         assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude; rm -rf /")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude$(whoami)")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude`id`")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude|cat")).is_err());
+        assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude&id")).is_err());
         assert!(validate_local_cli_request(&state, "claude", "Hi", Some("claude\n--evil")).is_err());
         let overlong_model = "a".repeat(MAX_LOCAL_CLI_MODEL_LEN + 1);
         assert!(validate_local_cli_request(&state, "claude", "Hi", Some(&overlong_model)).is_err());
@@ -3111,5 +3142,58 @@ mod tests {
         let detected = detect_local_ai_clis_list();
         let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["claude", "codex", "gemini"]);
+    }
+
+    #[test]
+    fn validate_local_cli_model_allows_bracket_tags_and_blocks_injection() {
+        for valid in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2[1m]",
+            "claude-opus-5-5[1m]",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "sonnet",
+            "opus",
+            "haiku",
+            "gpt-6.3-astra",
+            "gpt-5.4-mini",
+            "gemini-4-neon",
+            "gemini-3.1-pro-preview",
+            "  claude-mythos-5-2[1m]  ",
+        ] {
+            let parsed = validate_local_cli_model(Some(valid)).unwrap();
+            assert_eq!(parsed.as_deref(), Some(valid.trim()));
+        }
+
+        assert_eq!(validate_local_cli_model(None).unwrap(), None);
+        assert_eq!(validate_local_cli_model(Some("")).unwrap(), None);
+        assert_eq!(validate_local_cli_model(Some("   ")).unwrap(), None);
+
+        for invalid in [
+            "-p",
+            "--dangerously-skip-permissions",
+            " --model=foo",
+            "[1m]",
+            "/bin/sh",
+            "../evil",
+            "claude;id",
+            "claude && whoami",
+            "claude|cat",
+            "claude$(id)",
+            "claude`id`",
+            "claude'quoted'",
+            "claude\"quoted\"",
+            "claude\n--evil",
+        ] {
+            assert!(
+                validate_local_cli_model(Some(invalid)).is_err(),
+                "expected invalid model to be rejected: {invalid}"
+            );
+        }
     }
 }
