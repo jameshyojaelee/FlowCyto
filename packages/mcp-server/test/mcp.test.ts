@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseFcs } from '@flowcyto/cyto-core';
 import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -1194,5 +1195,63 @@ describe('@flowcyto/mcp-server', () => {
     expect(fs.existsSync(path.join(tmp, plotPngQc.result.structuredContent.outPath))).toBe(true);
     const gateRow = statsQc.result.structuredContent.stats.find((r: any) => r.gateId === 'g_prov');
     expect(plotPngQc.result.structuredContent.maskDigest).toBe(gateRow.maskDigest);
+
+    // MCP convert(to="fcs31") supports pre-gated + QC-filtered + compensated/raw FCS 3.1 export
+    demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 25,
+      method: 'tools/call',
+      params: {
+        name: 'compensate',
+        arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', useEmbeddedSpillover: true },
+      },
+    });
+    const convGated: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 26,
+      method: 'tools/call',
+      params: {
+        name: 'convert',
+        arguments: {
+          sampleId: 'PBMC_Healthy_Donor1.fcs',
+          to: 'fcs31',
+          gateId: 'g_prov',
+          excludeQc: true,
+          outPath: 'exports/gated_comp.fcs',
+        },
+      },
+    });
+    expect(convGated.result.isError).toBe(false);
+    expect(convGated.result.structuredContent.eventCount).toBe(gateRow.count);
+    expect(convGated.result.structuredContent.compensated).toBe(true);
+    expect(convGated.result.structuredContent.maskDigest).toBe(gateRow.maskDigest);
+    const mcpParsedComp = parseFcs(fs.readFileSync(path.join(tmp, 'exports/gated_comp.fcs')));
+    expect(mcpParsedComp.eventCount).toBe(gateRow.count);
+    expect(mcpParsedComp.spillover).toBeUndefined();
+    expect(mcpParsedComp.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+    expect(mcpParsedComp.keywords.FLOWCYTO_GATE).toBe('Cells');
+
+    const convRaw: any = demoEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 27,
+      method: 'tools/call',
+      params: {
+        name: 'convert',
+        arguments: {
+          sampleId: 'PBMC_Healthy_Donor1.fcs',
+          to: 'fcs31',
+          gateId: 'g_prov',
+          excludeQc: true,
+          raw: true,
+          outPath: 'exports/gated_raw.fcs',
+        },
+      },
+    });
+    expect(convRaw.result.isError).toBe(false);
+    expect(convRaw.result.structuredContent.eventCount).toBe(gateRow.count);
+    expect(convRaw.result.structuredContent.compensated).toBe(false);
+    const mcpParsedRaw = parseFcs(fs.readFileSync(path.join(tmp, 'exports/gated_raw.fcs')));
+    expect(mcpParsedRaw.eventCount).toBe(gateRow.count);
+    expect(mcpParsedRaw.spillover).toBeDefined();
   });
 });

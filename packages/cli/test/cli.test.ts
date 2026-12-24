@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseFcs } from '@flowcyto/cyto-core';
 import {
   generateCellCycleAndProliferationFixture,
   generateMultiplexBeadFixture,
@@ -619,5 +620,92 @@ describe('@flowcyto/cli E2E', () => {
     const plotQcJson = JSON.parse(plotQcRes.stdout);
     expect(plotQcJson.excludeQc).toBe(true);
     expect(plotQcJson.maskDigest).toBe(firstGate.maskDigest);
+
+    // Pre-gated + compensated FCS 3.1 export (single-file, --raw, and batch directory)
+    const gatedCompPath = path.join(tmp, 'gated_comp.fcs');
+    const convCompRes = runFlowCyto([
+      'convert',
+      healthyPath,
+      '--to',
+      'fcs31',
+      '--workspace',
+      wsPath,
+      '--gate',
+      firstGate.gateId,
+      '--exclude-qc',
+      '--out',
+      gatedCompPath,
+      '--json',
+    ]);
+    expect(convCompRes.status).toBe(0);
+    const convCompJson = JSON.parse(convCompRes.stdout);
+    expect(convCompJson.eventCount).toBe(firstGate.count);
+    expect(convCompJson.gateId).toBe(firstGate.gateId);
+    expect(convCompJson.excludeQc).toBe(true);
+    expect(convCompJson.compensated).toBe(true);
+    expect(convCompJson.maskDigest).toBe(firstGate.maskDigest);
+
+    const parsedComp = parseFcs(fs.readFileSync(gatedCompPath));
+    expect(parsedComp.version).toBe('FCS3.1');
+    expect(parsedComp.dataType).toBe('F');
+    expect(parsedComp.eventCount).toBe(firstGate.count);
+    expect(parsedComp.spillover).toBeUndefined();
+    expect(parsedComp.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+    expect(parsedComp.keywords.FLOWCYTO_GATE_ID).toBe(firstGate.gateId);
+    expect(parsedComp.keywords.FLOWCYTO_QC_FILTERED).toBe('true');
+
+    // --raw preserves raw detector values & embedded $SPILLOVER while keeping exact gated mask
+    const gatedRawPath = path.join(tmp, 'gated_raw.fcs');
+    const convRawRes = runFlowCyto([
+      'convert',
+      healthyPath,
+      '--to',
+      'fcs31',
+      '--workspace',
+      wsPath,
+      '--gate',
+      firstGate.gateId,
+      '--exclude-qc',
+      '--raw',
+      '--out',
+      gatedRawPath,
+      '--json',
+    ]);
+    expect(convRawRes.status).toBe(0);
+    const convRawJson = JSON.parse(convRawRes.stdout);
+    expect(convRawJson.eventCount).toBe(firstGate.count);
+    expect(convRawJson.compensated).toBe(false);
+    expect(convRawJson.maskDigest).toBe(firstGate.maskDigest);
+    const parsedRaw = parseFcs(fs.readFileSync(gatedRawPath));
+    expect(parsedRaw.eventCount).toBe(firstGate.count);
+    expect(parsedRaw.spillover).toBeDefined();
+
+    // Batch export across multiple FCS files into an output directory
+    const batchDir = path.join(tmp, 'batch_gated_fcs');
+    const batchRes = runFlowCyto([
+      'convert',
+      healthyPath,
+      stimPath,
+      '--to',
+      'fcs31',
+      '--workspace',
+      wsPath,
+      '--gate',
+      firstGate.gateId,
+      '--exclude-qc',
+      '--out',
+      batchDir,
+      '--json',
+    ]);
+    expect(batchRes.status).toBe(0);
+    const batchJson = JSON.parse(batchRes.stdout);
+    expect(batchJson.count).toBe(2);
+    for (const entry of batchJson.samples) {
+      expect(fs.existsSync(entry.outputFile)).toBe(true);
+      const parsed = parseFcs(fs.readFileSync(entry.outputFile));
+      expect(parsed.eventCount).toBe(entry.eventCount);
+      expect(parsed.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+      expect(parsed.keywords.FLOWCYTO_GATE_ID).toBe(firstGate.gateId);
+    }
   });
 });

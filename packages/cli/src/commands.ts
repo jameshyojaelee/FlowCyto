@@ -55,6 +55,7 @@ import {
   runTimeSeriesQc,
   runUmap,
   serializeWorkspaceJson,
+  subsetDataset,
   unmixSpectral,
   validateNotionId,
   verifyGatingReproducibility,
@@ -3123,7 +3124,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const to = strFlag(flags, 'to');
       if (positionals.length === 0 || !to) {
         throw new CliError(
-          'Usage: flowcyto convert <input.fcs> --to fcs31|csv|anndata|r-script|wsp|gatingml|acs [--out <path>]',
+          'Usage: flowcyto convert <input.fcs...> --to fcs31|csv|anndata|r-script|wsp|gatingml|acs [--workspace <ws>] [--gate <id>] [--exclude-qc] [--raw] [--out <path_or_dir>]',
           EXIT_USAGE,
         );
       }
@@ -3132,8 +3133,49 @@ export async function runCli(argv: string[]): Promise<number> {
       );
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
+      const excludeQc = Boolean(flags['exclude-qc']);
+      const gateId = strFlag(flags, 'gate');
+      const gateNode = gateId ? ws.gates.find((g) => g.id === gateId) : undefined;
+      if (gateId && !gateNode) {
+        const available = ws.gates.map((g) => g.id).join(', ');
+        throw new CliError(
+          `Gate "${gateId}" not found in workspace${available ? ` (available: ${available})` : ' (no gates loaded; pass --workspace <file>)'}`,
+          EXIT_USAGE,
+        );
+      }
       const outPath = strFlag(flags, 'out');
       const maxEvents = numFlag(flags, 'max-events');
+
+      const prepareExportDataset = (fp: string, sampleKey: string) => {
+        const rawDs = loadDatasetFile(fp);
+        const prep = prepareDatasetForEvaluation(rawDs, ws, {
+          rawFlag: false,
+          hasExplicitWorkspace: hasExistingWs,
+          sampleKey,
+        });
+        const evalDs = prep.dataset;
+        const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+        const mask = resolveGateMaskOrThrow(evalDs, ws, gateId, rootMask);
+        const maskDigest = computeMaskDigest(mask, evalDs.eventCount);
+        const baseDs = rawFlag ? rawDs : evalDs;
+        const needsSubset = Boolean(mask || maxEvents !== undefined || gateId || excludeQc);
+        const exportDs = needsSubset
+          ? subsetDataset(baseDs, mask, {
+              gateName: gateNode?.name,
+              gateId,
+              qcExcluded: excludeQc,
+              maxEvents,
+            })
+          : baseDs;
+        return {
+          rawDs,
+          evalDs,
+          exportDs,
+          maskDigest,
+          compensated: !rawFlag && prep.compensated,
+          unmixed: !rawFlag && prep.unmixed,
+        };
+      };
 
       if (to === 'acs') {
         const acsFiles: Record<string, Uint8Array> = {};
@@ -3153,16 +3195,16 @@ export async function runCli(argv: string[]): Promise<number> {
         } else {
           const disambiguated = disambiguateSampleFiles(positionals);
           const usedAcsNames = new Set<string>();
-          for (const { fp, safeStem } of disambiguated) {
-            const entryDs = loadDatasetFile(fp);
+          for (const { fp, key, safeStem } of disambiguated) {
+            const { exportDs } = prepareExportDataset(fp, key);
             let fcsEntryName = sanitizeAcsFcsName(
-              positionals.length > 1 ? `${safeStem}.fcs` : entryDs.sampleName,
+              positionals.length > 1 ? `${safeStem}.fcs` : exportDs.sampleName,
             );
             if (usedAcsNames.has(fcsEntryName)) {
               fcsEntryName = sanitizeAcsFcsName(`${safeStem}.fcs`);
             }
             usedAcsNames.add(fcsEntryName);
-            acsFiles[fcsEntryName] = writeFcs(entryDs, { version: 'FCS3.1' });
+            acsFiles[fcsEntryName] = writeFcs(exportDs, { version: 'FCS3.1' });
           }
           acsFiles['gating.xml'] = new TextEncoder().encode(writeGatingMl(ws.gates, ws.transforms));
           acsFiles['workspace.flowcyto.json'] = new TextEncoder().encode(serializeWorkspaceJson(ws));
@@ -3173,27 +3215,113 @@ export async function runCli(argv: string[]): Promise<number> {
         return EXIT_OK;
       }
 
-      const rawDs = loadDatasetFile(positionals[0]);
-      const ds = rawDs;
-      const evalDs = maybeCompensateDataset(rawDs, ws, rawFlag, {
-        hasExplicitWorkspace: hasExistingWs,
-        sampleKey: path.basename(positionals[0]),
-      });
-
       if (to === 'fcs31') {
-        const bytes = writeFcs(ds, { version: 'FCS3.1' });
+        const files = positionals.flatMap((t) => listFcsFiles(t, { recursive: !flags['no-recursive'] }));
+        if (files.length === 0) {
+          throw new CliError('No FCS/LMD files found for convert --to fcs31', EXIT_USAGE);
+        }
+        if (files.length > 1) {
+          if (!outPath) {
+            throw new CliError(
+              'Batch FCS export across multiple files requires --out <output_dir>',
+              EXIT_USAGE,
+            );
+          }
+          const outDir = path.resolve(outPath);
+          const disambiguated = disambiguateSampleFiles(files);
+          const inputSet = new Set(disambiguated.map((d) => path.resolve(d.fp)));
+          const gateSlug = gateNode
+            ? `_${gateNode.name.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || gateId}`
+            : '';
+          const modeSlug = rawFlag ? '_raw' : '_comp';
+          const exported: Array<Record<string, unknown>> = [];
+          for (const { fp, key, safeStem } of disambiguated) {
+            const prep = prepareExportDataset(fp, key);
+            const dest = path.join(outDir, `${safeStem}${gateSlug}${modeSlug}.fcs`);
+            if (inputSet.has(path.resolve(dest))) {
+              throw new CliError(`Refusing to overwrite input file: ${dest}`, EXIT_USAGE);
+            }
+            const bytes = writeFcs(prep.exportDs, { version: 'FCS3.1' });
+            writeCliOutputFile(dest, bytes);
+            exported.push({
+              sampleName: prep.rawDs.sampleName,
+              outputFile: dest,
+              eventCount: prep.exportDs.eventCount,
+              parentEventCount: prep.rawDs.eventCount,
+              gateId: gateId ?? null,
+              gateName: gateNode?.name ?? null,
+              excludeQc,
+              compensated: prep.compensated,
+              unmixed: prep.unmixed,
+              maskDigest: prep.maskDigest,
+              byteLength: bytes.length,
+            });
+          }
+          emitOutput(
+            parsed,
+            {
+              to,
+              outputDir: outDir,
+              count: exported.length,
+              gateId: gateId ?? null,
+              gateName: gateNode?.name ?? null,
+              excludeQc,
+              samples: exported,
+            },
+            `Exported ${exported.length} FCS 3.1 file(s) to ${outDir}`,
+          );
+          return EXIT_OK;
+        }
+
+        const prep = prepareExportDataset(files[0], path.basename(files[0]));
+        const bytes = writeFcs(prep.exportDs, { version: 'FCS3.1' });
         if (outPath) writeCliOutputFile(outPath, bytes);
-        emitOutput(parsed, { to, byteLength: bytes.length, outputFile: outPath ?? null }, `Wrote FCS 3.1 (${bytes.length} bytes)`);
+        emitOutput(
+          parsed,
+          {
+            to,
+            eventCount: prep.exportDs.eventCount,
+            parentEventCount: prep.rawDs.eventCount,
+            gateId: gateId ?? null,
+            gateName: gateNode?.name ?? null,
+            excludeQc,
+            compensated: prep.compensated,
+            unmixed: prep.unmixed,
+            maskDigest: prep.maskDigest,
+            byteLength: bytes.length,
+            outputFile: outPath ?? null,
+          },
+          `Wrote FCS 3.1 (${prep.exportDs.eventCount}/${prep.rawDs.eventCount} events, ${bytes.length} bytes)${outPath ? ` -> ${outPath}` : ''}`,
+        );
         return EXIT_OK;
       }
+
+      const prep = prepareExportDataset(positionals[0], path.basename(positionals[0]));
+      const ds = prep.rawDs;
+      const evalDs = prep.exportDs;
+
       if (to === 'csv') {
-        const csv = exportEventsCsv(evalDs, null, maxEvents);
+        const csv = exportEventsCsv(evalDs);
         if (outPath) writeCliOutputFile(outPath, csv);
-        emitOutput(parsed, { to, byteLength: csv.length, outputFile: outPath ?? null }, outPath ? `Wrote CSV to ${outPath}` : csv);
+        emitOutput(
+          parsed,
+          {
+            to,
+            eventCount: evalDs.eventCount,
+            parentEventCount: ds.eventCount,
+            gateId: gateId ?? null,
+            gateName: gateNode?.name ?? null,
+            excludeQc,
+            maskDigest: prep.maskDigest,
+            byteLength: csv.length,
+            outputFile: outPath ?? null,
+          },
+          outPath ? `Wrote CSV to ${outPath}` : csv,
+        );
         return EXIT_OK;
       }
       if (to === 'anndata') {
-        const bundle = exportPythonHandoff(evalDs, { maxEvents });
+        const bundle = exportPythonHandoff(evalDs);
         if (outPath) {
           const dir = path.resolve(outPath);
           fs.mkdirSync(dir, { recursive: true });
@@ -3202,7 +3330,21 @@ export async function runCli(argv: string[]): Promise<number> {
           fs.writeFileSync(path.join(dir, 'export_anndata.py'), bundle.exportAnnDataScript, 'utf8');
           fs.writeFileSync(path.join(dir, 'load_flowkit.py'), bundle.loadFlowKitScript, 'utf8');
         }
-        emitOutput(parsed, { to, outputDir: outPath ?? null, files: ['events.csv', 'metadata.json', 'export_anndata.py', 'load_flowkit.py'] }, `Exported Python AnnData/FlowKit bundle${outPath ? ` to ${outPath}` : ''}`);
+        emitOutput(
+          parsed,
+          {
+            to,
+            eventCount: evalDs.eventCount,
+            parentEventCount: ds.eventCount,
+            gateId: gateId ?? null,
+            gateName: gateNode?.name ?? null,
+            excludeQc,
+            maskDigest: prep.maskDigest,
+            outputDir: outPath ?? null,
+            files: ['events.csv', 'metadata.json', 'export_anndata.py', 'load_flowkit.py'],
+          },
+          `Exported Python AnnData/FlowKit bundle (${evalDs.eventCount} events)${outPath ? ` to ${outPath}` : ''}`,
+        );
         return EXIT_OK;
       }
       if (to === 'r-script') {

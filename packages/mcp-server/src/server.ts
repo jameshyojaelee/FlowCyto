@@ -26,6 +26,7 @@ import {
   resolveChannelIndex,
   runTimeSeriesQc,
   serializeWorkspaceJson,
+  subsetDataset,
   TOOL_SCHEMAS,
   unmixSpectral,
   validateNotionId,
@@ -495,6 +496,9 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       sampleId: { type: 'string' },
       filePath: { type: 'string' },
       to: { type: 'string', enum: ['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs'] },
+      gateId: { type: 'string', description: 'Optional workspace gate ID to export only gated events (e.g. single live lymphocytes)' },
+      excludeQc: { type: 'boolean', description: 'Exclude PeacoQC-flagged events before exporting (default false)' },
+      raw: { type: 'boolean', description: 'Export raw pre-compensation values instead of compensated/unmixed values (default false)' },
       maxEvents: { type: 'integer' },
       outPath: {
         type: 'string',
@@ -502,6 +506,7 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       },
     },
     required: ['to'],
+    additionalProperties: false,
   },
   migrate: {
     type: 'object',
@@ -3176,6 +3181,59 @@ export class FlowCytoMcpEngine {
                 excludeQc: true,
                 stats,
               };
+            } else if (toolName === 'convert') {
+              const parsedConvert = TOOL_SCHEMAS.convert.parse(args);
+              const { key: convKey, dataset: rawDs } = this.resolveDatasetEntry(parsedConvert.sampleId);
+              const { dataset: evalDs, compensated, unmixed } = this.getEvaluatedDataset(rawDs, convKey);
+              const rootMask = parsedConvert.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              let mask: Uint8Array | null = rootMask;
+              let gateName: string | undefined;
+              if (parsedConvert.gateId) {
+                const targetGate = this.context.workspace.gates.find((g) => g.id === parsedConvert.gateId);
+                if (!targetGate) {
+                  throw new Error(`Gate "${parsedConvert.gateId}" not found in workspace`);
+                }
+                gateName = targetGate.name;
+                const ev = evaluateGateDag(evalDs, this.context.workspace.gates, {
+                  transforms: this.context.workspace.transforms,
+                  rootMask,
+                });
+                mask = ev.masks.get(parsedConvert.gateId) ?? rootMask;
+              }
+              const maskDigest = computeMaskDigest(mask, evalDs.eventCount);
+              const targetBaseDs = parsedConvert.raw ? rawDs : evalDs;
+              const subsetNeeded = Boolean(
+                mask || parsedConvert.maxEvents !== undefined || parsedConvert.gateId || parsedConvert.excludeQc,
+              );
+              const preparedDs = subsetNeeded
+                ? subsetDataset(targetBaseDs, mask, {
+                    gateName,
+                    gateId: parsedConvert.gateId,
+                    qcExcluded: Boolean(parsedConvert.excludeQc),
+                    maxEvents: parsedConvert.maxEvents,
+                  })
+                : targetBaseDs;
+              const convCtx: CytoToolContext = {
+                datasets: new Map([[convKey, preparedDs]]),
+                activeSampleId: convKey,
+                workspace: this.context.workspace,
+              };
+              const baseRes = executeCytoTool(
+                'convert',
+                { sampleId: convKey, to: parsedConvert.to },
+                convCtx,
+              ) as Record<string, unknown>;
+              rawResult = {
+                ...baseRes,
+                eventCount: preparedDs.eventCount,
+                parentEventCount: rawDs.eventCount,
+                gateId: parsedConvert.gateId ?? null,
+                gateName: gateName ?? null,
+                excludeQc: Boolean(parsedConvert.excludeQc),
+                compensated: !parsedConvert.raw && (compensated || isDatasetAlreadyCompensated(evalDs)),
+                unmixed: !parsedConvert.raw && unmixed,
+                maskDigest,
+              };
             } else if (toolName === 'batch_normalize') {
               rawResult = this.executeBatchNormalize(args);
             } else if (
@@ -3337,6 +3395,15 @@ export class FlowCytoMcpEngine {
               safeResult = {
                 format: rawResult?.format ?? args.to ?? args.format,
                 ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
+                ...(typeof rawResult?.eventCount === 'number' ? { eventCount: rawResult.eventCount } : {}),
+                ...(typeof rawResult?.parentEventCount === 'number'
+                  ? { parentEventCount: rawResult.parentEventCount }
+                  : {}),
+                ...(rawResult?.gateId !== undefined ? { gateId: rawResult.gateId } : {}),
+                ...(rawResult?.gateName !== undefined ? { gateName: rawResult.gateName } : {}),
+                ...(typeof rawResult?.excludeQc === 'boolean' ? { excludeQc: rawResult.excludeQc } : {}),
+                ...(typeof rawResult?.compensated === 'boolean' ? { compensated: rawResult.compensated } : {}),
+                ...(typeof rawResult?.unmixed === 'boolean' ? { unmixed: rawResult.unmixed } : {}),
                 outPath: relOut,
                 bytes: writtenBytes,
               };

@@ -1,5 +1,5 @@
 import { figure } from './layout';
-import { csv, python, groupStats, batchExport } from './exports';
+import { csv, python, groupStats, batchExport, fcsExport, batchFcsExport } from './exports';
 import * as c from '@flowcyto/cyto-core';
 import { attach, eventKey, withClusters, restoreStudio, studioState } from './restore';
 import * as d from '@flowcyto/cyto-data';
@@ -1340,6 +1340,8 @@ export const jobs = {
   python,
   groupStats,
   batchExport,
+  fcsExport,
+  batchFcsExport,
   preview: (ds: Data, comp: CompensationMatrix, v: View, mask?: Uint8Array) => {
     const after = c.applyCompensation(ds, comp);
     return [plot(ds, v, mask), plot(after, v, mask)];

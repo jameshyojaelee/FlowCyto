@@ -868,6 +868,7 @@ export function applyCompensation(
 
   return {
     ...dataset,
+    dataType: dataset.dataType === 'D' ? 'D' : 'F',
     keywords: newKeywords,
     columns: newColumns,
     spillover: undefined,

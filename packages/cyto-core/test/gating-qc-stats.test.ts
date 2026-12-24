@@ -26,6 +26,8 @@ import {
   proposeGatingStrategy,
   resolveChannelIndex,
   runTimeSeriesQc,
+  subsetDataset,
+  writeFcs,
   type FcsDataset,
   type GateNode,
   type QuadrantGateNode,
@@ -881,5 +883,75 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     expect(refused.status).toBe('refused');
     expect(refused.code).toBe('DESIGN_UNCONFIRMED');
     expect(refused.executed).toBe(false);
+  });
+
+  it('exports pre-gated and compensated FCS 3.1 files losslessly in float32 (preserving negatives & stripping $SPILLOVER)', () => {
+    const bundle = generatePbmcStarterBundle(1200);
+    const raw = parseFcs(bundle.files['PBMC_Healthy_Donor1.fcs']);
+    // Simulate an integer-mode cytometer dataset ($DATATYPE=I) whose compensation yields negative values
+    const intRaw: FcsDataset = { ...raw, dataType: 'I' };
+    const comp = applyCompensation(intRaw, raw.spillover!);
+    expect(comp.dataType).toBe('F');
+    expect(comp.spillover).toBeUndefined();
+    expect(comp.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+
+    // Verify negative compensated fluorescence values exist before export
+    const peIdx = resolveChannelIndex(comp, 'PE-A');
+    const qc = runTimeSeriesQc(raw);
+    const gates: GateNode[] = [
+      {
+        id: 'lymphs',
+        name: 'Single Live Lymphocytes',
+        parentId: null,
+        type: 'rectangle',
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        xMin: 0.15,
+        xMax: 0.85,
+        yMin: 0.05,
+        yMax: 0.75,
+        coordinateSpace: 'display',
+      },
+    ];
+    const ev = evaluateGateDag(comp, gates, { rootMask: qc.mask });
+    const lymphMask = ev.masks.get('lymphs')!;
+    const expectedCount = ev.counts.get('lymphs')!;
+    expect(expectedCount).toBeGreaterThan(50);
+    expect(expectedCount).toBeLessThan(raw.eventCount);
+
+    const subset = subsetDataset(comp, lymphMask, {
+      gateName: 'Single Live Lymphocytes',
+      gateId: 'lymphs',
+      qcExcluded: true,
+    });
+    expect(subset.eventCount).toBe(expectedCount);
+
+    const bytes = writeFcs(comp, {
+      version: 'FCS3.1',
+      mask: lymphMask,
+      gateName: 'Single Live Lymphocytes',
+      gateId: 'lymphs',
+      qcExcluded: true,
+    });
+    const reparsed = parseFcs(bytes);
+    expect(reparsed.version).toBe('FCS3.1');
+    expect(reparsed.dataType).toBe('F');
+    expect(reparsed.eventCount).toBe(expectedCount);
+    expect(reparsed.spillover).toBeUndefined();
+    expect(reparsed.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+    expect(reparsed.keywords.FLOWCYTO_GATE).toBe('Single Live Lymphocytes');
+    expect(reparsed.keywords.FLOWCYTO_GATE_ID).toBe('lymphs');
+    expect(reparsed.keywords.FLOWCYTO_QC_FILTERED).toBe('true');
+    expect(reparsed.keywords.FLOWCYTO_PARENT_TOT).toBe(String(raw.eventCount));
+
+    // Exact bit-for-bit Float32 channel parity across all channels (including negative compensated values!)
+    for (let cIdx = 0; cIdx < comp.channels.length; cIdx++) {
+      expect(reparsed.columns[cIdx].length).toBe(expectedCount);
+      for (let i = 0; i < expectedCount; i++) {
+        expect(reparsed.columns[cIdx][i]).toBe(subset.columns[cIdx][i]);
+      }
+    }
+    const minPe = Math.min(...Array.from(reparsed.columns[peIdx]));
+    expect(minPe).toBeLessThan(0);
   });
 });

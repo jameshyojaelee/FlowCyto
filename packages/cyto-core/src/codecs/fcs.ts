@@ -1196,6 +1196,97 @@ export function parseFcsHeaderOnly(
   return parseFcsInternal(bytes, { headerOnly: true, filename });
 }
 
+export interface SubsetDatasetOptions {
+  /** Optional gate display name written to the `FLOWCYTO_GATE` FCS keyword */
+  gateName?: string;
+  /** Optional gate ID written to the `FLOWCYTO_GATE_ID` FCS keyword */
+  gateId?: string;
+  /** Whether PeacoQC exclusion was applied when creating this subset */
+  qcExcluded?: boolean;
+  /** Optional maximum number of kept events to retain (in acquisition order) */
+  maxEvents?: number;
+  /** Optional override sampleName / `$FIL` keyword for the exported dataset */
+  sampleName?: string;
+}
+
+/**
+ * Create a new FcsDataset containing only events where `mask[e] !== 0` (or all events if
+ * `mask` is null/undefined), preserving acquisition order, channel metadata, and keywords
+ * while stamping FlowCyto gating/QC provenance keywords (`FLOWCYTO_GATE`, `FLOWCYTO_PARENT_TOT`).
+ */
+export function subsetDataset(
+  dataset: FcsDataset,
+  mask: Uint8Array | null | undefined,
+  options: SubsetDatasetOptions = {},
+): FcsDataset {
+  const total = dataset.eventCount;
+  if (mask && mask.length !== total) {
+    throw new Error(
+      `subsetDataset mask length (${mask.length}) does not match dataset eventCount (${total})`,
+    );
+  }
+  const cap =
+    options.maxEvents !== undefined && Number.isFinite(options.maxEvents)
+      ? Math.max(0, Math.floor(options.maxEvents))
+      : total;
+
+  let kept = 0;
+  if (mask) {
+    for (let e = 0; e < total && kept < cap; e++) {
+      if (mask[e] !== 0) kept++;
+    }
+  } else {
+    kept = Math.min(total, cap);
+  }
+
+  const par = dataset.channels.length;
+  const newColumns: Float32Array[] = new Array(par);
+  for (let c = 0; c < par; c++) {
+    const src = dataset.columns[c];
+    const dst = new Float32Array(kept);
+    if (mask) {
+      let w = 0;
+      for (let e = 0; e < total && w < kept; e++) {
+        if (mask[e] !== 0) {
+          dst[w++] = src[e];
+        }
+      }
+    } else if (kept > 0) {
+      dst.set(src.subarray(0, kept));
+    }
+    newColumns[c] = dst;
+  }
+
+  const newKeywords: Record<string, string> = { ...dataset.keywords };
+  newKeywords.FLOWCYTO_EXPORTED = 'true';
+  newKeywords.FLOWCYTO_PARENT_TOT = String(total);
+  if (options.gateName && options.gateName.trim().length > 0) {
+    newKeywords.FLOWCYTO_GATE = options.gateName.trim();
+  }
+  if (options.gateId && options.gateId.trim().length > 0) {
+    newKeywords.FLOWCYTO_GATE_ID = options.gateId.trim();
+  }
+  if (options.qcExcluded) {
+    newKeywords.FLOWCYTO_QC_FILTERED = 'true';
+  }
+  const nextSampleName =
+    options.sampleName && options.sampleName.trim().length > 0
+      ? options.sampleName.trim()
+      : dataset.sampleName;
+  if (options.sampleName && options.sampleName.trim().length > 0) {
+    newKeywords.$FIL = nextSampleName;
+  }
+
+  return {
+    ...dataset,
+    sampleName: nextSampleName,
+    eventCount: kept,
+    columns: newColumns,
+    keywords: newKeywords,
+    extraDatasets: undefined,
+  };
+}
+
 export interface WriteFcsOptions {
   version?: FcsVersion;
   dataType?: FcsDataType;
@@ -1203,6 +1294,18 @@ export interface WriteFcsOptions {
   delimiter?: string;
   /** Byte offset for $NEXTDATA relative to start of this dataset */
   nextDataOffset?: number;
+  /** Optional event selection mask (1 = keep, 0 = exclude) for exporting gated/QC-filtered FCS files */
+  mask?: Uint8Array | null;
+  /** Optional gate name recorded in FLOWCYTO_GATE keyword when subsetting */
+  gateName?: string;
+  /** Optional gate ID recorded in FLOWCYTO_GATE_ID keyword when subsetting */
+  gateId?: string;
+  /** Whether PeacoQC exclusion was applied to this export */
+  qcExcluded?: boolean;
+  /** Optional cap on exported events */
+  maxEvents?: number;
+  /** Optional override sampleName / $FIL keyword */
+  sampleName?: string;
 }
 
 export function formatFcsHeader(
@@ -1236,7 +1339,12 @@ export function formatFcsHeader(
 
 function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}): Uint8Array {
   const version: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
-  const dataType: FcsDataType = options.dataType ?? dataset.dataType ?? 'F';
+  const hasFloatTransform =
+    dataset.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
+    Boolean(dataset.keywords.FLOWCYTO_BATCH_NORMALIZED);
+  const defaultDataType: FcsDataType =
+    hasFloatTransform && dataset.dataType !== 'D' ? 'F' : (dataset.dataType ?? 'F');
+  const dataType: FcsDataType = options.dataType ?? defaultDataType;
   const byteOrder: FcsByteOrder = options.byteOrder ?? dataset.byteOrder ?? 'LE';
   let delimiter = options.delimiter ?? dataset.delimiter ?? '/';
   if (delimiter.length !== 1 || delimiter.charCodeAt(0) === 0 || delimiter.charCodeAt(0) > 127) {
@@ -1638,10 +1746,26 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
  * into a lossless binary FCS file.
  */
 export function writeFcs(dataset: FcsDataset, options: WriteFcsOptions = {}): Uint8Array {
-  if (!dataset.extraDatasets || dataset.extraDatasets.length === 0) {
-    return serializeSingleFcs(dataset, options);
+  const needsSubset =
+    options.mask !== undefined && options.mask !== null ||
+    options.maxEvents !== undefined ||
+    options.gateName !== undefined ||
+    options.gateId !== undefined ||
+    options.qcExcluded === true ||
+    options.sampleName !== undefined;
+  const targetDs = needsSubset
+    ? subsetDataset(dataset, options.mask, {
+        gateName: options.gateName,
+        gateId: options.gateId,
+        qcExcluded: options.qcExcluded,
+        maxEvents: options.maxEvents,
+        sampleName: options.sampleName,
+      })
+    : dataset;
+  if (!targetDs.extraDatasets || targetDs.extraDatasets.length === 0) {
+    return serializeSingleFcs(targetDs, options);
   }
-  return writeMultiDatasetFcs([dataset, ...dataset.extraDatasets], options);
+  return writeMultiDatasetFcs([targetDs, ...targetDs.extraDatasets], options);
 }
 
 /**

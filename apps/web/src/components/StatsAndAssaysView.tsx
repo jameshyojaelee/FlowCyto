@@ -439,6 +439,17 @@ export function StatsAndAssaysView() {
     );
   const [batch, toggle] = useState(false);
   const [sigcurveBusy, setSigcurveBusy] = useState(false);
+  const [fcsGateId, setFcsGateId] = useState<string>(() => s.gateId ?? 'root');
+  const [fcsRawEvents, setFcsRawEvents] = useState<boolean>(false);
+  useEffect(() => {
+    setFcsGateId((prev) => {
+      if (prev === 'root') return s.gateId ?? 'root';
+      return gates.some((g) => g.id === prev) ? prev : (s.gateId ?? 'root');
+    });
+  }, [s.gateId, gates]);
+  const bioSampleCount = study.samples.filter((sm) => sm.role === 'sample').length;
+  const fcsTargetGate = fcsGateId !== 'root' ? gates.find((g) => g.id === fcsGateId) : undefined;
+  const fcsTargetCount = fcsTargetGate ? s.count(fcsTargetGate.id) : s.count();
   const group = useResult(
     async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
     [batch, study.samples, activeChannel, s.exclude],
@@ -1115,6 +1126,29 @@ export function StatsAndAssaysView() {
         },
       ],
     });
+  const exportSingleFcs = async () => {
+    const res = await run('fcsExport', data, s.sample.raw, gates, study.workspace.transforms, s.sample.qc.mask, {
+      gateId: fcsGateId === 'root' ? null : fcsGateId,
+      excludeQc: s.exclude,
+      rawEvents: fcsRawEvents,
+      sampleLabel: s.sample.name,
+    });
+    await save(res.fileName, res.bytes, 'application/octet-stream');
+    s.notify(
+      `Exported ${res.fileName} (${num(res.eventCount)} / ${num(res.parentEventCount)} events${res.compensated ? ', compensated float32' : ', raw'})`,
+    );
+  };
+  const exportBatchFcs = async () => {
+    const res = await run('batchFcsExport', study.samples, study.workspace.transforms, {
+      gateId: fcsGateId === 'root' ? null : fcsGateId,
+      excludeQc: s.exclude,
+      rawEvents: fcsRawEvents,
+    });
+    await save(res.fileName, res.bytes, 'application/zip');
+    s.notify(
+      `Exported ${res.sampleCount} FCS 3.1 files (${num(res.totalEvents)} total events) -> ${res.fileName}`,
+    );
+  };
   const exports = {
     'Tidy CSV': async () => {
       await save('populations.csv', await run('csv', data, rows, activeChannel, s.sample.name), 'text/csv');
@@ -1288,6 +1322,72 @@ export function StatsAndAssaysView() {
               Notion Report
             </button>
           </div>
+          <section className="card blockPanel" data-testid="fcs-export-panel" style={{ padding: '10px 14px' }}>
+            <div className="row spread wrap" style={{ gap: 10, alignItems: 'center' }}>
+              <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+                <strong>Export Pre-Gated / Compensated .fcs</strong>
+                <label className="smallText row" style={{ gap: 5, alignItems: 'center' }}>
+                  <span>Population</span>
+                  <select
+                    data-testid="fcs-export-gate-select"
+                    aria-label="Population to export as FCS"
+                    value={fcsTargetGate ? fcsTargetGate.id : 'root'}
+                    onChange={(e) => setFcsGateId(e.target.value)}
+                  >
+                    <option value="root">All Events ({num(s.count())})</option>
+                    {gates.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} ({num(s.count(g.id))})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="smallText row" style={{ gap: 5, alignItems: 'center' }}>
+                  <span>Values</span>
+                  <select
+                    data-testid="fcs-export-mode-select"
+                    aria-label="FCS data mode"
+                    value={fcsRawEvents ? 'raw' : 'compensated'}
+                    onChange={(e) => setFcsRawEvents(e.target.value === 'raw')}
+                  >
+                    <option value="compensated">Compensated / Unmixed (float32)</option>
+                    <option value="raw">Raw (+ $SPILLOVER)</option>
+                  </select>
+                </label>
+              </div>
+              <div className="row wrap" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="primary"
+                  data-testid="export-fcs-single"
+                  disabled={!value}
+                  title="Download a standard FCS 3.1 file for the selected gate (ready for Python FlowKit/Scanpy or R flowCore)"
+                  onClick={() => s.task(exportSingleFcs)}
+                >
+                  Export .fcs ({num(fcsTargetCount)} events)
+                </button>
+                {bioSampleCount >= 2 && (
+                  <button
+                    type="button"
+                    data-testid="export-fcs-batch"
+                    disabled={!value}
+                    title="Download a ZIP containing pre-gated/compensated FCS 3.1 files for all biological samples"
+                    onClick={() => s.task(exportBatchFcs)}
+                  >
+                    Batch .fcs ({bioSampleCount} samples .zip)
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="smallText" style={{ marginTop: 6, marginBottom: 0 }}>
+              Writes standard <strong>FCS 3.1</strong> ({s.exclude ? 'PeacoQC-filtered' : 'all QC bins'}) with{' '}
+              <code>$TOT</code>, <code>FLOWCYTO_GATE</code>, and{' '}
+              {fcsRawEvents
+                ? 'raw detector values + embedded $SPILLOVER'
+                : 'compensated/unmixed float32 values ($SPILLOVER stripped so Python/R never double-compensate)'}
+              .
+            </p>
+          </section>
           <p className="smallText">
             Export scope: <strong>CSV / Prism</strong> export active sample (% Parent &amp; MFI,{' '}
             {s.exclude ? 'QC-filtered' : 'all events'}) · <strong>FlowJo .wsp</strong> exports active sample gates

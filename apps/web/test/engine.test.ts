@@ -477,4 +477,73 @@ describe('studio worker kernels', () => {
     const custom18: typeof v10 = { ...adapted, tx: { type: 'arcsinh', cofactor: 150, min: -100, max: 262144 } };
     expect(adaptViewForSample(custom18, ds18bit, ds18bit)).toBe(custom18);
   });
+
+  it('exports pre-gated and compensated/raw FCS 3.1 files for single sample and batch ZIP', () => {
+    const sample = study.samples[0];
+    const targetGate = sample.gates[0];
+    expect(targetGate).toBeDefined();
+
+    const ev = c.evaluateGateDag(sample.data, sample.gates, {
+      transforms: study.workspace.transforms,
+      rootMask: sample.qc.mask,
+    });
+    const expectedCount = ev.counts.get(targetGate.id)!;
+    expect(expectedCount).toBeGreaterThan(0);
+    expect(expectedCount).toBeLessThan(sample.raw.eventCount);
+
+    // 1. Single-sample compensated + pre-gated FCS 3.1
+    const singleComp = jobs.fcsExport(
+      sample.data,
+      sample.raw,
+      sample.gates,
+      study.workspace.transforms,
+      sample.qc.mask,
+      { gateId: targetGate.id, excludeQc: true, rawEvents: false, sampleLabel: sample.name },
+    );
+    expect(singleComp.eventCount).toBe(expectedCount);
+    expect(singleComp.compensated).toBe(true);
+    expect(singleComp.fileName.endsWith('.fcs')).toBe(true);
+    const reparsedComp = c.parseFcs(singleComp.bytes);
+    expect(reparsedComp.version).toBe('FCS3.1');
+    expect(reparsedComp.dataType).toBe('F');
+    expect(reparsedComp.eventCount).toBe(expectedCount);
+    expect(reparsedComp.spillover).toBeUndefined();
+    expect(reparsedComp.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+    expect(reparsedComp.keywords.FLOWCYTO_GATE).toBe(targetGate.name);
+    expect(reparsedComp.keywords.FLOWCYTO_QC_FILTERED).toBe('true');
+
+    // 2. Single-sample raw + pre-gated FCS 3.1 retains raw spillover
+    const singleRaw = jobs.fcsExport(
+      sample.data,
+      sample.raw,
+      sample.gates,
+      study.workspace.transforms,
+      sample.qc.mask,
+      { gateId: targetGate.id, excludeQc: true, rawEvents: true, sampleLabel: sample.name },
+    );
+    expect(singleRaw.eventCount).toBe(expectedCount);
+    expect(singleRaw.compensated).toBe(false);
+    const reparsedRaw = c.parseFcs(singleRaw.bytes);
+    expect(reparsedRaw.eventCount).toBe(expectedCount);
+    expect(reparsedRaw.spillover).toBeDefined();
+
+    // 3. Batch pre-gated + compensated ZIP across all biological samples
+    const batchZip = jobs.batchFcsExport(study.samples, study.workspace.transforms, {
+      gateId: targetGate.id,
+      excludeQc: true,
+      rawEvents: false,
+    });
+    const bioCount = study.samples.filter((sm) => sm.role === 'sample').length;
+    expect(batchZip.sampleCount).toBe(bioCount);
+    expect(batchZip.fileName.endsWith('.zip')).toBe(true);
+    const archive = c.extractZipArchive(batchZip.bytes);
+    const fcsEntries = Object.entries(archive).filter(([k]) => k.endsWith('.fcs'));
+    expect(fcsEntries).toHaveLength(bioCount);
+    for (const [, fcsBytes] of fcsEntries) {
+      const ds = c.parseFcs(fcsBytes);
+      expect(ds.eventCount).toBeGreaterThan(0);
+      expect(ds.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+      expect(ds.keywords.FLOWCYTO_GATE).toBe(targetGate.name);
+    }
+  });
 });

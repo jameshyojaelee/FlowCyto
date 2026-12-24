@@ -187,3 +187,154 @@ export function batchExport(table: ReturnType<typeof groupStats>, format: 'csv' 
 
   return c.exportPrismTablesPzfx(tables);
 }
+
+function sanitizeFileSlug(raw: string, fallback = 'sample'): string {
+  const cleaned = raw
+    .replace(/\.(fcs|lmd)$/i, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned.slice(0, 80) || fallback;
+}
+
+export interface FcsExportOptions {
+  gateId?: string | null;
+  excludeQc?: boolean;
+  rawEvents?: boolean;
+  sampleLabel?: string;
+}
+
+export interface FcsExportResult {
+  bytes: Uint8Array;
+  fileName: string;
+  eventCount: number;
+  parentEventCount: number;
+  gateId: string | null;
+  gateName: string | null;
+  excludeQc: boolean;
+  compensated: boolean;
+}
+
+/**
+ * Export a single sample as a standard FCS 3.1 file, optionally pre-gated to any population
+ * in the gating hierarchy, QC-filtered via PeacoQC, and with compensation/spectral unmixing
+ * baked into float32 channels (with $SPILLOVER stripped so Python/R never double-compensate).
+ */
+export function fcsExport(
+  data: c.FcsDataset,
+  raw: c.FcsDataset,
+  gates: readonly c.GateNode[],
+  transforms: Record<string, c.TransformSpec>,
+  qcMask: Uint8Array | null | undefined,
+  options: FcsExportOptions = {},
+): FcsExportResult {
+  const excludeQc = Boolean(options.excludeQc);
+  const rawEvents = Boolean(options.rawEvents);
+  const rootMask = excludeQc && qcMask ? qcMask : null;
+  const gateId = options.gateId && options.gateId !== 'root' ? options.gateId : null;
+  const gateNode = gateId ? gates.find((g) => g.id === gateId) : undefined;
+  if (gateId && !gateNode) {
+    throw new Error(`Gate "${gateId}" not found in workspace`);
+  }
+
+  let mask: Uint8Array | null = rootMask;
+  if (gateId) {
+    const ev = c.evaluateGateDag(data, gates, { transforms, rootMask });
+    mask = ev.masks.get(gateId) ?? rootMask;
+  }
+
+  const baseDs = rawEvents ? raw : data;
+  const isCompensated =
+    !rawEvents &&
+    (data !== raw ||
+      data.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
+      data.channels.length !== raw.channels.length);
+
+  const sampleStem = sanitizeFileSlug(options.sampleLabel || raw.sampleName || 'sample', 'sample');
+  const gateSlug = gateNode ? `_${sanitizeFileSlug(gateNode.name, gateId ?? 'gate')}` : '';
+  const qcSlug = excludeQc ? '_qc' : '';
+  const modeSlug = rawEvents ? '_raw' : isCompensated ? '_comp' : '';
+  const fileName = `${sampleStem}${gateSlug}${qcSlug}${modeSlug}.fcs`;
+
+  const subset =
+    mask || gateNode || excludeQc
+      ? c.subsetDataset(baseDs, mask, {
+          gateName: gateNode?.name,
+          gateId: gateId ?? undefined,
+          qcExcluded: excludeQc,
+          sampleName: fileName,
+        })
+      : { ...baseDs, sampleName: fileName };
+
+  const bytes = c.writeFcs(subset, { version: 'FCS3.1' });
+  return {
+    bytes,
+    fileName,
+    eventCount: subset.eventCount,
+    parentEventCount: raw.eventCount,
+    gateId,
+    gateName: gateNode?.name ?? null,
+    excludeQc,
+    compensated: isCompensated,
+  };
+}
+
+export interface BatchFcsExportResult {
+  bytes: Uint8Array;
+  fileName: string;
+  sampleCount: number;
+  totalEvents: number;
+}
+
+/**
+ * Batch-export pre-gated and/or compensated FCS 3.1 files across all biological samples
+ * into a single ZIP archive ready for Python/R downstream algorithms.
+ */
+export function batchFcsExport(
+  samples: readonly Sample[],
+  transforms: Record<string, c.TransformSpec>,
+  options: Omit<FcsExportOptions, 'sampleLabel'> = {},
+): BatchFcsExportResult {
+  const bio = samples.filter((s) => s.role === 'sample');
+  const targets = bio.length > 0 ? bio : [...samples];
+  if (targets.length === 0) {
+    throw new Error('No samples loaded to export');
+  }
+  const usedNames = new Set<string>();
+  const entries: Array<{ name: string; data: Uint8Array }> = [];
+  let totalEvents = 0;
+  let sharedGateSlug = '';
+
+  for (const sm of targets) {
+    const gateId =
+      options.gateId && options.gateId !== 'root' && sm.gates.some((g) => g.id === options.gateId)
+        ? options.gateId
+        : null;
+    const res = fcsExport(sm.data, sm.raw, sm.gates, transforms, sm.qc.mask, {
+      ...options,
+      gateId,
+      sampleLabel: sm.name || sm.fileName || sm.raw.sampleName,
+    });
+    if (!sharedGateSlug && res.gateName) {
+      sharedGateSlug = `_${sanitizeFileSlug(res.gateName, 'gated')}`;
+    }
+    let name = res.fileName;
+    if (usedNames.has(name)) {
+      let n = 2;
+      const stem = name.replace(/\.fcs$/i, '');
+      while (usedNames.has(`${stem}_${n}.fcs`)) n++;
+      name = `${stem}_${n}.fcs`;
+    }
+    usedNames.add(name);
+    entries.push({ name, data: res.bytes });
+    totalEvents += res.eventCount;
+  }
+
+  const modeSlug = options.rawEvents ? '_raw' : '_comp';
+  const qcSlug = options.excludeQc ? '_qc' : '';
+  return {
+    bytes: c.createZipArchive(entries),
+    fileName: `flowcyto-fcs${sharedGateSlug}${qcSlug}${modeSlug}.zip`,
+    sampleCount: entries.length,
+    totalEvents,
+  };
+}

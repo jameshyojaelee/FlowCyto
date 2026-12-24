@@ -24,7 +24,7 @@ import {
   exportStatsTable,
   renderAsciiPlot,
 } from './codecs/export.js';
-import { writeFcs } from './codecs/fcs.js';
+import { subsetDataset, writeFcs } from './codecs/fcs.js';
 import { parseGatingMl, writeGatingMl } from './codecs/gatingml.js';
 import { migrateWorkspace } from './codecs/matrices.js';
 import {
@@ -547,6 +547,9 @@ export const TOOL_SCHEMAS = {
   convert: z.object({
     sampleId: z.string().optional(),
     to: z.enum(['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs']),
+    gateId: z.string().optional(),
+    excludeQc: z.boolean().optional(),
+    raw: z.boolean().optional(),
     maxEvents: z.number().int().positive().optional(),
   }),
   migrate: z
@@ -1201,24 +1204,61 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   convert: {
     name: 'convert',
     description:
-      'Export dataset/workspace to FCS 3.1, CSV, Python AnnData/FlowKit bundle, R flowCore script, FlowJo .wsp, Gating-ML 2.0, or ISAC .acs archive.',
+      'Export dataset/workspace to FCS 3.1 (optionally pre-gated, QC-filtered, and compensated/unmixed), CSV, Python AnnData/FlowKit bundle, R flowCore script, FlowJo .wsp, Gating-ML 2.0, or ISAC .acs archive.',
     inputSchema: TOOL_SCHEMAS.convert,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
+      const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
+      let mask: Uint8Array | null = rootMask;
+      let gateName: string | undefined;
+      if (input.gateId) {
+        const targetGate = ctx.workspace.gates.find((g) => g.id === input.gateId);
+        if (!targetGate) {
+          throw new Error(`Gate "${input.gateId}" not found in workspace`);
+        }
+        gateName = targetGate.name;
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+          rootMask,
+        });
+        mask = ev.masks.get(input.gateId) ?? rootMask;
+      }
+      const maskDigest = computeMaskDigest(mask, ds.eventCount);
+      const isCompensated =
+        ds.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true';
+      const subsetApplied = Boolean(mask || input.maxEvents !== undefined || input.gateId || input.excludeQc);
+      const exportDs = subsetApplied
+        ? subsetDataset(ds, mask, {
+            gateName,
+            gateId: input.gateId,
+            qcExcluded: Boolean(input.excludeQc),
+            maxEvents: input.maxEvents,
+          })
+        : ds;
+      const meta = {
+        eventCount: exportDs.eventCount,
+        parentEventCount: ds.eventCount,
+        gateId: input.gateId ?? null,
+        gateName: gateName ?? null,
+        excludeQc: Boolean(input.excludeQc),
+        compensated: isCompensated,
+        maskDigest,
+      };
       switch (input.to) {
         case 'fcs31': {
-          const bytes = writeFcs(ds, { version: 'FCS3.1' });
-          return { format: 'fcs31', byteLength: bytes.length, bytes };
+          const bytes = writeFcs(exportDs, { version: 'FCS3.1' });
+          return { format: 'fcs31', ...meta, byteLength: bytes.length, bytes };
         }
         case 'csv':
-          return { format: 'csv', content: exportEventsCsv(ds, null, input.maxEvents) };
+          return { format: 'csv', ...meta, content: exportEventsCsv(exportDs) };
         case 'anndata':
           return {
             format: 'anndata',
-            bundle: exportPythonHandoff(ds, { maxEvents: input.maxEvents }),
+            ...meta,
+            bundle: exportPythonHandoff(exportDs),
           };
         case 'r-script':
-          return { format: 'r-script', content: exportRFlowCoreScript(ds) };
+          return { format: 'r-script', content: exportRFlowCoreScript(exportDs) };
         case 'wsp':
           return {
             format: 'wsp',
@@ -1239,11 +1279,11 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             content: writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
           };
         case 'acs': {
-          const fcsBytes = writeFcs(ds, { version: 'FCS3.1' });
+          const fcsBytes = writeFcs(exportDs, { version: 'FCS3.1' });
           const gmlBytes = new TextEncoder().encode(
             writeGatingMl(ctx.workspace.gates, ctx.workspace.transforms),
           );
-          const fcsEntryName = sanitizeAcsFcsName(ds.sampleName);
+          const fcsEntryName = sanitizeAcsFcsName(exportDs.sampleName);
           const hasWorkspaceState =
             ctx.workspace.gates.length > 0 ||
             ctx.workspace.compensationMatrices.length > 0 ||
@@ -1266,7 +1306,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             entries['workspace.flowcyto.json'] = new TextEncoder().encode(wsJson);
           }
           const bytes = writeAcs(entries);
-          return { format: 'acs', byteLength: bytes.length, bytes };
+          return { format: 'acs', ...meta, byteLength: bytes.length, bytes };
         }
         default:
           throw new Error(`Unsupported convert target: "${String(input.to)}"`);

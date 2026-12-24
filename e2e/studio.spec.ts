@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { extractZipArchive, parseFcs } from '@flowcyto/cyto-core';
 import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 
@@ -1229,4 +1231,50 @@ test('numeric $FIL FCS files auto-resolve cleanly and support keyword display ru
   await page.getByRole('button', { name: 'Batch Group Table' }).click();
   await expect(id('batch-table')).toContainText('Vehicle Donor 1');
   await expect(id('batch-table')).toContainText('CohortA · Drug_Tube2');
+});
+
+test('exports pre-gated compensated FCS 3.1 file and batch ZIP directly from Stats & Assays', async ({ page }) => {
+  await page.getByTestId('tab-stats').click();
+  await expect(page.getByTestId('fcs-export-panel')).toBeVisible();
+
+  // Select a gated population and export compensated float32 .fcs
+  const gateSelect = page.getByTestId('fcs-export-gate-select');
+  const gateValues = await gateSelect.locator('option').evaluateAll((opts) =>
+    opts.map((o) => ({ value: (o as HTMLOptionElement).value, text: o.textContent ?? '' })),
+  );
+  const firstGated = gateValues.find((o) => o.value !== 'root')!;
+  expect(firstGated).toBeDefined();
+  await gateSelect.selectOption(firstGated.value);
+
+  const [singleDl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('export-fcs-single').click(),
+  ]);
+  expect(singleDl.suggestedFilename()).toMatch(/\.fcs$/);
+  const singlePath = await singleDl.path();
+  const parsed = parseFcs(fs.readFileSync(singlePath!));
+  expect(parsed.version).toBe('FCS3.1');
+  expect(parsed.dataType).toBe('F');
+  expect(parsed.eventCount).toBeGreaterThan(0);
+  expect(parsed.eventCount).toBeLessThan(12000);
+  expect(parsed.spillover).toBeUndefined();
+  expect(parsed.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+  expect(parsed.keywords.FLOWCYTO_GATE_ID).toBe(firstGated.value);
+
+  // Batch export across all loaded biological samples into one ZIP
+  const [batchDl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('export-fcs-batch').click(),
+  ]);
+  expect(batchDl.suggestedFilename()).toMatch(/\.zip$/);
+  const batchPath = await batchDl.path();
+  const files = extractZipArchive(fs.readFileSync(batchPath!));
+  const fcsEntries = Object.entries(files).filter(([name]) => name.endsWith('.fcs'));
+  expect(fcsEntries.length).toBeGreaterThanOrEqual(2);
+  for (const [, bytes] of fcsEntries) {
+    const ds = parseFcs(bytes);
+    expect(ds.version).toBe('FCS3.1');
+    expect(ds.eventCount).toBeGreaterThan(0);
+    expect(ds.keywords.FLOWCYTO_COMPENSATED).toBe('true');
+  }
 });
