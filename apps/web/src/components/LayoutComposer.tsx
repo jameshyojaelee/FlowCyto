@@ -4,6 +4,7 @@ import { useStudio } from '../store/workspaceStore';
 import type { Layout, Sample, Study, View } from '../store/model';
 import type { FigureConfig } from '../workers/layout';
 import { run } from '../store/compute';
+import { sendSvgPanelHandoffToFigSmith } from '../store/sigcurveHandoff';
 import { Channel, Icon, save } from './UI';
 
 const JOURNAL_WIDTH_PRESETS = [
@@ -223,6 +224,22 @@ export function LayoutComposer() {
     });
   }
 
+  function handoffToFigSmith() {
+    void s.task(async () => {
+      const { file } = await run('figure', study.samples, layout!, exclude, 'svg', exportConfig);
+      const svgText = String(file ?? '');
+      const dispatched = await sendSvgPanelHandoffToFigSmith({
+        svg: svgText,
+        label: `${study.workspace.name || 'FlowCyto Figure'} (${panels.length} panel${panels.length === 1 ? '' : 's'})`,
+        fileName: 'flowcyto-figure.svg',
+        runId: study.workspace.id,
+      });
+      if (!dispatched.delivered) {
+        await save('flowcyto-figure.svg', dispatched.cleanSvg, 'image/svg+xml');
+      }
+    });
+  }
+
   function downloadPng() {
     void s.task(async () => {
       const { file } = await run('figure', study.samples, layout!, exclude, 'svg', exportConfig);
@@ -316,6 +333,10 @@ export function LayoutComposer() {
           <button data-testid="export-svg" onClick={() => download('svg')}>
             <Icon name="export" />
             Export Vector SVG
+          </button>
+          <button data-testid="handoff-figsmith" onClick={handoffToFigSmith}>
+            <Icon name="export" />
+            Send to FigSmith
           </button>
           <button data-testid="export-pdf" className="primary" onClick={() => download('pdf')}>
             <Icon name="export" />

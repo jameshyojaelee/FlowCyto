@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import {
   generateLaunchToken,
   hasDuplicateOriginHeader,
@@ -780,6 +783,153 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   }
 }
 
+export interface DesktopWsBridgeRuntimeInfo {
+  version?: number;
+  app?: string;
+  host: string;
+  port: number;
+  wsUrl: string;
+  token: string;
+  pid?: number;
+}
+
+function isProcessAliveSameUser(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    // ESRCH -> stale crashed process; EPERM -> owned by a different OS user (do not trust!)
+    if (code === 'ESRCH' || code === 'EPERM') return false;
+    return false;
+  }
+}
+
+/**
+ * Safely read the per-launch FlowCyto Desktop WS bridge runtime metadata (`~/.flowcyto/ws-bridge.json`)
+ * persisted with mode `0600` inside `0700` `~/.flowcyto` (P1-FC-3).
+ *
+ * Rejects symlinks on both the directory and file, rejects non-regular or oversized (> 64 KiB) files,
+ * verifies owner UID and strictly owner-only permissions (`(mode & 0o077) === 0`) on Unix,
+ * verifies `fstat` inode/device identity against `lstat` after `O_NOFOLLOW` open, validates loopback host,
+ * and confirms the owning `pid` (when present) is currently alive under the same user.
+ */
+export function readTrustedWsBridgeRuntime(
+  options: {
+    runtimePath?: string;
+    expectedPort?: number;
+    checkPidAlive?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): DesktopWsBridgeRuntimeInfo | null {
+  const env = options.env ?? process.env;
+  const runtimePath =
+    options.runtimePath ??
+    env.FLOWCYTO_WS_RUNTIME_FILE ??
+    path.join(os.homedir(), '.flowcyto', 'ws-bridge.json');
+  if (!runtimePath || runtimePath.trim().length === 0) return null;
+
+  const resolvedPath = path.resolve(runtimePath);
+  const parentDir = path.dirname(resolvedPath);
+  let fd = -1;
+  try {
+    const dirStat = fs.lstatSync(parentDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && dirStat.uid !== process.geteuid()) return null;
+      if ((dirStat.mode & 0o022) !== 0) return null;
+    }
+
+    const fileStat = fs.lstatSync(resolvedPath);
+    if (
+      fileStat.isSymbolicLink() ||
+      !fileStat.isFile() ||
+      fileStat.size <= 0 ||
+      fileStat.size > 65_536
+    ) {
+      return null;
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && fileStat.uid !== process.geteuid()) return null;
+      if ((fileStat.mode & 0o077) !== 0) return null;
+    }
+
+    const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | oNoFollow);
+    const openedStat = fs.fstatSync(fd);
+    if (
+      !openedStat.isFile() ||
+      openedStat.ino !== fileStat.ino ||
+      openedStat.dev !== fileStat.dev ||
+      openedStat.size > 65_536
+    ) {
+      return null;
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && openedStat.uid !== process.geteuid()) {
+        return null;
+      }
+      if ((openedStat.mode & 0o077) !== 0) return null;
+    }
+
+    const buf = Buffer.alloc(openedStat.size);
+    const bytesRead = fs.readSync(fd, buf, 0, openedStat.size, 0);
+    fs.closeSync(fd);
+    fd = -1;
+
+    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+    const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+    if (!token || token.length > 256 || /[\r\n\0]/.test(token)) return null;
+
+    const wsUrlRaw = typeof parsed.wsUrl === 'string' ? parsed.wsUrl.trim() : '';
+    const hostRaw = typeof parsed.host === 'string' ? parsed.host.trim() : '';
+    const portRaw = typeof parsed.port === 'number' ? parsed.port : undefined;
+
+    const ep = resolveWsBridgeEndpoint({
+      host: hostRaw || undefined,
+      port: portRaw,
+      wsUrl: wsUrlRaw || undefined,
+      env: {},
+    });
+    if (ep.port <= 0 || ep.port > 65535) return null;
+    if (options.expectedPort !== undefined && ep.port !== options.expectedPort) return null;
+
+    const pid =
+      typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+        ? parsed.pid
+        : undefined;
+    if (pid !== undefined && options.checkPidAlive !== false && !isProcessAliveSameUser(pid)) {
+      return null;
+    }
+
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : undefined,
+      app: typeof parsed.app === 'string' ? parsed.app : undefined,
+      host: ep.host,
+      port: ep.port,
+      wsUrl: ep.url,
+      token,
+      ...(pid !== undefined ? { pid } : {}),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 /**
  * Lightweight pure-Node RFC 6455 client helper to push a single event to `ws://127.0.0.1:47831`
  * and wait for the server's `ack` frame (used by CLI `--sync` and external MCP clients).
@@ -792,6 +942,7 @@ export async function pushWsBridgeEvent(
     wsUrl?: string;
     origin?: string;
     token?: string;
+    runtimePath?: string;
     timeoutMs?: number;
   } = {},
 ): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
@@ -804,6 +955,14 @@ export async function pushWsBridgeEvent(
   const hostHeader = formatHostForAuthority(host);
   const port = endpoint.port;
   const timeoutMs = options.timeoutMs ?? 2000;
+  const effectiveToken =
+    options.token !== undefined
+      ? options.token
+      : process.env.FLOWCYTO_WS_TOKEN ??
+        readTrustedWsBridgeRuntime({
+          runtimePath: options.runtimePath,
+          expectedPort: port,
+        })?.token;
 
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port });
@@ -844,8 +1003,8 @@ export async function pushWsBridgeEvent(
       if (options.origin !== undefined) {
         headers.push(`Origin: ${options.origin}`);
       }
-      if (options.token !== undefined && options.token.length > 0) {
-        headers.push(`Authorization: Bearer ${options.token}`);
+      if (effectiveToken !== undefined && effectiveToken.length > 0) {
+        headers.push(`Authorization: Bearer ${effectiveToken}`);
       }
       socket.write(headers.join('\r\n') + '\r\n\r\n');
     });
@@ -1037,7 +1196,7 @@ export class WsBridgeClientRelay implements WsBridgeBroadcaster {
  * unverified port squatter.
  */
 export async function createWsBridgeOrRelay(
-  options: CanvasWsBridgeOptions = {},
+  options: CanvasWsBridgeOptions & { runtimePath?: string } = {},
 ): Promise<{
   mode: 'server' | 'client';
   bridge: WsBridgeBroadcaster;
@@ -1067,7 +1226,13 @@ export async function createWsBridgeOrRelay(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'EADDRINUSE') {
-      const relayToken = options.token ?? process.env.FLOWCYTO_WS_TOKEN;
+      const relayToken =
+        options.token ??
+        process.env.FLOWCYTO_WS_TOKEN ??
+        readTrustedWsBridgeRuntime({
+          runtimePath: options.runtimePath,
+          expectedPort: endpoint.port,
+        })?.token;
       if (!relayToken || relayToken.trim().length === 0) {
         throw new SecurityError(
           `WS bridge port ${endpoint.host}:${endpoint.port} is already in use and no verified WS token was supplied; refusing unauthenticated relay to prevent port-squatter exfiltration`,

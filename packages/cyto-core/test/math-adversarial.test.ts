@@ -388,7 +388,20 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
         expect(Number.isFinite(res.rmsResiduals[1])).toBe(true);
       }
 
-      // Rank-deficient huge-scale WLS signature matrix should stay finite via scaled Tikhonov
+      // Huge-scale well-conditioned WLS signature matrix stays finite and scale-invariant,
+      // while rank-deficient duplicate columns are refused across all solvers (P0-FC-2).
+      const hugeScaleModel = {
+        ...model,
+        signatures: [
+          [1e6, 2e5],
+          [3e5, 1e6],
+          [1e5, 4e5],
+        ],
+      };
+      const wlsHuge = unmixSpectral(ds, hugeScaleModel, 'wls');
+      expect(Number.isFinite(wlsHuge.meanRmsResidual)).toBe(true);
+      expect(Number.isFinite(wlsHuge.dataset.columns[0][1])).toBe(true);
+
       const rankDefModel = {
         ...model,
         signatures: [
@@ -397,9 +410,7 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
           [1e6, 1e6],
         ],
       };
-      const wlsRankDef = unmixSpectral(ds, rankDefModel, 'wls');
-      expect(Number.isFinite(wlsRankDef.meanRmsResidual)).toBe(true);
-      expect(Number.isFinite(wlsRankDef.dataset.columns[0][1])).toBe(true);
+      expect(() => unmixSpectral(ds, rankDefModel, 'wls')).toThrow(/singular|rank-deficient/i);
     });
 
     it('H-15: computeSpilloverSpreadingMatrix does not double-compensate already compensated datasets', () => {

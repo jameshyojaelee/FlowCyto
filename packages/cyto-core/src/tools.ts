@@ -53,6 +53,7 @@ import {
 } from './compensation.js';
 import {
   exportOsiPopulationHandoffV2,
+  exportOsiSvgPanelHandoffV2,
   type OsiPopulationSampleInput,
 } from './handoff.js';
 import {
@@ -573,7 +574,7 @@ export const TOOL_SCHEMAS = {
       sampleId: z.string().optional(),
       xChannel: z.string().min(1),
       yChannel: z.string().optional(),
-      format: z.enum(['svg', 'pdf', 'ascii']).optional(),
+      format: z.enum(['svg', 'pdf', 'ascii', 'osi-handoff-v2']).optional(),
       plotType: z.enum(['density', 'contour', 'histogram']).optional(),
       theme: z.enum(['light', 'dark']).optional(),
       colormap: z.enum(['viridis', 'turbo', 'plasma', 'magma', 'jet']).optional(),
@@ -581,6 +582,8 @@ export const TOOL_SCHEMAS = {
       yTransform: TransformSpecSchema.optional(),
       gateId: z.string().optional(),
       excludeQc: z.boolean().optional(),
+      toApp: z.string().min(1).optional(),
+      label: z.string().min(1).max(512).optional(),
     })
     .strict(),
   convert: z
@@ -1335,6 +1338,34 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           mask,
         });
         return { format: 'pdf', maskDigest, byteLength: bytes.length, bytes };
+      }
+      if (format === 'osi-handoff-v2') {
+        const bundle = exportOsiSvgPanelHandoffV2({
+          dataset: ds,
+          plot: {
+            xChannel: input.xChannel,
+            yChannel: input.yChannel,
+            plotType: input.plotType,
+            theme: input.theme ?? 'light',
+            colormap: input.colormap,
+            xTransform: input.xTransform,
+            yTransform: input.yTransform,
+            gates: ctx.workspace.gates,
+            mask,
+          },
+          toApp: input.toApp ?? 'figsmith',
+          label: input.label,
+        });
+        return {
+          format: 'osi-handoff-v2',
+          maskDigest,
+          payloadContract: bundle.envelope.payloadContract,
+          envelope: bundle.envelope,
+          envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+          envelopeSha256: bundle.envelopeSha256,
+          cleanSha256: bundle.envelope.cleanSha256,
+          content: bundle.payload,
+        };
       }
       const svg = exportPlotSvg(ds, {
         xChannel: input.xChannel,

@@ -32,6 +32,14 @@ const KMEANS_MAX_ITER = 100;
 const APPLY_CHUNK = 65_536;
 const MIN_TAIL_SLOPE = 0.2;
 const MAX_TAIL_SLOPE = 5;
+const FLOAT32_MAX_FINITE = 3.4028234663852886e38;
+
+function clampFloat32FiniteOutput(val: number): number {
+  if (Number.isNaN(val)) return Number.NaN;
+  if (val > FLOAT32_MAX_FINITE) return FLOAT32_MAX_FINITE;
+  if (val < -FLOAT32_MAX_FINITE) return -FLOAT32_MAX_FINITE;
+  return val;
+}
 
 /** Strictly monotone cubic Hermite spline with linear tails, in transformed units. */
 export interface CytoNormSpline {
@@ -274,18 +282,28 @@ function compileTransform(spec: TransformSpec): ScalarTransform {
 }
 
 function assertInvertibleTransform(channel: string, spec: TransformSpec): void {
-  let ok = true;
-  if (spec.type === 'linear') {
+  let ok = Boolean(spec && typeof spec === 'object');
+  if (ok && spec.type === 'linear') {
     const span = (spec.max ?? 262144) - (spec.min ?? 0);
     ok = Number.isFinite(span) && span !== 0;
-  } else if (spec.type === 'log10') {
+  } else if (ok && spec.type === 'log10') {
     const span = (spec.maxDecade ?? 5.5) - (spec.minDecade ?? 0);
     ok = Number.isFinite(span) && span > 0;
-  } else if (spec.type === 'arcsinh') {
+  } else if (ok && spec.type === 'arcsinh') {
     ok = Number.isFinite(spec.cofactor) && spec.cofactor > 0;
-    if (spec.min !== undefined && spec.max !== undefined) {
-      ok = ok && Number.isFinite(spec.min) && Number.isFinite(spec.max) && spec.min !== spec.max;
+    if (spec.min !== undefined || spec.max !== undefined) {
+      const lo = spec.min ?? 0;
+      const hi = spec.max ?? 1;
+      ok = ok && Number.isFinite(lo) && Number.isFinite(hi) && lo !== hi;
     }
+  } else if (ok && spec.type === 'logicle') {
+    try {
+      getLogicleScale(spec);
+    } catch {
+      ok = false;
+    }
+  } else {
+    ok = false;
   }
   if (!ok) throw new Error(`Transform for channel "${channel}" is degenerate and cannot be inverted`);
 }
@@ -312,7 +330,20 @@ function nearestCentroid(point: Float64Array, offset: number, centroids: number[
 /** Seeded k-means++ with restarts on a row-major n x d matrix of finite values. */
 function kMeans(data: Float64Array, d: number, k: number, rng: SeededRng): number[][] {
   const n = data.length / d;
-  const row = (i: number): number[] => Array.from(data.subarray(i * d, i * d + d));
+  if (n <= 0) return [];
+  // Normalize coordinates by maxAbs before squaring distances so large linear values (e.g. > 1e154)
+  // never overflow (a - b)^2 to Infinity and collapse centroids to [] (P1-FC-1).
+  let maxAbs = 0;
+  for (let i = 0; i < data.length; i++) {
+    const av = Math.abs(data[i]);
+    if (Number.isFinite(av) && av > maxAbs) maxAbs = av;
+  }
+  const scale = maxAbs > 0 ? maxAbs : 1;
+  const invScale = 1 / scale;
+  const scaled = new Float64Array(data.length);
+  for (let i = 0; i < data.length; i++) scaled[i] = data[i] * invScale;
+
+  const row = (i: number): number[] => Array.from(scaled.subarray(i * d, i * d + d));
   let best: number[][] = [];
   let bestInertia = Infinity;
 
@@ -324,11 +355,11 @@ function kMeans(data: Float64Array, d: number, k: number, rng: SeededRng): numbe
       let total = 0;
       for (let i = 0; i < n; i++) {
         let dist = 0;
-        for (let j = 0; j < d; j++) dist += (data[i * d + j] - latest[j]) ** 2;
+        for (let j = 0; j < d; j++) dist += (scaled[i * d + j] - latest[j]) ** 2;
         if (dist < minDist[i]) minDist[i] = dist;
         total += minDist[i];
       }
-      if (!(total > 0)) break; // fewer distinct events than requested clusters
+      if (!(total > 0) || !Number.isFinite(total)) break; // fewer distinct events than requested clusters
       let target = rng.next() * total;
       let pick = -1;
       for (let i = 0; i < n; i++) {
@@ -337,6 +368,7 @@ function kMeans(data: Float64Array, d: number, k: number, rng: SeededRng): numbe
         target -= minDist[i];
         if (target <= 0) break;
       }
+      if (pick < 0) break;
       centroids.push(row(pick));
     }
 
@@ -346,14 +378,14 @@ function kMeans(data: Float64Array, d: number, k: number, rng: SeededRng): numbe
       const sums = centroids.map(() => new Float64Array(d));
       const counts = new Float64Array(centroids.length);
       for (let i = 0; i < n; i++) {
-        const c = nearestCentroid(data, i * d, centroids);
+        const c = nearestCentroid(scaled, i * d, centroids);
         if (c !== labels[i]) {
           labels[i] = c;
           changed = true;
         }
         counts[c]++;
         const sum = sums[c];
-        for (let j = 0; j < d; j++) sum[j] += data[i * d + j];
+        for (let j = 0; j < d; j++) sum[j] += scaled[i * d + j];
       }
       if (!changed) break;
       centroids = centroids.map((old, c) =>
@@ -363,15 +395,15 @@ function kMeans(data: Float64Array, d: number, k: number, rng: SeededRng): numbe
 
     let inertia = 0;
     for (let i = 0; i < n; i++) {
-      const c = centroids[nearestCentroid(data, i * d, centroids)];
-      for (let j = 0; j < d; j++) inertia += (data[i * d + j] - c[j]) ** 2;
+      const c = centroids[nearestCentroid(scaled, i * d, centroids)];
+      for (let j = 0; j < d; j++) inertia += (scaled[i * d + j] - c[j]) ** 2;
     }
-    if (inertia < bestInertia) {
+    if (best.length === 0 || inertia < bestInertia) {
       bestInertia = inertia;
       best = centroids;
     }
   }
-  return best;
+  return best.map((c) => c.map((v) => v * scale));
 }
 
 /** Uniform sample without replacement (partial Fisher-Yates), all indices if within the limit. */
@@ -640,8 +672,41 @@ function assertValidSpline(s: unknown, label: string): asserts s is CytoNormSpli
     if (!Number.isFinite(sp.x[i]) || !Number.isFinite(sp.y[i]) || !Number.isFinite(sp.m[i])) {
       throw new Error(`Invalid CytoNorm spline (${label}): knot ${i} contains non-finite value`);
     }
-    if (i > 0 && !(sp.x[i] > sp.x[i - 1])) {
-      throw new Error(`Invalid CytoNorm spline (${label}): knot x values must be strictly increasing`);
+    if (sp.m[i] < 0) {
+      throw new Error(
+        `Invalid CytoNorm spline (${label}): tangent m[${i}] (${sp.m[i]}) must be non-negative for monotone warping`,
+      );
+    }
+    if (i > 0) {
+      if (!(sp.x[i] > sp.x[i - 1])) {
+        throw new Error(`Invalid CytoNorm spline (${label}): knot x values must be strictly increasing`);
+      }
+      if (!(sp.y[i] >= sp.y[i - 1])) {
+        throw new Error(
+          `Invalid CytoNorm spline (${label}): knot y values must be monotone non-decreasing (rank-inverting spline rejected)`,
+        );
+      }
+    }
+  }
+  // Verify Fritsch-Carlson (1980) monotonicity conditions on every interval
+  for (let i = 0; i < sp.x.length - 1; i++) {
+    const h = sp.x[i + 1] - sp.x[i];
+    const secant = (sp.y[i + 1] - sp.y[i]) / h;
+    if (secant === 0) {
+      if (sp.m[i] !== 0 || sp.m[i + 1] !== 0) {
+        throw new Error(
+          `Invalid CytoNorm spline (${label}): flat interval [${i}, ${i + 1}] requires zero tangents`,
+        );
+      }
+    } else {
+      const alpha = sp.m[i] / secant;
+      const beta = sp.m[i + 1] / secant;
+      // Fritsch-Carlson radius-3 circle (and monotonicity domain) guard
+      if (alpha < 0 || beta < 0 || alpha * alpha + beta * beta > 9 + 1e-4) {
+        throw new Error(
+          `Invalid CytoNorm spline (${label}): tangents on interval [${i}, ${i + 1}] violate Fritsch-Carlson monotonicity bound (alpha^2 + beta^2 = ${(alpha * alpha + beta * beta).toFixed(4)} > 9)`,
+        );
+      }
     }
   }
 }
@@ -654,8 +719,14 @@ export function assertValidCytoNormModel(model: unknown): asserts model is CytoN
   if (m.schemaVersion !== '1.0.0') {
     throw new Error(`Unsupported CytoNorm model schemaVersion "${String(m.schemaVersion)}"`);
   }
+  if (m.method !== undefined && m.method !== 'cytonorm-quantile-pchip') {
+    throw new Error(`Unsupported CytoNorm model method "${String(m.method)}"`);
+  }
   if (!Array.isArray(m.channels) || m.channels.length === 0 || m.channels.some((c) => typeof c !== 'string' || !c)) {
     throw new Error('Invalid CytoNorm model: channels must be a non-empty string array');
+  }
+  if (new Set(m.channels).size !== m.channels.length) {
+    throw new Error('Invalid CytoNorm model: channels must not contain duplicates');
   }
   const d = m.channels.length;
   if (!m.transforms || typeof m.transforms !== 'object') {
@@ -665,6 +736,7 @@ export function assertValidCytoNormModel(model: unknown): asserts model is CytoN
     if (!Object.hasOwn(m.transforms, ch) || !m.transforms[ch] || typeof m.transforms[ch] !== 'object') {
       throw new Error(`Invalid CytoNorm model: missing transform spec for channel "${ch}"`);
     }
+    assertInvertibleTransform(ch, m.transforms[ch]);
   }
   if (!Array.isArray(m.centroids) || m.centroids.length === 0) {
     throw new Error('Invalid CytoNorm model: centroids must be a non-empty 2D array');
@@ -679,10 +751,15 @@ export function assertValidCytoNormModel(model: unknown): asserts model is CytoN
   if (!Array.isArray(m.batches) || m.batches.length === 0) {
     throw new Error('Invalid CytoNorm model: batches must be a non-empty array');
   }
+  const seenBatchIds = new Set<string>();
   for (const b of m.batches) {
     if (!b || typeof b !== 'object' || typeof b.batchId !== 'string' || !b.batchId) {
       throw new Error('Invalid CytoNorm model: each batch requires a non-empty batchId');
     }
+    if (seenBatchIds.has(b.batchId)) {
+      throw new Error(`Invalid CytoNorm model: duplicate batchId "${b.batchId}"`);
+    }
+    seenBatchIds.add(b.batchId);
     if (!Array.isArray(b.globalSplines) || b.globalSplines.length !== d) {
       throw new Error(`Invalid CytoNorm model: batch "${b.batchId}" globalSplines length must equal ${d}`);
     }
@@ -768,7 +845,9 @@ export function applyCytoNorm(
         deltaSum[j] += warped - v;
         deltaCount[j]++;
         // Below a log floor the transform is flat; shift with the floor so ranks are kept.
-        out[start + i] = raw < floorRaw ? raw + (inverse(warped) - floorRaw) : inverse(warped);
+        // Clamp inverse output to finite Float32 bounds so extreme tail extrapolation never overflows to +/-Infinity (P2-FC-2).
+        const invRaw = raw < floorRaw ? raw + (inverse(warped) - floorRaw) : inverse(warped);
+        out[start + i] = clampFloat32FiniteOutput(invRaw);
       }
     }
   }

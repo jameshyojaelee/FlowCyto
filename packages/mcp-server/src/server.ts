@@ -20,6 +20,7 @@ import {
   evaluateGateDag,
   executeCytoTool,
   exportOsiPopulationHandoffV2,
+  exportOsiSvgPanelHandoffV2,
   exportPrismPzfx,
   exportStatsTable,
   OsiHandoffError,
@@ -591,15 +592,17 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       yChannel: { type: 'string', description: 'Optional Y-axis channel (omit for 1D histogram)' },
       xTransform: TRANSFORM_SPEC_JSON_SCHEMA,
       yTransform: TRANSFORM_SPEC_JSON_SCHEMA,
-      format: { type: 'string', enum: ['svg', 'pdf', 'png', 'ascii'] },
+      format: { type: 'string', enum: ['svg', 'pdf', 'png', 'ascii', 'osi-handoff-v2'] },
       plotType: { type: 'string', enum: ['density', 'contour', 'histogram'] },
       theme: { type: 'string', enum: ['light', 'dark'] },
       colormap: { type: 'string', enum: ['viridis', 'turbo', 'plasma', 'magma', 'jet'] },
       gateId: { type: 'string', description: 'Existing workspace gate ID to subset plotted events' },
       excludeQc: { type: 'boolean', description: 'Exclude PeacoQC-flagged events identically to stats' },
+      toApp: { type: 'string', description: 'Target OSI consumer slug when format="osi-handoff-v2" (default "figsmith")' },
+      label: { type: 'string', description: 'Optional envelope label when format="osi-handoff-v2"' },
       outPath: {
         type: 'string',
-        description: 'Optional workspace-contained path to write plot directly to disk and return { outPath, bytes }',
+        description: 'Optional workspace-contained path (or vault directory when format="osi-handoff-v2") to write plot directly to disk',
       },
     },
     required: ['xChannel'],
@@ -1559,12 +1562,15 @@ function assertNoDotPrefixedSegments(relPath: string): string[] {
 function assertSafeOutputTarget(
   toolName: 'plot' | 'convert',
   relOut: string,
-  convertTarget?: string,
+  convertOrPlotTarget?: string,
 ): void {
   assertNoDotPrefixedSegments(relOut);
   const lower = relOut.toLowerCase();
   const ext = path.extname(lower);
   if (toolName === 'plot') {
+    if (convertOrPlotTarget === 'osi-handoff-v2' && (ext === '' || ext === '.json' || ext === '.svg')) {
+      return;
+    }
     if (!ALLOWED_PLOT_OUT_EXTS.has(ext)) {
       throw new SecurityError(
         `Disallowed plot output extension "${ext || '(none)'}"; allowed: .svg, .pdf, .png, .txt`,
@@ -1573,6 +1579,7 @@ function assertSafeOutputTarget(
     }
     return;
   }
+  const convertTarget = convertOrPlotTarget;
   if (convertTarget === 'anndata') {
     if (ext !== '') {
       throw new SecurityError(
@@ -1803,28 +1810,104 @@ export class FlowCytoMcpEngine {
     this.datasetAccessOrder.set(key, ++this.accessCounter);
   }
 
-  private enforceDatasetCacheLimit(trackEvictedInto?: Set<string>): void {
+  private enforceDatasetCacheLimit(trackEvictedInto?: Set<string>, protectedKey?: string): void {
     while (this.context.datasets.size > this.maxCachedDatasets) {
       let evictKey: string | undefined;
       let lowestSeq = Infinity;
+
+      // 1. Prefer evicting unpinned non-active transient datasets first so load_folder / load_workspace
+      //    cohorts are protected against transient inspect/qc/singleStainMap loads (P0-FC-1).
       for (const k of this.context.datasets.keys()) {
-        if (k === this.context.activeSampleId) continue;
+        if (k === protectedKey || k === this.context.activeSampleId || this.cohortPinnedSampleIds.has(k)) {
+          continue;
+        }
         const seq = this.datasetAccessOrder.get(k) ?? 0;
         if (seq < lowestSeq) {
           lowestSeq = seq;
           evictKey = k;
         }
       }
+
+      // 2. Next prefer evicting an unpinned activeSampleId (if distinct from protectedKey) before touching pinned cohort entries.
+      if (
+        evictKey === undefined &&
+        this.context.activeSampleId !== undefined &&
+        this.context.activeSampleId !== protectedKey &&
+        this.context.datasets.has(this.context.activeSampleId) &&
+        !this.cohortPinnedSampleIds.has(this.context.activeSampleId)
+      ) {
+        evictKey = this.context.activeSampleId;
+      }
+
+      // 3. Fallback: if only pinned cohort datasets remain above maxCachedDatasets, evict oldest non-protected
+      //    pinned entry AND record it in evictedWorkspaceSampleIds so implicit cohort tools fail closed instead of
+      //    silently analyzing a truncated N - k cohort!
+      if (evictKey === undefined) {
+        lowestSeq = Infinity;
+        for (const k of this.context.datasets.keys()) {
+          if (k === protectedKey || k === this.context.activeSampleId) continue;
+          const seq = this.datasetAccessOrder.get(k) ?? 0;
+          if (seq < lowestSeq) {
+            lowestSeq = seq;
+            evictKey = k;
+          }
+        }
+      }
+      if (evictKey === undefined) {
+        for (const k of this.context.datasets.keys()) {
+          if (k !== protectedKey) {
+            evictKey = k;
+            break;
+          }
+        }
+      }
       if (evictKey === undefined) {
         evictKey = this.context.datasets.keys().next().value;
       }
       if (evictKey === undefined) break;
+
+      const wasCohortPinned = this.cohortPinnedSampleIds.has(evictKey);
       this.context.datasets.delete(evictKey);
       this.datasetAccessOrder.delete(evictKey);
       this.samplePaths.delete(evictKey);
       this.cohortPinnedSampleIds.delete(evictKey);
+      if (wasCohortPinned) {
+        this.evictedWorkspaceSampleIds.add(evictKey);
+      }
       trackEvictedInto?.add(evictKey);
     }
+  }
+
+  private persistOsiVaultHandoffDir(
+    baseAbsDir: string,
+    envelope: { handoffId: string; fileName: string },
+    envelopeCanonicalJson: string,
+    payloadBytes: Uint8Array,
+  ): { bundleRelDir: string; bytes: number } {
+    const handoffDir = path.join(baseAbsDir, envelope.handoffId);
+    const payloadDir = path.join(handoffDir, 'payload');
+    const receiptsDir = path.join(handoffDir, 'receipts');
+    for (const dir of [baseAbsDir, handoffDir, payloadDir, receiptsDir]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new SecurityError(`SYMLINK_REFUSED: Refusing to write handoff bundle inside symlink "${dir}"`, 400);
+      }
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(dir, 0o700);
+        } catch {
+          // ignore on restricted filesystems
+        }
+      }
+    }
+    let totalBytes = 0;
+    totalBytes += writeFileAtomic(path.join(handoffDir, 'envelope.json'), envelopeCanonicalJson);
+    totalBytes += writeFileAtomic(path.join(payloadDir, envelope.fileName), payloadBytes);
+    return {
+      bundleRelDir: this.toRelativePath(handoffDir),
+      bytes: totalBytes,
+    };
   }
 
   private persistArtifactFile(
@@ -1860,7 +1943,7 @@ export class FlowCytoMcpEngine {
       this.samplePaths.set(key, relPath);
       this.allKnownSamplePaths.set(key, relPath);
     }
-    this.enforceDatasetCacheLimit(trackEvictedInto);
+    this.enforceDatasetCacheLimit(trackEvictedInto, key);
   }
 
   private findSampleRef(ds: FcsDataset, sampleKey?: string) {
@@ -2566,7 +2649,16 @@ export class FlowCytoMcpEngine {
         403,
       );
     }
-    if (this.evictedWorkspaceSampleIds.size > 0 && !Array.isArray(args.baselineIds)) {
+    const hasExplicitArms =
+      Array.isArray(args.baselineIds) &&
+      args.baselineIds.length > 0 &&
+      Array.isArray(args.treatmentIds) &&
+      args.treatmentIds.length > 0;
+    if (
+      this.evictedWorkspaceSampleIds.size > 0 &&
+      args.includeComparison !== false &&
+      !hasExplicitArms
+    ) {
       throw new Error(
         `SAMPLE_CACHE_LIMIT_EXCEEDED: ${this.evictedWorkspaceSampleIds.size} workspace sample(s) exceeded maxCachedDatasets=${this.maxCachedDatasets}; refusing partial cohort publish.`,
       );
@@ -3091,14 +3183,43 @@ export class FlowCytoMcpEngine {
 
             const toolName = rawName as CytoToolName;
 
-            // P0-FC-1: Enforce count_processed == count_requested before auto-loading cohort sample lists
+            // P0-FC-1 & P1-FC-2: Enforce count_processed == count_requested before auto-loading cohort sample lists
+            // AND preflight singleStainMap / unstainedId / fmoSampleId / diff sample caps before mutating datasets.
+            const simultaneousCallRefs = new Set<string>();
+            for (const singleField of ['filePath', 'sampleId', 'leftId', 'rightId', 'fmoSampleId', 'unstainedId', 'unstained'] as const) {
+              const v = args[singleField];
+              if (typeof v === 'string' && v.trim().length > 0 && !(toolName === 'diff' && args.kind === 'workspace') && toolName !== 'migrate') {
+                simultaneousCallRefs.add(v.trim());
+              }
+            }
+            if (
+              (toolName === 'compensate' || toolName === 'unmix') &&
+              args.singleStainMap &&
+              typeof args.singleStainMap === 'object' &&
+              !Array.isArray(args.singleStainMap)
+            ) {
+              for (const [ch, refVal] of Object.entries(args.singleStainMap as Record<string, unknown>)) {
+                if (ch === '__proto__' || ch === 'constructor' || ch === 'prototype') continue;
+                if (typeof refVal === 'string' && refVal.trim().length > 0) {
+                  simultaneousCallRefs.add(refVal.trim());
+                }
+              }
+              if (simultaneousCallRefs.size > 0 && !args.sampleId && !args.filePath && this.context.activeSampleId) {
+                simultaneousCallRefs.add(this.context.activeSampleId);
+              }
+            }
+            if (simultaneousCallRefs.size > this.maxCachedDatasets) {
+              this.assertCohortFitsCap(simultaneousCallRefs.size, toolName);
+            }
+
             if (
               toolName === 'analyze_study' ||
               toolName === 'compare_samples' ||
               toolName === 'cohort_highdim' ||
               toolName === 'cohort_stats' ||
               toolName === 'batch_normalize' ||
-              toolName === 'stats'
+              toolName === 'stats' ||
+              toolName === 'notion_export'
             ) {
               const requestedCohortIds = new Set<string>();
               for (const listField of ['sampleIds', 'baselineIds', 'treatmentIds'] as const) {
@@ -3120,20 +3241,25 @@ export class FlowCytoMcpEngine {
                   }
                 }
               }
+              const isSingleSampleStats =
+                toolName === 'stats' &&
+                ((typeof args.sampleId === 'string' && args.sampleId.length > 0) ||
+                  (typeof args.filePath === 'string' && args.filePath.length > 0) ||
+                  args.format !== 'osi-handoff-v2');
+              const isNonCohortNotionExport =
+                toolName === 'notion_export' &&
+                (args.includeComparison === false ||
+                  (Array.isArray(args.baselineIds) &&
+                    args.baselineIds.length > 0 &&
+                    Array.isArray(args.treatmentIds) &&
+                    args.treatmentIds.length > 0));
+
               if (requestedCohortIds.size > 0) {
-                const netNewCohort = [...requestedCohortIds].filter(
-                  (cid) => !this.context.datasets.has(cid) || this.demoSampleIds.has(cid),
-                ).length;
-                const currentNonDemo = [...this.context.datasets.keys()].filter(
-                  (k) => !this.demoSampleIds.has(k),
-                ).length;
-                this.assertCohortFitsCap(
-                  Math.max(requestedCohortIds.size, currentNonDemo + netNewCohort),
-                  toolName,
-                );
+                this.assertCohortFitsCap(requestedCohortIds.size, toolName);
               } else if (
                 this.evictedWorkspaceSampleIds.size > 0 &&
-                !(toolName === 'stats' && typeof args.sampleId === 'string' && args.sampleId.length > 0)
+                !isSingleSampleStats &&
+                !isNonCohortNotionExport
               ) {
                 throw new Error(
                   `SAMPLE_CACHE_LIMIT_EXCEEDED (DATASET_CAP_EXCEEDED): ${toolName} cannot run on an implicit partial cohort because ${this.evictedWorkspaceSampleIds.size} workspace sample(s) (${[...this.evictedWorkspaceSampleIds].join(', ')}) were evicted above maxCachedDatasets=${this.maxCachedDatasets}. Raise maxCachedDatasets or pass explicit sampleIds.`,
@@ -3141,13 +3267,23 @@ export class FlowCytoMcpEngine {
               }
             }
             if (
+              toolName === 'apply_template' &&
+              this.evictedWorkspaceSampleIds.size > 0 &&
+              typeof args.sampleId !== 'string' &&
+              typeof args.filePath !== 'string'
+            ) {
+              throw new Error(
+                `SAMPLE_CACHE_LIMIT_EXCEEDED (DATASET_CAP_EXCEEDED): apply_template requires an explicit sampleId when ${this.evictedWorkspaceSampleIds.size} workspace sample(s) (${[...this.evictedWorkspaceSampleIds].join(', ')}) were evicted above maxCachedDatasets=${this.maxCachedDatasets}.`,
+              );
+            }
+            if (
               (toolName === 'compensate' || toolName === 'unmix') &&
               typeof args.outputSampleId === 'string' &&
               args.outputSampleId.length > 0 &&
               !this.context.datasets.has(args.outputSampleId) &&
-              this.cohortPinnedSampleIds.size >= this.maxCachedDatasets
+              simultaneousCallRefs.size + 1 > this.maxCachedDatasets
             ) {
-              this.assertCohortFitsCap(this.context.datasets.size + 1, toolName);
+              this.assertCohortFitsCap(simultaneousCallRefs.size + 1, toolName);
             }
 
             // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
@@ -3167,12 +3303,17 @@ export class FlowCytoMcpEngine {
               assertSafeOutputTarget(
                 toolName as 'plot' | 'convert',
                 relOut,
-                typeof args.to === 'string' ? args.to : undefined,
+                toolName === 'plot'
+                  ? (typeof args.format === 'string' ? args.format : undefined)
+                  : (typeof args.to === 'string' ? args.to : undefined),
               );
-              if (toolName === 'convert' && args.to === 'anndata') {
+              if (
+                (toolName === 'convert' && args.to === 'anndata') ||
+                (toolName === 'plot' && args.format === 'osi-handoff-v2' && path.extname(relOut) === '')
+              ) {
                 if (fs.existsSync(safeOut) && !fs.statSync(safeOut).isDirectory()) {
                   throw new SecurityError(
-                    `Convert target "anndata" outPath "${relOut}" already exists as a non-directory`,
+                    `Output directory target "${relOut}" already exists as a non-directory`,
                     400,
                   );
                 }
@@ -3349,7 +3490,95 @@ export class FlowCytoMcpEngine {
             }
 
             let rawResult: any;
-            if (toolName === 'plot' && args.format === 'png') {
+            if (toolName === 'plot' && args.format === 'osi-handoff-v2') {
+              const parsedPlot = TOOL_SCHEMAS.plot.parse(args);
+              if (parsedPlot.xChannel.trim().length === 0) {
+                throw new Error('plot xChannel must not be empty');
+              }
+              const { key: plotKey, dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
+              const {
+                dataset: ds,
+                compensated,
+                compMatrix,
+                unmixed,
+                unmixingModel,
+              } = this.getEvaluatedDataset(rawDs, plotKey);
+              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              let mask: Uint8Array | null = rootMask;
+              if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
+                const ev = evaluateGateDag(ds, this.context.workspace.gates, {
+                  transforms: this.context.workspace.transforms,
+                  rootMask,
+                });
+                mask = ev.masks.get(parsedPlot.gateId) ?? null;
+                if (!mask) {
+                  throw new Error(`Gate "${parsedPlot.gateId}" not found in workspace`);
+                }
+              }
+              const maskDigest = computeMaskDigest(mask, ds.eventCount);
+              const xIdx = resolveChannelIndex(ds, parsedPlot.xChannel);
+              const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
+              const xTransform =
+                parsedPlot.xTransform ??
+                this.context.workspace.transforms[xChName] ??
+                this.context.workspace.transforms[parsedPlot.xChannel];
+
+              let yChName = parsedPlot.yChannel;
+              let yTransform = parsedPlot.yTransform;
+              if (parsedPlot.yChannel) {
+                const yIdx = resolveChannelIndex(ds, parsedPlot.yChannel);
+                yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
+                yTransform =
+                  yTransform ??
+                  this.context.workspace.transforms[yChName] ??
+                  this.context.workspace.transforms[parsedPlot.yChannel];
+              }
+
+              let rawFileBytes: Uint8Array | undefined;
+              const relSamplePath = this.samplePaths.get(plotKey);
+              if (relSamplePath) {
+                try {
+                  const safeSamplePath = resolveSafeWorkspacePath(this.workspaceRoot, relSamplePath);
+                  if (fs.existsSync(safeSamplePath) && fs.statSync(safeSamplePath).isFile()) {
+                    rawFileBytes = readFileBytesZeroCopy(safeSamplePath);
+                  }
+                } catch {
+                  rawFileBytes = undefined;
+                }
+              }
+
+              const bundle = exportOsiSvgPanelHandoffV2({
+                dataset: ds,
+                rawDataset: rawDs,
+                rawFileBytes,
+                plot: {
+                  xChannel: xChName,
+                  yChannel: yChName,
+                  xTransform,
+                  yTransform,
+                  plotType: parsedPlot.plotType,
+                  theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
+                  colormap: parsedPlot.colormap as ColormapName | undefined,
+                  gates: this.context.workspace.gates,
+                  mask,
+                },
+                toApp: parsedPlot.toApp ?? 'figsmith',
+                label: parsedPlot.label,
+                compensation: compensated ? compMatrix : undefined,
+                unmixing: unmixed ? unmixingModel : undefined,
+              });
+              rawResult = {
+                format: 'osi-handoff-v2',
+                maskDigest,
+                payloadContract: bundle.envelope.payloadContract,
+                envelope: bundle.envelope,
+                envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+                envelopeSha256: bundle.envelopeSha256,
+                cleanSha256: bundle.envelope.cleanSha256,
+                payloadBytes: bundle.payloadBytes,
+                content: bundle.payload,
+              };
+            } else if (toolName === 'plot' && args.format === 'png') {
               const parsedPlot = TOOL_SCHEMAS.plot.parse({ ...args, format: 'svg' });
               if (parsedPlot.xChannel.trim().length === 0) {
                 throw new Error('plot xChannel must not be empty');
@@ -3873,45 +4102,139 @@ export class FlowCytoMcpEngine {
             if (validatedOut !== undefined) {
               const { safeOut, relOut } = validatedOut;
               let writtenBytes = 0;
-              if (rawResult && rawResult.bytes instanceof Uint8Array) {
-                writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
-              } else if (rawResult && typeof rawResult.content === 'string') {
-                writtenBytes = writeFileAtomic(safeOut, rawResult.content);
-              } else if (rawResult && rawResult.bundle && typeof rawResult.bundle === 'object') {
-                const bundle = rawResult.bundle as {
-                  eventsCsv: string;
-                  metadataJson: string;
-                  exportAnnDataScript: string;
-                  loadFlowKitScript: string;
+              let effectiveRelOut = relOut;
+              if (
+                toolName === 'plot' &&
+                rawResult?.format === 'osi-handoff-v2' &&
+                path.extname(relOut) === '' &&
+                rawResult.envelope &&
+                typeof rawResult.envelopeCanonicalJson === 'string' &&
+                rawResult.payloadBytes instanceof Uint8Array
+              ) {
+                const persisted = this.persistOsiVaultHandoffDir(
+                  safeOut,
+                  rawResult.envelope as { handoffId: string; fileName: string },
+                  rawResult.envelopeCanonicalJson,
+                  rawResult.payloadBytes,
+                );
+                effectiveRelOut = persisted.bundleRelDir;
+                writtenBytes = persisted.bytes;
+                safeResult = {
+                  format: 'osi-handoff-v2',
+                  payloadContract: rawResult.payloadContract,
+                  maskDigest: rawResult.maskDigest,
+                  envelope: rawResult.envelope,
+                  envelopeCanonicalJson: rawResult.envelopeCanonicalJson,
+                  envelopeSha256: rawResult.envelopeSha256,
+                  cleanSha256: rawResult.cleanSha256,
+                  outPath: effectiveRelOut,
+                  bytes: writtenBytes,
                 };
-                fs.mkdirSync(safeOut, { recursive: true });
-                writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
-                writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
-                writtenBytes += writeFileAtomic(
-                  path.join(safeOut, 'export_anndata.py'),
-                  bundle.exportAnnDataScript,
-                );
-                writtenBytes += writeFileAtomic(
-                  path.join(safeOut, 'load_flowkit.py'),
-                  bundle.loadFlowKitScript,
-                );
               } else {
-                writtenBytes = writeFileAtomic(safeOut, JSON.stringify(sanitizeForJson(rawResult), null, 2));
+                if (
+                  toolName === 'plot' &&
+                  rawResult?.format === 'osi-handoff-v2' &&
+                  relOut.toLowerCase().endsWith('.json')
+                ) {
+                  writtenBytes = writeFileAtomic(
+                    safeOut,
+                    JSON.stringify(
+                      {
+                        format: 'osi-handoff-v2',
+                        payloadContract: rawResult.payloadContract,
+                        maskDigest: rawResult.maskDigest,
+                        envelope: rawResult.envelope,
+                        envelopeCanonicalJson: rawResult.envelopeCanonicalJson,
+                        envelopeSha256: rawResult.envelopeSha256,
+                        cleanSha256: rawResult.cleanSha256,
+                      },
+                      null,
+                      2,
+                    ),
+                  );
+                } else if (rawResult && rawResult.bytes instanceof Uint8Array) {
+                  writtenBytes = writeFileAtomic(safeOut, rawResult.bytes);
+                } else if (rawResult && typeof rawResult.content === 'string') {
+                  writtenBytes = writeFileAtomic(safeOut, rawResult.content);
+                } else if (rawResult && rawResult.bundle && typeof rawResult.bundle === 'object') {
+                  const bundle = rawResult.bundle as {
+                    eventsCsv: string;
+                    metadataJson: string;
+                    exportAnnDataScript: string;
+                    loadFlowKitScript: string;
+                  };
+                  fs.mkdirSync(safeOut, { recursive: true });
+                  writtenBytes += writeFileAtomic(path.join(safeOut, 'events.csv'), bundle.eventsCsv);
+                  writtenBytes += writeFileAtomic(path.join(safeOut, 'metadata.json'), bundle.metadataJson);
+                  writtenBytes += writeFileAtomic(
+                    path.join(safeOut, 'export_anndata.py'),
+                    bundle.exportAnnDataScript,
+                  );
+                  writtenBytes += writeFileAtomic(
+                    path.join(safeOut, 'load_flowkit.py'),
+                    bundle.loadFlowKitScript,
+                  );
+                } else {
+                  writtenBytes = writeFileAtomic(safeOut, JSON.stringify(sanitizeForJson(rawResult), null, 2));
+                }
+                safeResult = {
+                  format: rawResult?.format ?? args.to ?? args.format,
+                  ...(typeof rawResult?.payloadContract === 'string'
+                    ? { payloadContract: rawResult.payloadContract }
+                    : {}),
+                  ...(rawResult?.envelope ? { envelope: rawResult.envelope } : {}),
+                  ...(typeof rawResult?.envelopeCanonicalJson === 'string'
+                    ? { envelopeCanonicalJson: rawResult.envelopeCanonicalJson }
+                    : {}),
+                  ...(typeof rawResult?.envelopeSha256 === 'string'
+                    ? { envelopeSha256: rawResult.envelopeSha256 }
+                    : {}),
+                  ...(typeof rawResult?.cleanSha256 === 'string'
+                    ? { cleanSha256: rawResult.cleanSha256 }
+                    : {}),
+                  ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
+                  ...(typeof rawResult?.eventCount === 'number' ? { eventCount: rawResult.eventCount } : {}),
+                  ...(typeof rawResult?.parentEventCount === 'number'
+                    ? { parentEventCount: rawResult.parentEventCount }
+                    : {}),
+                  ...(rawResult?.gateId !== undefined ? { gateId: rawResult.gateId } : {}),
+                  ...(rawResult?.gateName !== undefined ? { gateName: rawResult.gateName } : {}),
+                  ...(typeof rawResult?.excludeQc === 'boolean' ? { excludeQc: rawResult.excludeQc } : {}),
+                  ...(typeof rawResult?.compensated === 'boolean' ? { compensated: rawResult.compensated } : {}),
+                  ...(typeof rawResult?.unmixed === 'boolean' ? { unmixed: rawResult.unmixed } : {}),
+                  outPath: effectiveRelOut,
+                  bytes: writtenBytes,
+                };
               }
+            } else if (
+              toolName === 'plot' &&
+              rawResult?.format === 'osi-handoff-v2' &&
+              rawResult.envelope &&
+              typeof rawResult.envelopeCanonicalJson === 'string' &&
+              rawResult.payloadBytes instanceof Uint8Array
+            ) {
+              const artifactsBase = path.resolve(this.canonicalRoot(), '.flowcyto-artifacts/handoff');
+              const persisted = this.persistOsiVaultHandoffDir(
+                artifactsBase,
+                rawResult.envelope as { handoffId: string; fileName: string },
+                rawResult.envelopeCanonicalJson,
+                rawResult.payloadBytes,
+              );
               safeResult = {
-                format: rawResult?.format ?? args.to ?? args.format,
-                ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
-                ...(typeof rawResult?.eventCount === 'number' ? { eventCount: rawResult.eventCount } : {}),
-                ...(typeof rawResult?.parentEventCount === 'number'
-                  ? { parentEventCount: rawResult.parentEventCount }
-                  : {}),
-                ...(rawResult?.gateId !== undefined ? { gateId: rawResult.gateId } : {}),
-                ...(rawResult?.gateName !== undefined ? { gateName: rawResult.gateName } : {}),
-                ...(typeof rawResult?.excludeQc === 'boolean' ? { excludeQc: rawResult.excludeQc } : {}),
-                ...(typeof rawResult?.compensated === 'boolean' ? { compensated: rawResult.compensated } : {}),
-                ...(typeof rawResult?.unmixed === 'boolean' ? { unmixed: rawResult.unmixed } : {}),
-                outPath: relOut,
-                bytes: writtenBytes,
+                format: 'osi-handoff-v2',
+                payloadContract: rawResult.payloadContract,
+                xChannel: args.xChannel,
+                yChannel: args.yChannel,
+                maskDigest: rawResult.maskDigest,
+                envelope: rawResult.envelope,
+                envelopeCanonicalJson: rawResult.envelopeCanonicalJson,
+                envelopeSha256: rawResult.envelopeSha256,
+                cleanSha256: rawResult.cleanSha256,
+                outPath: persisted.bundleRelDir,
+                bytes: persisted.bytes,
+                ...(this.privacyTier === 'summary_only'
+                  ? { privacyTier: 'summary_only', inlineImageOmitted: true }
+                  : { svg: rawResult.content }),
               };
             } else if (toolName === 'plot' && args.format === 'png' && rawResult?.bytes instanceof Uint8Array) {
               const pngBytes: Uint8Array = rawResult.bytes;

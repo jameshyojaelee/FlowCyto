@@ -37,15 +37,110 @@ export interface OsiPickedFile {
 }
 
 export interface OsiHandoffPayload {
+  schemaVersion?: string;
   handoffId: string;
+  fromStudio: string;
+  toStudio: string;
+  fromApp?: string;
+  toApp?: string;
+  mimeType: string;
+  label: string;
+  artifactId?: string;
+  fileName: string;
+  filePath: string;
+  createdAtIso: string;
+  payloadContract?: string;
+  rawSha256?: string;
+  cleanSha256?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface OsiCreateHandoffInput {
   fromStudio: string;
   toStudio: string;
   mimeType: string;
   label: string;
   fileName: string;
-  filePath: string;
-  createdAtIso: string;
+  bytesBase64: string;
   metadata?: Record<string, unknown>;
+  payloadContract?:
+    | 'osi.panel.svg/1'
+    | 'osi.panel.svg-raster/1'
+    | 'osi.panel.png/1'
+    | 'osi.table/1'
+    | 'osi.plate/1'
+    | 'osi.roi/1'
+    | 'osi.design/1';
+  cleanSha256?: string;
+  sourceSha256?: string;
+  sourceUri?: string;
+  sourceRev?: string;
+  appVersion?: string;
+  recipeSha256?: string;
+  rawInputSha256s?: string[];
+  runId?: string;
+  designRef?: string;
+  calibration?: Record<string, unknown>;
+  styleContract?: Record<string, unknown>;
+  attachedFiles?: Array<{
+    path: string;
+    name: string;
+    mimeType: string;
+    sha256: string;
+    sizeBytes: number;
+  }>;
+}
+
+function isPathLikeOsiToken(tok: string): boolean {
+  if (!tok) return false;
+  if (tok.includes('\\')) return true;
+  if (tok.startsWith('/') || tok.startsWith('~/')) return true;
+  if (tok.length >= 3 && /^[A-Za-z]$/.test(tok[0]) && tok.slice(1, 3) === ':/') return true;
+  return /^file:/i.test(tok);
+}
+
+/**
+ * Normalize an OSI v2 handoff label to canonical NFC, free of control characters,
+ * lone UTF-16 surrogates, and absolute path/URI prefixes (`osi-core::handoff::has_absolute`).
+ */
+export function sanitizeOsiBridgeLabel(raw: string, fallback = 'FlowCyto Handoff'): string {
+  const safeChars = Array.from(raw)
+    .map((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp >= 0xd800 && cp <= 0xdfff ? '\ufffd' : ch;
+    })
+    .join('');
+  const tokens = safeChars
+    .normalize('NFC')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+    .replace(/\\/g, '-')
+    .split(/\s+/)
+    .filter((t) => t.length > 0)
+    .map((tok) => {
+      let cur = tok;
+      for (let pass = 0; pass < 16 && isPathLikeOsiToken(cur); pass++) {
+        if (cur === '/' || cur === '~/' || /^file:\/*$/i.test(cur)) {
+          cur = 'item';
+          break;
+        }
+        if (cur.startsWith('~/')) cur = cur.slice(2);
+        else if (cur.startsWith('/')) cur = cur.replace(/^\/+/, '');
+        else if (cur.length >= 3 && /^[A-Za-z]$/.test(cur[0]) && cur.slice(1, 3) === ':/') {
+          cur = cur.slice(3);
+        } else if (/^file:/i.test(cur)) cur = cur.replace(/^file:\/*/i, '');
+        else break;
+      }
+      return cur && !isPathLikeOsiToken(cur) ? cur : 'item';
+    });
+  let joined = tokens.join(' ').trim();
+  if (!joined) joined = fallback;
+  if (joined.length > 512) {
+    let end = 512;
+    const prev = joined.charCodeAt(end - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) end--;
+    joined = joined.slice(0, end).trim() || fallback;
+  }
+  return joined;
 }
 
 export type HapticStyle = 'light' | 'medium' | 'heavy' | 'selection' | 'success' | 'warning';
@@ -166,16 +261,14 @@ export async function osiSaveOrShareFile(
   });
 }
 
-export async function osiCreateHandoff(input: {
-  fromStudio: string;
-  toStudio: string;
-  mimeType: string;
-  label: string;
-  fileName: string;
-  bytesBase64: string;
-  metadata?: Record<string, unknown>;
-}): Promise<OsiHandoffPayload> {
-  return invokeOsiPlatform<OsiHandoffPayload>('create_handoff', { input });
+export async function osiCreateHandoff(
+  input: OsiCreateHandoffInput,
+): Promise<OsiHandoffPayload> {
+  const sanitizedInput: OsiCreateHandoffInput = {
+    ...input,
+    label: sanitizeOsiBridgeLabel(input.label),
+  };
+  return invokeOsiPlatform<OsiHandoffPayload>('create_handoff', { input: sanitizedInput });
 }
 
 export function isNewerVersion(latestTag: string, currentVersion: string): boolean {

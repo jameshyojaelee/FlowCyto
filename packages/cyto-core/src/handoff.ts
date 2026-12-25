@@ -47,9 +47,20 @@ const MAX_OSI_HANDOFF_BYTES = 512 * 1024 * 1024;
 const UUID_ANY_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const UUID_V7_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const APP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const MIME_TYPE_RE =
-  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}(; *[A-Za-z0-9_.-]+=[ -~]+)*$/;
-const FILE_NAME_RE = /^[^.\\/:\x00-\x1f\x7f][^\\/:\x00-\x1f\x7f]*$/;
+const MIME_BASE_RE =
+  /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
+const MIME_PARAM_RE = /^ *[A-Za-z0-9_.-]+=[ -~]+$/;
+const FILE_NAME_RE = /^[^.\\/:\x00-\x1f\x7f-\x9f][^\\/:\x00-\x1f\x7f-\x9f]*$/;
+
+function isValidOsiMimeType(mime: string): boolean {
+  if (mime.length === 0 || mime.length > 512) return false;
+  const parts = mime.split(';');
+  if (!MIME_BASE_RE.test(parts[0])) return false;
+  for (let i = 1; i < parts.length; i++) {
+    if (!MIME_PARAM_RE.test(parts[i])) return false;
+  }
+  return true;
+}
 const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 const SHA256_ANY_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const DESIGN_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -426,7 +437,7 @@ export function validateOsiHandoffV2Envelope(
       `Unsupported payloadContract "${String(env.payloadContract)}"`,
     );
   }
-  if (typeof env.mimeType !== 'string' || !MIME_TYPE_RE.test(env.mimeType)) {
+  if (typeof env.mimeType !== 'string' || !isValidOsiMimeType(env.mimeType)) {
     throw new OsiHandoffError(
       'HANDOFF_INVALID_ENVELOPE',
       `Invalid RFC 2045 mimeType "${String(env.mimeType)}"`,
@@ -456,6 +467,10 @@ export function validateOsiHandoffV2Envelope(
     env.fileName.length > 255 ||
     !FILE_NAME_RE.test(env.fileName) ||
     CONTROL_CHAR_RE.test(env.fileName) ||
+    hasLoneSurrogate(env.fileName) ||
+    env.fileName.normalize('NFC') !== env.fileName ||
+    env.fileName.endsWith('.') ||
+    env.fileName.endsWith(' ') ||
     env.fileName === '.' ||
     env.fileName === '..' ||
     env.fileName.toLowerCase() === 'envelope.json' ||
@@ -566,6 +581,12 @@ export function validateOsiHandoffV2Envelope(
         throw new OsiHandoffError(
           'HANDOFF_INVALID_ENVELOPE',
           'calibration.umPerPx must be null when status is "refused"',
+        );
+      }
+      if (cal.umPerExportedPx !== undefined) {
+        throw new OsiHandoffError(
+          'HANDOFF_INVALID_ENVELOPE',
+          'calibration.umPerExportedPx is disallowed when status is "refused"',
         );
       }
     } else if (typeof cal.umPerPx !== 'number' || !Number.isFinite(cal.umPerPx) || cal.umPerPx <= 0) {
@@ -1763,24 +1784,60 @@ export function exportOsiPopulationHandoffV2(
   };
 }
 
+function truncateUtf16Safe(str: string, maxUnits: number): string {
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  if (end > 0) {
+    const prev = str.charCodeAt(end - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      end--;
+    }
+  }
+  return str.slice(0, end);
+}
+
+function sanitizeOsiPathToken(tok: string): string {
+  let cur = tok.replace(/\\/g, '-');
+  // Iteratively strip chained path prefixes such as "/file:secret", "~/file:///x", "C:/Users/..."
+  for (let pass = 0; pass < 16 && hasOsiAbsolutePathToken(cur); pass++) {
+    if (cur === '/' || cur === '~/' || /^file:\/*$/i.test(cur)) {
+      cur = 'item';
+      break;
+    }
+    if (cur.startsWith('~/')) {
+      cur = cur.slice(2);
+    } else if (cur.startsWith('/')) {
+      cur = cur.replace(/^\/+/, '');
+    } else if (cur.length >= 3 && /^[A-Za-z]$/.test(cur[0]) && cur.slice(1, 3) === ':/') {
+      cur = cur.slice(3);
+    } else if (/^file:/i.test(cur)) {
+      cur = cur.replace(/^file:\/*/i, '');
+    } else {
+      break;
+    }
+  }
+  if (!cur || hasOsiAbsolutePathToken(cur)) return 'item';
+  return cur;
+}
+
 function sanitizeAutoEnvelopeLabel(raw: string): string {
-  const cleaned = raw
+  const withoutLoneSurrogates = Array.from(raw)
+    .map((ch) => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp >= 0xd800 && cp <= 0xdfff ? '\ufffd' : ch;
+    })
+    .join('');
+  const cleaned = withoutLoneSurrogates
     .normalize('NFC')
     .replace(CONTROL_CHAR_RE, ' ')
     .replace(/\\/g, '-')
     .split(/\s+/)
     .filter((tok) => tok.length > 0)
-    .map((tok) => {
-      if (tok === '/') return '-';
-      if (tok.startsWith('~/')) return tok.slice(2) || 'workspace';
-      if (tok.startsWith('/')) return tok.replace(/^\/+/, '') || 'item';
-      if (tok.slice(1, 3) === ':/') return tok.slice(3) || 'drive';
-      if (/^file:/i.test(tok)) return tok.replace(/^file:\/*/i, '') || 'file';
-      return tok;
-    })
+    .map(sanitizeOsiPathToken)
     .join(' ')
     .trim();
-  return (cleaned || 'FlowCyto Summary').slice(0, 512);
+  const safe = truncateUtf16Safe(cleaned || 'FlowCyto Summary', 512).trim();
+  return safe && !hasOsiAbsolutePathToken(safe) ? safe : 'FlowCyto Summary';
 }
 // Exact osi-core::svg_firewall element & attribute allowlists (P0-XS-4)
 const OSI_CORE_SVG_ELEMENTS: ReadonlyMap<string, string> = new Map([
@@ -1955,6 +2012,36 @@ function isOsiHarmlessAttr(name: string, value: string): boolean {
 const OSI_PAINT_URL_RE = /^url\(#([A-Za-z0-9_.-]+)\)( none)?$/;
 const OSI_COLOR_FN_RE = /^(rgba?|hsla?)\([0-9 ,.%]+\)$/;
 
+const OSI_NUMERIC_GEOM_ATTRS = new Set([
+  'viewBox',
+  'width',
+  'height',
+  'x',
+  'y',
+  'dx',
+  'dy',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'cx',
+  'cy',
+  'r',
+  'rx',
+  'ry',
+  'fx',
+  'fy',
+  'fr',
+  'opacity',
+  'stroke-width',
+  'stroke-opacity',
+  'fill-opacity',
+  'stroke-miterlimit',
+  'stroke-dashoffset',
+  'font-size',
+  'stop-opacity',
+]);
+
 function isOsiSafeAttrValue(name: string, value: string): boolean {
   if (
     /[\\:;@!<{}`]/.test(value) ||
@@ -1963,6 +2050,12 @@ function isOsiSafeAttrValue(name: string, value: string): boolean {
     (value.includes('/') && name !== 'font') ||
     (value.split('"').length - 1) % 2 !== 0 ||
     (value.split("'").length - 1) % 2 !== 0
+  ) {
+    return false;
+  }
+  if (
+    OSI_NUMERIC_GEOM_ATTRS.has(name) &&
+    /(?:^|[^A-Za-z])(?:nan|infinity|inf)(?:$|[^A-Za-z])/i.test(value)
   ) {
     return false;
   }
@@ -2120,6 +2213,68 @@ function decodeBase64StrictBytes(b64: string): Uint8Array | null {
   return Uint8Array.from(out);
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function computePngCrc32(bytes: Uint8Array, start: number, end: number): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    crc = PNG_CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+const MAX_PNG_DECODED_BYTES = 32 * 1024 * 1024;
+
+function validatePngIhdr(bytes: Uint8Array, dataStart: number): boolean {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + dataStart, 13);
+  const width = dv.getUint32(0, false);
+  const height = dv.getUint32(4, false);
+  const bitDepth = bytes[dataStart + 8];
+  const colorType = bytes[dataStart + 9];
+  const compression = bytes[dataStart + 10];
+  const filter = bytes[dataStart + 11];
+  const interlace = bytes[dataStart + 12];
+
+  if (width === 0 || height === 0) return false;
+  if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) return false;
+
+  let samplesPerPixel = 0;
+  if (colorType === 0) {
+    if (bitDepth !== 1 && bitDepth !== 2 && bitDepth !== 4 && bitDepth !== 8 && bitDepth !== 16) return false;
+    samplesPerPixel = 1;
+  } else if (colorType === 2) {
+    if (bitDepth !== 8 && bitDepth !== 16) return false;
+    samplesPerPixel = 3;
+  } else if (colorType === 3) {
+    if (bitDepth !== 1 && bitDepth !== 2 && bitDepth !== 4 && bitDepth !== 8) return false;
+    samplesPerPixel = 1;
+  } else if (colorType === 4) {
+    if (bitDepth !== 8 && bitDepth !== 16) return false;
+    samplesPerPixel = 2;
+  } else if (colorType === 6) {
+    if (bitDepth !== 8 && bitDepth !== 16) return false;
+    samplesPerPixel = 4;
+  } else {
+    return false;
+  }
+
+  const rowBits = width * samplesPerPixel * bitDepth;
+  if (!Number.isSafeInteger(rowBits)) return false;
+  const rowBytes = Math.floor((rowBits + 7) / 8);
+  const decodedBytes = (rowBytes + 1) * height;
+  return Number.isSafeInteger(decodedBytes) && decodedBytes <= MAX_PNG_DECODED_BYTES;
+}
+
 function sanitizePngDataBytes(bytes: Uint8Array): Uint8Array | null {
   const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   if (bytes.byteLength > 16 * 1024 * 1024 || bytes.byteLength < 33) return null;
@@ -2157,10 +2312,18 @@ function sanitizePngDataBytes(bytes: Uint8Array): Uint8Array | null {
       bytes[pos + 6],
       bytes[pos + 7],
     );
-    if (kind === 'acTL') return null; // Reject animated APNG matching osi-core
+    // Verify IEEE 802.3 CRC-32 over chunk type + chunk data matching osi-core (P2-1)
+    const expectedCrc = dv.getUint32(pos + 8 + len, false);
+    const actualCrc = computePngCrc32(bytes, pos + 4, pos + 8 + len);
+    if (expectedCrc !== actualCrc) return null;
+
+    // Reject all animated APNG chunks (acTL, fcTL, fdAT) matching osi-core
+    if (kind === 'acTL' || kind === 'fcTL' || kind === 'fdAT') return null;
     if (first) {
-      if (kind !== 'IHDR' || len !== 13) return null;
+      if (kind !== 'IHDR' || len !== 13 || !validatePngIhdr(bytes, pos + 8)) return null;
       first = false;
+    } else if (kind === 'IHDR') {
+      return null;
     }
     if (kind === 'IDAT') sawIdat = true;
     if (keptKinds.has(kind)) {
@@ -2377,6 +2540,74 @@ function validateAndSanitizeImageDataUri(uri: string): string {
   return `data:image/${kind};base64,${encodeBase64StdBytes(stripped)}`;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+
+function resolveElementNamespaces(
+  node: XmlNode,
+  parentNs: ReadonlyMap<string, string>,
+): { nsMap: Map<string, string>; elemNs: string | undefined } {
+  const nsMap = new Map(parentNs);
+  for (const [k, v] of Object.entries(node.attrs)) {
+    if (k === 'xmlns') {
+      nsMap.set('', v);
+    } else if (k.startsWith('xmlns:')) {
+      const prefix = k.slice(6);
+      if (!prefix || !v || prefix === 'xml' || prefix === 'xmlns') {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `Invalid XML namespace declaration "${k}" on <${node.tag}>`,
+        );
+      }
+      nsMap.set(prefix, v);
+    }
+  }
+  let elemNs: string | undefined;
+  const colonIdx = node.tag.indexOf(':');
+  if (colonIdx >= 0) {
+    const prefix = node.tag.slice(0, colonIdx);
+    const bound = nsMap.get(prefix);
+    if (!bound) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `Unbound XML namespace prefix "${prefix}" on <${node.tag}>`,
+      );
+    }
+    elemNs = bound;
+  } else {
+    elemNs = nsMap.get('');
+  }
+  for (const rawAttr of Object.keys(node.attrs)) {
+    if (rawAttr === 'xmlns' || rawAttr.startsWith('xmlns:')) continue;
+    const attrColon = rawAttr.indexOf(':');
+    if (attrColon >= 0) {
+      const attrPrefix = rawAttr.slice(0, attrColon);
+      if (!attrPrefix || !nsMap.has(attrPrefix)) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `Unbound XML attribute namespace prefix "${attrPrefix}" in "${rawAttr}" on <${node.tag}>`,
+        );
+      }
+    }
+  }
+  return { nsMap, elemNs };
+}
+
+function validateForeignSubtreeNamespaces(
+  node: XmlNode,
+  parentNs: ReadonlyMap<string, string>,
+  depth: number,
+): void {
+  if (depth > 128) {
+    throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG exceeds maximum nesting depth (128)');
+  }
+  const { nsMap } = resolveElementNamespaces(node, parentNs);
+  for (const child of node.children) {
+    validateForeignSubtreeNamespaces(child, nsMap, depth + 1);
+  }
+}
+
 export function inspectAndValidateOsiSvg(svgText: string): {
   cleanSvg: string;
   cleanSha256: string;
@@ -2387,7 +2618,7 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG payload must begin with XML/SVG markup');
   }
 
-  // 1. Raw preflight: block DTD / XXE / ENTITY declarations and non-XML-decl processing instructions
+  // 1. Raw preflight: block ENTITY/ATTLIST/ELEMENT/NOTATION declarations and non-XML-decl processing instructions
   if (/<![ \t\r\n]*(?:DOCTYPE|ENTITY|ATTLIST|ELEMENT|NOTATION)\b/i.test(trimmed)) {
     throw new OsiHandoffError(
       'HANDOFF_SVG_FIREWALL',
@@ -2402,27 +2633,25 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     );
   }
 
-  // 2. Parse complete XML AST
+  // 2. Parse complete XML AST with strict XML 1.0 well-formedness & interleaved text/element order
   let root: XmlNode;
   try {
-    root = parseXml(trimmed);
+    root = parseXml(trimmed, { strictXml10: true });
   } catch (err) {
     throw new OsiHandoffError(
       'HANDOFF_SVG_FIREWALL',
       `Malformed SVG XML: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  if (root.localName.toLowerCase() !== 'svg') {
+  const baseRootNs = new Map<string, string>([['xml', XML_NS]]);
+  const rootResolved = resolveElementNamespaces(root, baseRootNs);
+  if (
+    root.localName !== 'svg' ||
+    (rootResolved.elemNs !== undefined && rootResolved.elemNs !== SVG_NS)
+  ) {
     throw new OsiHandoffError(
       'HANDOFF_SVG_FIREWALL',
-      `SVG root element must be <svg>, got <${root.tag}>`,
-    );
-  }
-  const rootXmlns = root.attrs.xmlns;
-  if (rootXmlns !== undefined && rootXmlns !== 'http://www.w3.org/2000/svg') {
-    throw new OsiHandoffError(
-      'HANDOFF_SVG_FIREWALL',
-      `SVG root xmlns must be "http://www.w3.org/2000/svg", got "${rootXmlns}"`,
+      `SVG root element must be <svg> in "${SVG_NS}", got <${root.tag}> (${String(rootResolved.elemNs ?? 'no-ns')})`,
     );
   }
 
@@ -2431,93 +2660,116 @@ export function inspectAndValidateOsiSvg(svgText: string): {
   const ids = new Map<string, XmlNode>();
   const duplicateIds = new Set<string>();
   const sanitizedImageUris = new WeakMap<XmlNode, string>();
+  const resolvedNsCache = new WeakMap<XmlNode, { nsMap: Map<string, string>; elemNs: string | undefined }>();
   let hasEmbeddedRaster = false;
 
-  const collectKept = (node: XmlNode, depth: number, insideMeta: boolean): void => {
+  const getAttrNamespace = (rawAttrName: string, nsMap: ReadonlyMap<string, string>): string | undefined => {
+    if (rawAttrName === 'xmlns' || rawAttrName.startsWith('xmlns:')) return 'http://www.w3.org/2000/xmlns/';
+    const c = rawAttrName.indexOf(':');
+    return c >= 0 ? nsMap.get(rawAttrName.slice(0, c)) : undefined;
+  };
+
+  const collectKept = (
+    node: XmlNode,
+    parentNs: ReadonlyMap<string, string>,
+    depth: number,
+    insideMeta: boolean,
+  ): void => {
     if (depth > 128) {
       throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG exceeds maximum nesting depth (128)');
     }
-    const hasPrefix = node.tag.includes(':');
-    const prefix = hasPrefix ? node.tag.slice(0, node.tag.indexOf(':')).toLowerCase() : '';
-    // Non-svg namespace editor metadata elements (e.g. sodipodi:namedview) are dropped cleanly if not svg:
-    if (hasPrefix && prefix !== 'svg') {
-      if (
-        OSI_CORE_UNSUPPORTED_ELEMENTS.has(node.localName.toLowerCase()) ||
-        node.localName.toLowerCase() === 'script'
-      ) {
-        throw new OsiHandoffError(
-          'HANDOFF_SVG_FIREWALL',
-          `SVG contains forbidden element <${node.tag}>`,
-        );
+    const resolved = resolveElementNamespaces(node, parentNs);
+    resolvedNsCache.set(node, resolved);
+    if (resolved.elemNs !== undefined && resolved.elemNs !== SVG_NS) {
+      // Non-SVG namespace editor elements (e.g. sodipodi:namedview or spoofed xmlns:svg="http://evil")
+      // are dropped cleanly matching roxmltree + osi-core::svg_firewall.
+      for (const child of node.children) {
+        validateForeignSubtreeNamespaces(child, resolved.nsMap, depth + 1);
       }
       return;
     }
 
-    const local = node.localName.toLowerCase();
+    const origTag = node.localName;
+    const local = origTag.toLowerCase();
+    const isExactSvgElement = OSI_CORE_SVG_ELEMENTS.get(local) === origTag;
+    const isAnchor = origTag === 'a';
+    const isInertMeta = OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(origTag);
+
     if (OSI_CORE_UNSUPPORTED_ELEMENTS.has(local)) {
       throw new OsiHandoffError(
         'HANDOFF_SVG_FIREWALL',
         `SVG uses unsupported feature <${node.tag}> rejected by osi-core SVG firewall`,
       );
     }
-    if (!OSI_CORE_SVG_ELEMENTS.has(local) && !OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(local)) {
+    if (!isExactSvgElement && !isAnchor && !isInertMeta) {
       throw new OsiHandoffError(
         'HANDOFF_SVG_FIREWALL',
         `SVG contains forbidden or unknown element <${node.tag}>`,
       );
     }
 
-    const isMetaNode = local === 'metadata' || local === 'title' || local === 'desc';
-    if (insideMeta && (local === 'style' || local === 'use' || local === 'image')) {
-      throw new OsiHandoffError(
-        'HANDOFF_SVG_FIREWALL',
-        `SVG forbids <${node.tag}> nested inside metadata/title/desc`,
-      );
+    const isMetaNode = origTag === 'metadata' || origTag === 'title' || origTag === 'desc';
+    if (insideMeta || isMetaNode) {
+      for (const child of node.children) {
+        validateForeignSubtreeNamespaces(child, resolved.nsMap, depth + 1);
+      }
+      return;
     }
 
+    if (origTag === 'style') {
+      const styleText = node.content
+        ? node.content
+            .filter((item): item is { kind: 'text'; text: string } => item.kind === 'text')
+            .map((item) => item.text)
+            .join('')
+        : node.text;
+      if (styleText.trim().length > 0) {
+        validateSafeSvgCss(styleText, '<style> block');
+        parseOsiStylesheet(styleText, rules);
+      }
+      return;
+    }
+
+    let rawImageOrUseHref: string | undefined;
     for (const [rawAttrName, attrVal] of Object.entries(node.attrs)) {
+      const attrNs = getAttrNamespace(rawAttrName, resolved.nsMap);
+      const attrLocal = getXmlAttrLocalName(rawAttrName);
       const fullLower = rawAttrName.toLowerCase();
-      const attrLocal = getXmlAttrLocalName(fullLower);
-      if (fullLower.startsWith('on') || attrLocal.startsWith('on')) {
+      if (attrNs === undefined && (fullLower.startsWith('on') || attrLocal.toLowerCase().startsWith('on'))) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
           `SVG contains forbidden inline event handler attribute "${rawAttrName}"`,
         );
       }
       if (
-        attrLocal === 'src' ||
-        attrLocal === 'action' ||
-        attrLocal === 'formaction'
+        attrNs === undefined &&
+        (attrLocal.toLowerCase() === 'src' ||
+          attrLocal.toLowerCase() === 'action' ||
+          attrLocal.toLowerCase() === 'formaction')
       ) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
           `SVG contains forbidden URI attribute "${rawAttrName}"`,
         );
       }
-      if (!insideMeta && !isMetaNode && attrLocal === 'href' && fullLower !== 'xmlns:xlink') {
-        const trimmedUri = attrVal.trim();
-        if (local === 'image') {
-          sanitizedImageUris.set(node, validateAndSanitizeImageDataUri(trimmedUri));
-          hasEmbeddedRaster = true;
-        } else if (local === 'use') {
-          if (!INTERNAL_FRAGMENT_ID_RE.test(trimmedUri)) {
-            throw new OsiHandoffError(
-              'HANDOFF_SVG_FIREWALL',
-              `SVG <use> href "${trimmedUri}" must reference a valid local "#id"`,
-            );
+      const isUnprefixedHref = attrNs === undefined && attrLocal === 'href';
+      const isXlinkHref = attrNs === XLINK_NS && attrLocal === 'href';
+      if (isUnprefixedHref || isXlinkHref) {
+        if (origTag === 'image' || origTag === 'use') {
+          if (isUnprefixedHref || rawImageOrUseHref === undefined) {
+            rawImageOrUseHref = attrVal;
           }
-        } else {
+        } else if (origTag !== 'a') {
           throw new OsiHandoffError(
             'HANDOFF_SVG_FIREWALL',
             `SVG attribute "${rawAttrName}" is not permitted on <${node.tag}>`,
           );
         }
-      } else if (!insideMeta && !isMetaNode && attrLocal === 'style') {
+      } else if (attrNs === undefined && attrLocal === 'style') {
         validateSafeSvgCss(attrVal, `style attribute on <${node.tag}>`);
         parseOsiCssDeclarations(attrVal);
       } else if (
-        !insideMeta &&
-        !isMetaNode &&
+        attrNs === undefined &&
         (/url\s*\(/i.test(attrVal) || /javascript:|vbscript:|data:/i.test(attrVal))
       ) {
         validateSafeSvgCss(attrVal, `attribute "${rawAttrName}" on <${node.tag}>`);
@@ -2530,19 +2782,17 @@ export function inspectAndValidateOsiSvg(svgText: string): {
       }
     }
 
-    if (insideMeta || isMetaNode) {
-      for (const child of node.children) {
-        collectKept(child, depth + 1, true);
+    if (origTag === 'image') {
+      sanitizedImageUris.set(node, validateAndSanitizeImageDataUri((rawImageOrUseHref ?? '').trim()));
+      hasEmbeddedRaster = true;
+    } else if (origTag === 'use') {
+      const trimmedUri = (rawImageOrUseHref ?? '').trim();
+      if (!INTERNAL_FRAGMENT_ID_RE.test(trimmedUri)) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `SVG <use> href "${trimmedUri}" must reference a valid local "#id"`,
+        );
       }
-      return;
-    }
-
-    if (local === 'style') {
-      if (node.text.length > 0) {
-        validateSafeSvgCss(node.text, '<style> block');
-        parseOsiStylesheet(node.text, rules);
-      }
-      return;
     }
 
     const idVal = node.attrs.id;
@@ -2555,11 +2805,11 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     }
 
     for (const child of node.children) {
-      collectKept(child, depth + 1, false);
+      collectKept(child, resolved.nsMap, depth + 1, false);
     }
   };
 
-  collectKept(root, 0, false);
+  collectKept(root, baseRootNs, 0, false);
   // Stable sort by specificity matching osi-core::Rule::specificity
   const sortedRules = rules
     .map((r, idx) => ({ r, idx }))
@@ -2572,7 +2822,7 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     const stack: XmlNode[] = [target];
     while (stack.length > 0) {
       const cur = stack.pop()!;
-      if (cur !== target && cur.localName.toLowerCase() === 'use') {
+      if (cur !== target && cur.localName === 'use') {
         return 0;
       }
       count++;
@@ -2585,31 +2835,49 @@ export function inspectAndValidateOsiSvg(svgText: string): {
 
   // 4. Second pass: emit canonical SVG matching osi-core::Writer::emit byte-for-byte
   const outParts: string[] = [];
-  const emitNode = (node: XmlNode, depth: number): void => {
-    const hasPrefix = node.tag.includes(':');
-    const prefix = hasPrefix ? node.tag.slice(0, node.tag.indexOf(':')).toLowerCase() : '';
-    if (hasPrefix && prefix !== 'svg') return;
+  const emitNode = (node: XmlNode, depth: number, parentOrigTag: string | null): void => {
+    const resolved = resolvedNsCache.get(node);
+    if (!resolved) return;
+    if (resolved.elemNs !== undefined && resolved.elemNs !== SVG_NS) return;
 
-    const local = node.localName.toLowerCase();
-    if (OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(local)) return;
-    const canonicalName = OSI_CORE_SVG_ELEMENTS.get(local);
-    if (!canonicalName) {
+    const origTag = node.localName;
+    if (OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(origTag)) return;
+
+    const inText = parentOrigTag === 'text' || parentOrigTag === 'tspan';
+    const canonicalName =
+      origTag === 'a'
+        ? inText
+          ? 'tspan'
+          : 'g'
+        : OSI_CORE_SVG_ELEMENTS.get(origTag.toLowerCase());
+    if (!canonicalName || (origTag !== 'a' && canonicalName !== origTag)) {
       throw new OsiHandoffError(
         'HANDOFF_SVG_FIREWALL',
         `SVG element <${node.tag}> cannot be emitted cleanly`,
       );
     }
 
+    const resolveNodeHref = (): string => {
+      if (Object.prototype.hasOwnProperty.call(node.attrs, 'href')) {
+        return node.attrs.href;
+      }
+      for (const [k, v] of Object.entries(node.attrs)) {
+        if (getAttrNamespace(k, resolved.nsMap) === XLINK_NS && getXmlAttrLocalName(k) === 'href') {
+          return v;
+        }
+      }
+      return '';
+    };
+
     let resolvedHref: string | undefined;
     if (canonicalName === 'image') {
       resolvedHref = sanitizedImageUris.get(node);
       if (!resolvedHref) {
-        const rawHref = node.attrs.href ?? node.attrs['xlink:href'] ?? '';
-        resolvedHref = validateAndSanitizeImageDataUri(rawHref);
+        resolvedHref = validateAndSanitizeImageDataUri(resolveNodeHref());
         hasEmbeddedRaster = true;
       }
     } else if (canonicalName === 'use') {
-      const rawHref = (node.attrs.href ?? node.attrs['xlink:href'] ?? '').trim();
+      const rawHref = resolveNodeHref().trim();
       const targetId = rawHref.startsWith('#') ? rawHref.slice(1) : '';
       if (!isOsiLocalId(targetId) || duplicateIds.has(targetId)) {
         throw new OsiHandoffError(
@@ -2644,7 +2912,7 @@ export function inspectAndValidateOsiSvg(svgText: string): {
 
     outParts.push(`<${canonicalName}`);
     if (depth === 0) {
-      outParts.push(' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
+      outParts.push(` xmlns="${SVG_NS}" xmlns:xlink="${XLINK_NS}"`);
     }
     if (resolvedHref !== undefined) {
       outParts.push(` xlink:href="${resolvedHref}"`);
@@ -2652,19 +2920,23 @@ export function inspectAndValidateOsiSvg(svgText: string): {
 
     let inlineStyle = '';
     for (const [rawKey, value] of Object.entries(node.attrs)) {
-      if (rawKey === 'xml:space' && value === 'preserve') {
+      const attrNs = getAttrNamespace(rawKey, resolved.nsMap);
+      const attrLocal = getXmlAttrLocalName(rawKey);
+      if (attrNs === XML_NS && attrLocal === 'space' && value === 'preserve') {
         outParts.push(' xml:space="preserve"');
         continue;
       }
-      if (rawKey === 'xmlns' || rawKey.includes(':')) {
+      if (attrNs !== undefined) {
         if (
-          rawKey.toLowerCase() === 'xlink:href' &&
-          canonicalName !== 'use' &&
-          canonicalName !== 'image'
+          attrNs === XLINK_NS &&
+          attrLocal === 'href' &&
+          origTag !== 'use' &&
+          origTag !== 'image' &&
+          origTag !== 'a'
         ) {
           throw new OsiHandoffError(
             'HANDOFF_SVG_FIREWALL',
-            `SVG attribute "${rawKey}" is not permitted on <${canonicalName}>`,
+            `SVG attribute "${rawKey}" is not permitted on <${origTag}>`,
           );
         }
         continue;
@@ -2677,19 +2949,19 @@ export function inspectAndValidateOsiSvg(svgText: string): {
       ) {
         outParts.push(` ${rawKey}="${escapeOsiSvgText(value)}"`);
       } else if (
-        !(rawKey === 'href' && (canonicalName === 'use' || canonicalName === 'image')) &&
+        !(rawKey === 'href' && (origTag === 'use' || origTag === 'image' || origTag === 'a')) &&
         !isOsiHarmlessAttr(rawKey, value)
       ) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
-          `SVG attribute "${rawKey}" on <${canonicalName}> is unsupported or unsafe under osi-core SVG firewall`,
+          `SVG attribute "${rawKey}" on <${origTag}> is unsupported or unsafe under osi-core SVG firewall`,
         );
       }
     }
 
     const cssDecls: string[] = [];
     for (const rule of sortedRules) {
-      if (matchesOsiCssRule(rule, node, canonicalName)) {
+      if (matchesOsiCssRule(rule, node, origTag)) {
         cssDecls.push(...rule.css);
       }
     }
@@ -2702,35 +2974,37 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     outParts.push('>');
 
     if (canonicalName === 'text' || canonicalName === 'tspan') {
-      // Preserve mixed text/element order when node has no element children vs tspan children
-      if (node.children.length === 0) {
+      // Emit untrimmed text segments and child <tspan>/<a> elements in exact interleaved document order,
+      // matching roxmltree + osi-core::svg_firewall::Writer::emit byte-for-byte (P0-3).
+      if (node.content) {
+        for (const item of node.content) {
+          if (item.kind === 'text') {
+            if (item.text.length > 0) {
+              outParts.push(escapeOsiSvgText(item.text));
+            }
+          } else {
+            emitNode(item.node, depth + 1, origTag);
+          }
+        }
+      } else if (node.children.length === 0) {
         if (node.text.length > 0) {
           outParts.push(escapeOsiSvgText(node.text));
         }
       } else {
-        // Check if parseXml attached leading/interleaved text on node.text alongside <tspan> children
-        // Note: parseXml concatenates direct text segments of `node` into `node.text` and child elements into `node.children`.
-        // In FlowCyto SVGs (e.g. renderPillLabel: `<tspan>Name</tspan> <tspan>Pct</tspan>`), any direct text is inter-tspan spacing or standalone text.
-        if (node.text.trim().length > 0 && node.children.every((c) => c.localName.toLowerCase() !== 'tspan')) {
-          outParts.push(escapeOsiSvgText(node.text));
-        }
-        for (let ci = 0; ci < node.children.length; ci++) {
-          if (ci > 0 && node.text === ' ') {
-            outParts.push(' ');
-          }
-          emitNode(node.children[ci], depth + 1);
+        for (const child of node.children) {
+          emitNode(child, depth + 1, origTag);
         }
       }
     } else {
       for (const child of node.children) {
-        emitNode(child, depth + 1);
+        emitNode(child, depth + 1, origTag);
       }
     }
 
     outParts.push(`</${canonicalName}>`);
   };
 
-  emitNode(root, 0);
+  emitNode(root, 0, null);
   const cleanSvg = outParts.join('');
   return {
     cleanSvg,

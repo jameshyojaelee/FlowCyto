@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,7 @@ import {
   exportEventsCsv,
   exportNotionMarkdown,
   exportOsiPopulationHandoffV2,
+  exportOsiSvgPanelHandoffV2,
   exportPlotPdf,
   exportPlotSvg,
   exportPrismPzfx,
@@ -218,6 +220,9 @@ const VALUE_FLAGS = new Set([
   'out-dir',
   'design',
   'post-hoc',
+  'to-app',
+  'payload-format',
+  'label',
 ]);
 
 function resolveCliWsEndpoint(flags: Record<string, string | boolean>): {
@@ -430,6 +435,118 @@ function writeCliOutputFile(outPath: string, data: string | Uint8Array): void {
   } else {
     fs.writeFileSync(resolved, data);
   }
+}
+
+function writeCliFileAtomic0600(targetPath: string, data: string | Uint8Array): void {
+  const resolved = path.resolve(targetPath);
+  const dir = path.dirname(resolved);
+  const dirStat = fs.lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new CliError(`Refusing to write inside symlink or non-directory "${dir}"`, EXIT_ERROR);
+  }
+  try {
+    const existing = fs.lstatSync(resolved);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new CliError(`Refusing to overwrite symlink or non-regular file "${resolved}"`, EXIT_ERROR);
+    }
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(resolved)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+  let fd = -1;
+  try {
+    fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow,
+      0o600,
+    );
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.writeSync(fd, buf, 0, buf.byteLength, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+/**
+ * Write a canonical OSI v2 Vault handoff bundle directory:
+ * `<baseDir>/<handoffId>/{envelope.json, payload/<fileName>, receipts/}`
+ * with strict 0700 directories, 0600 files, and symlink refusal (P1-1).
+ */
+function writeOsiHandoffVaultBundle(
+  baseDir: string,
+  bundle: {
+    envelope: { handoffId: string; fileName: string };
+    envelopeCanonicalJson: string;
+    payloadBytes: Uint8Array;
+  },
+): { bundleDir: string; envelopePath: string; payloadPath: string; receiptsDir: string } {
+  const resolvedBase = path.resolve(baseDir);
+  if (fs.existsSync(resolvedBase)) {
+    const baseStat = fs.lstatSync(resolvedBase);
+    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      throw new CliError(
+        `Refusing to write OSI handoff Vault bundle into symlink or non-directory "${baseDir}"`,
+        EXIT_ERROR,
+      );
+    }
+  }
+  const bundleDir = path.join(resolvedBase, bundle.envelope.handoffId);
+  const payloadDir = path.join(bundleDir, 'payload');
+  const receiptsDir = path.join(bundleDir, 'receipts');
+  for (const dir of [resolvedBase, bundleDir, payloadDir, receiptsDir]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CliError(`Refusing to follow symlinked handoff directory "${dir}"`, EXIT_ERROR);
+    }
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // ignore on restricted filesystems
+      }
+    }
+  }
+  const envelopePath = path.join(bundleDir, 'envelope.json');
+  const payloadPath = path.join(payloadDir, bundle.envelope.fileName);
+  writeCliFileAtomic0600(envelopePath, bundle.envelopeCanonicalJson);
+  writeCliFileAtomic0600(payloadPath, bundle.payloadBytes);
+  return { bundleDir, envelopePath, payloadPath, receiptsDir };
+}
+
+function isVaultDirectoryOutTarget(targetPath: string, fileExts: readonly string[]): boolean {
+  if (targetPath.endsWith('/') || targetPath.endsWith('\\')) return true;
+  const resolved = path.resolve(targetPath);
+  if (fs.existsSync(resolved)) {
+    const st = fs.lstatSync(resolved);
+    if (st.isDirectory()) return true;
+  }
+  const lower = targetPath.toLowerCase();
+  return !fileExts.some((ext) => lower.endsWith(ext));
 }
 
 function recordCliProvenance(
@@ -2490,6 +2607,17 @@ export async function runCli(argv: string[]): Promise<number> {
       if (format === 'osi-handoff-v2') {
         const anyComp = !rawFlag && perSample.some((s) => s.isCompensatedData);
         const anyUnmix = !rawFlag && perSample.some((s) => s.unmixed);
+        const payloadFormatFlag = strFlag(flags, 'payload-format');
+        if (
+          payloadFormatFlag !== undefined &&
+          payloadFormatFlag !== 'json' &&
+          payloadFormatFlag !== 'csv'
+        ) {
+          throw new CliError(
+            `Invalid --payload-format "${payloadFormatFlag}" (expected json|csv)`,
+            EXIT_USAGE,
+          );
+        }
         const bundle = exportOsiPopulationHandoffV2({
           samples: perSample.map((s) => ({
             sampleId: path.basename(s.key),
@@ -2512,10 +2640,22 @@ export async function runCli(argv: string[]): Promise<number> {
           compensation: anyComp ? activeCompMatrix : undefined,
           compensationApplied: anyComp,
           unmixing: anyUnmix ? activeUnmixModel : undefined,
+          toApp: strFlag(flags, 'to-app') ?? 'sigcurve',
+          payloadFormat: (payloadFormatFlag as 'json' | 'csv' | undefined) ?? 'json',
+          label: strFlag(flags, 'label'),
         });
+        const outDirFlag = strFlag(flags, 'out-dir');
+        const vaultDirTarget =
+          outDirFlag ??
+          (outPath && isVaultDirectoryOutTarget(outPath, ['.json', '.csv']) ? outPath : undefined);
+        const writtenVault = vaultDirTarget
+          ? writeOsiHandoffVaultBundle(vaultDirTarget, bundle)
+          : undefined;
+        const singleFileOut = !vaultDirTarget ? outPath : undefined;
         const payload = {
           format: 'osi-handoff-v2',
-          outputFile: outPath ? path.basename(outPath) : null,
+          outputFile: singleFileOut ? path.basename(singleFileOut) : null,
+          bundleDir: writtenVault ? path.basename(writtenVault.bundleDir) : null,
           envelope: bundle.envelope,
           envelopeCanonicalJson: bundle.envelopeCanonicalJson,
           envelopeSha256: bundle.envelopeSha256,
@@ -2523,11 +2663,21 @@ export async function runCli(argv: string[]): Promise<number> {
           csv: bundle.csv,
         };
         const serialized = JSON.stringify(payload, null, 2);
-        if (outPath) writeCliOutputFile(outPath, serialized);
+        if (singleFileOut) {
+          if (singleFileOut.toLowerCase().endsWith('.csv')) {
+            writeCliOutputFile(singleFileOut, bundle.csv);
+          } else {
+            writeCliOutputFile(singleFileOut, serialized);
+          }
+        }
         emitOutput(
           parsed,
           payload,
-          outPath ? `Wrote osi-handoff-v2 bundle to ${outPath}` : serialized,
+          writtenVault
+            ? `Wrote osi-handoff-v2 Vault bundle to ${writtenVault.bundleDir}`
+            : singleFileOut
+              ? `Wrote osi-handoff-v2 bundle to ${singleFileOut}`
+              : serialized,
         );
         return EXIT_OK;
       }
@@ -3073,7 +3223,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'plot': {
       if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii] [--gate <id>] [--exclude-qc]',
+          'Usage: flowcyto plot <sample.fcs> --x <ch> [--y <ch>] [--format svg|png|pdf|ascii|osi-handoff-v2] [--gate <id>] [--exclude-qc]',
           EXIT_USAGE,
         );
       }
@@ -3083,11 +3233,13 @@ export async function runCli(argv: string[]): Promise<number> {
       const ws = loadWorkspaceOrNew(parsed.workspacePath);
       const rawFlag = Boolean(flags.raw);
       const excludeQc = Boolean(flags['exclude-qc']);
-      const rawDs = loadDatasetFile(positionals[0]);
-      const ds = maybeCompensateDataset(rawDs, ws, rawFlag, {
+      const { dataset: rawDs, fileBytes: rawFileBytes } = loadDatasetFileWithBytes(positionals[0]);
+      const prep = prepareDatasetForEvaluation(rawDs, ws, {
+        rawFlag,
         hasExplicitWorkspace: hasExistingWs,
         sampleKey: path.basename(positionals[0]),
       });
+      const ds = prep.dataset;
       const xChannel = strFlag(flags, 'x') ?? ds.channels[0].name;
       const yChannel = strFlag(flags, 'y');
       const format = strFlag(flags, 'format') ?? 'svg';
@@ -3184,7 +3336,71 @@ export async function runCli(argv: string[]): Promise<number> {
         );
         return EXIT_OK;
       }
-      throw new CliError(`Unsupported plot format "${format}" (expected svg|png|pdf|ascii)`, EXIT_USAGE);
+      if (format === 'osi-handoff-v2') {
+        const bundle = exportOsiSvgPanelHandoffV2({
+          dataset: ds,
+          rawDataset: rawDs,
+          rawFileBytes,
+          plot: {
+            xChannel: xChName,
+            yChannel: yChName,
+            xTransform,
+            yTransform,
+            theme,
+            plotType,
+            colormap,
+            gates: ws.gates,
+            mask,
+          },
+          toApp: strFlag(flags, 'to-app') ?? 'figsmith',
+          label: strFlag(flags, 'label'),
+          compensation: !rawFlag && prep.compensated ? prep.compMatrix : undefined,
+          unmixing: !rawFlag && prep.unmixed ? prep.unmixingModel : undefined,
+        });
+        const outDirFlag = strFlag(flags, 'out-dir');
+        const vaultDirTarget =
+          outDirFlag ??
+          (outPath && isVaultDirectoryOutTarget(outPath, ['.json', '.svg']) ? outPath : undefined);
+        const writtenVault = vaultDirTarget
+          ? writeOsiHandoffVaultBundle(vaultDirTarget, bundle)
+          : undefined;
+        const singleFileOut = !vaultDirTarget ? outPath : undefined;
+        const payload = {
+          format: 'osi-handoff-v2',
+          excludeQc,
+          maskDigest,
+          payloadContract: bundle.envelope.payloadContract,
+          outputFile: singleFileOut ? path.basename(singleFileOut) : null,
+          bundleDir: writtenVault ? path.basename(writtenVault.bundleDir) : null,
+          envelope: bundle.envelope,
+          envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+          envelopeSha256: bundle.envelopeSha256,
+          cleanSha256: bundle.envelope.cleanSha256,
+          svg: bundle.payload,
+        };
+        const serialized = JSON.stringify(payload, null, 2);
+        if (singleFileOut) {
+          if (singleFileOut.toLowerCase().endsWith('.svg')) {
+            writeCliOutputFile(singleFileOut, bundle.payload);
+          } else {
+            writeCliOutputFile(singleFileOut, serialized);
+          }
+        }
+        emitOutput(
+          parsed,
+          payload,
+          writtenVault
+            ? `Wrote osi-handoff-v2 SVG Vault bundle to ${writtenVault.bundleDir}`
+            : singleFileOut
+              ? `Wrote osi-handoff-v2 SVG handoff to ${singleFileOut}`
+              : serialized,
+        );
+        return EXIT_OK;
+      }
+      throw new CliError(
+        `Unsupported plot format "${format}" (expected svg|png|pdf|ascii|osi-handoff-v2)`,
+        EXIT_USAGE,
+      );
     }
 
     case 'convert': {

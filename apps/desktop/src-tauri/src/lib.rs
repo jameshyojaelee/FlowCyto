@@ -2493,9 +2493,10 @@ pub fn run() {
                     let _ = state.set_vault_root(&vault_dir);
                 }
 
-                // Start embedded localhost WS bridge on :47831
+                // Start embedded localhost WS bridge on :47831 and persist owner-only 0600 ~/.flowcyto/ws-bridge.json
                 match tauri::async_runtime::block_on(WsBridgeHandle::start(DEFAULT_WS_PORT)) {
-                    Ok(bridge) => {
+                    Ok(mut bridge) => {
+                        let _ = bridge.persist_default_runtime();
                         if let Ok(mut guard) = state.ws_bridge.lock() {
                             *guard = Some(bridge);
                         }

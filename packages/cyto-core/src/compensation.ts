@@ -17,7 +17,17 @@ export const SPILLOVER_CONDITION_WARN_THRESHOLD = 1_000;
 /** Default 2-norm condition number above which spillover matrices are refused as critically ill-conditioned. */
 export const SPILLOVER_CONDITION_MAX_THRESHOLD = 1e12;
 
+/** Maximum 2-norm condition number permitted for full or reduced spectral signature matrices before refusal / unobservability flagging. */
+export const SPECTRAL_SIGNATURE_MAX_CONDITION_NUMBER = 1e8;
+
 const FLOAT32_MAX_FINITE = 3.4028234663852886e38;
+
+function clampFloat32Finite(val: number): number {
+  if (!Number.isFinite(val)) return val;
+  if (val > FLOAT32_MAX_FINITE) return FLOAT32_MAX_FINITE;
+  if (val < -FLOAT32_MAX_FINITE) return -FLOAT32_MAX_FINITE;
+  return val;
+}
 
 export type SpilloverErrorCode =
   | 'SPILLOVER_EMPTY'
@@ -2211,6 +2221,179 @@ export interface SpectralUnmixResult {
   /** Per-event RMS spectral unmixing residual */
   rmsResiduals: Float32Array;
   meanRmsResidual: number;
+  /** 2-norm condition number of the full D x F signature matrix */
+  conditionNumber: number;
+  /** Count of events with partial detector dropouts that rendered endmembers unobservable or ill-conditioned */
+  unobservableEventCount: number;
+  /** Metrology & numerical conditioning warnings */
+  warnings: string[];
+}
+
+interface ReducedDetectorPlan {
+  valid: boolean;
+  activeDets: Int32Array;
+  MredFlat: Float64Array;
+  Pred: Float64Array;
+  Gred: Float64Array[];
+  conditionNumber: number;
+}
+
+const MAX_REDUCED_PATTERN_CACHE = 4096;
+
+function solveWeightedQrInPlace(
+  Mflat: Float64Array,
+  activeDets: Int32Array | null,
+  m: number,
+  F: number,
+  y: Float64Array,
+  sqrtW: Float64Array,
+  Rbuf: Float64Array,
+  rhsBuf: Float64Array,
+  vBuf: Float64Array,
+  xOut: Float64Array,
+): boolean {
+  for (let i = 0; i < m; i++) {
+    const d = activeDets ? activeDets[i] : i;
+    const sw = sqrtW[d];
+    const mOff = d * F;
+    const rOff = i * F;
+    for (let f = 0; f < F; f++) {
+      Rbuf[rOff + f] = sw * Mflat[mOff + f];
+    }
+    rhsBuf[i] = sw * y[d];
+  }
+
+  for (let k = 0; k < F; k++) {
+    let normSq = 0;
+    for (let i = k; i < m; i++) {
+      const val = Rbuf[i * F + k];
+      normSq += val * val;
+    }
+    const norm = Math.sqrt(normSq);
+    if (!(norm > 0)) return false;
+    const x0 = Rbuf[k * F + k];
+    const alpha = x0 >= 0 ? -norm : norm;
+    const v0 = x0 - alpha;
+    vBuf[k] = v0;
+    let vNormSq = v0 * v0;
+    for (let i = k + 1; i < m; i++) {
+      const vi = Rbuf[i * F + k];
+      vBuf[i] = vi;
+      vNormSq += vi * vi;
+    }
+    if (!(vNormSq > 0)) continue;
+    const beta = 2 / vNormSq;
+
+    Rbuf[k * F + k] = alpha;
+    for (let i = k + 1; i < m; i++) Rbuf[i * F + k] = 0;
+    for (let j = k + 1; j < F; j++) {
+      let dot = 0;
+      for (let i = k; i < m; i++) dot += vBuf[i] * Rbuf[i * F + j];
+      const scale = beta * dot;
+      for (let i = k; i < m; i++) Rbuf[i * F + j] -= scale * vBuf[i];
+    }
+    let rhsDot = 0;
+    for (let i = k; i < m; i++) rhsDot += vBuf[i] * rhsBuf[i];
+    const rhsScale = beta * rhsDot;
+    for (let i = k; i < m; i++) rhsBuf[i] -= rhsScale * vBuf[i];
+  }
+
+  let maxDiag = 0;
+  let minDiag = Infinity;
+  for (let k = 0; k < F; k++) {
+    const ad = Math.abs(Rbuf[k * F + k]);
+    if (!Number.isFinite(ad)) return false;
+    if (ad > maxDiag) maxDiag = ad;
+    if (ad < minDiag) minDiag = ad;
+  }
+  if (!(maxDiag > 0) || minDiag <= 1e-8 * maxDiag) {
+    return false;
+  }
+
+  for (let i = F - 1; i >= 0; i--) {
+    let sum = rhsBuf[i];
+    const rRow = i * F;
+    for (let j = i + 1; j < F; j++) {
+      sum -= Rbuf[rRow + j] * xOut[j];
+    }
+    const sol = sum / Rbuf[rRow + i];
+    if (!Number.isFinite(sol)) return false;
+    xOut[i] = sol;
+  }
+  return true;
+}
+
+function buildReducedDetectorPlan(
+  Mflat: Float64Array,
+  F: number,
+  activeDets: Int32Array,
+  maxCond: number,
+): ReducedDetectorPlan {
+  const m = activeDets.length;
+  const empty = (): ReducedDetectorPlan => ({
+    valid: false,
+    activeDets,
+    MredFlat: new Float64Array(0),
+    Pred: new Float64Array(0),
+    Gred: [],
+    conditionNumber: Infinity,
+  });
+  if (m < F) return empty();
+
+  const MredFlat = new Float64Array(m * F);
+  const MredRows: number[][] = new Array(m);
+  for (let i = 0; i < m; i++) {
+    const d = activeDets[i];
+    const srcOff = d * F;
+    const dstOff = i * F;
+    const row = new Array<number>(F);
+    for (let f = 0; f < F; f++) {
+      const v = Mflat[srcOff + f];
+      MredFlat[dstOff + f] = v;
+      row[f] = v;
+    }
+    MredRows[i] = row;
+  }
+
+  for (let f = 0; f < F; f++) {
+    let colNormSq = 0;
+    for (let i = 0; i < m; i++) {
+      const v = MredFlat[i * F + f];
+      colNormSq += v * v;
+    }
+    if (!(colNormSq > 0)) return empty();
+  }
+
+  const cond = matrixConditionNumber(MredRows);
+  if (!Number.isFinite(cond) || cond > maxCond) {
+    return empty();
+  }
+
+  let Pred: Float64Array;
+  try {
+    Pred = computeQrPseudoinverse(MredFlat, m, F);
+  } catch {
+    return empty();
+  }
+
+  const Gred: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
+  for (let i = 0; i < F; i++) {
+    for (let j = i; j < F; j++) {
+      let s = 0;
+      for (let r = 0; r < m; r++) s += MredFlat[r * F + i] * MredFlat[r * F + j];
+      Gred[i][j] = s;
+      Gred[j][i] = s;
+    }
+  }
+
+  return {
+    valid: true,
+    activeDets,
+    MredFlat,
+    Pred,
+    Gred,
+    conditionNumber: cond,
+  };
 }
 
 /**
@@ -2305,6 +2488,7 @@ export function unmixSpectral(
   options?: {
     detectorNoiseVariance?: readonly number[];
     detectorGains?: readonly number[];
+    maxConditionNumber?: number;
   },
 ): SpectralUnmixResult {
   const { detectors, endmembers, signatures } = model;
@@ -2357,6 +2541,47 @@ export function unmixSpectral(
     }
   }
 
+  const maxConditionNumber =
+    options?.maxConditionNumber !== undefined
+      ? options.maxConditionNumber
+      : SPECTRAL_SIGNATURE_MAX_CONDITION_NUMBER;
+  if (!Number.isFinite(maxConditionNumber) || maxConditionNumber < 1) {
+    throw new Error(
+      `Invalid maxConditionNumber option (${String(options?.maxConditionNumber)}); expected finite number >= 1`,
+    );
+  }
+
+  // Upfront rank & 2-norm condition-number validation across ALL 3 methods (ols, wls, nnls) (P0-FC-2)
+  for (let f = 0; f < F; f++) {
+    let colNormSq = 0;
+    for (let d = 0; d < D; d++) {
+      const v = Mflat[d * F + f];
+      colNormSq += v * v;
+    }
+    if (!(colNormSq > 0)) {
+      throw new Error(
+        `Spectral signature matrix is singular: endmember "${endmembers[f]}" (column ${f}) is all zeros`,
+      );
+    }
+  }
+  const P = computeQrPseudoinverse(Mflat, D, F);
+  const fullConditionNumber = matrixConditionNumber(signatures);
+  if (!Number.isFinite(fullConditionNumber)) {
+    throw new Error('Spectral signature matrix is singular or rank-deficient');
+  }
+  if (fullConditionNumber > maxConditionNumber) {
+    throw new Error(
+      `Spectral signature matrix is critically ill-conditioned (conditionNumber=${fullConditionNumber.toExponential(3)} > ${maxConditionNumber.toExponential(1)}); remove collinear fluorophores before unmixing`,
+    );
+  }
+
+  const warnings: string[] = [];
+  if (fullConditionNumber > SPILLOVER_CONDITION_WARN_THRESHOLD) {
+    warnings.push(
+      `Spectral signature matrix has elevated condition number (${fullConditionNumber.toFixed(1)} > ${SPILLOVER_CONDITION_WARN_THRESHOLD}); expect increased spillover spreading error.`,
+    );
+  }
+
   // Precompute Gram matrix G = M^T M (F x F)
   const G: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
   for (let i = 0; i < F; i++) {
@@ -2368,21 +2593,54 @@ export function unmixSpectral(
     }
   }
 
+  const reducedPlanCache = new Map<string | number, ReducedDetectorPlan>();
+  const activeDetScratch = new Int32Array(D);
+  const getReducedPlan = (yVec: Float64Array, finiteCount: number): ReducedDetectorPlan => {
+    let key: string | number;
+    if (D <= 52) {
+      let maskNum = 0;
+      let bit = 1;
+      let k = 0;
+      for (let d = 0; d < D; d++) {
+        if (Number.isFinite(yVec[d])) {
+          maskNum += bit;
+          activeDetScratch[k++] = d;
+        }
+        bit *= 2;
+      }
+      key = maskNum;
+    } else {
+      let k = 0;
+      const parts: number[] = [];
+      for (let d = 0; d < D; d++) {
+        if (Number.isFinite(yVec[d])) {
+          activeDetScratch[k++] = d;
+          parts.push(d);
+        }
+      }
+      key = parts.join(',');
+    }
+    const cached = reducedPlanCache.get(key);
+    if (cached) return cached;
+    const activeCopy = Int32Array.from(activeDetScratch.subarray(0, finiteCount));
+    const plan = buildReducedDetectorPlan(Mflat, F, activeCopy, maxConditionNumber);
+    if (reducedPlanCache.size < MAX_REDUCED_PATTERN_CACHE) {
+      reducedPlanCache.set(key, plan);
+    }
+    return plan;
+  };
+
   // Allocate unmixed endmember columns
   const unmixedCols: Float32Array[] = Array.from({ length: F }, () => new Float32Array(n));
   const rmsResiduals = new Float32Array(n);
   const invSqrtD = 1 / Math.sqrt(Math.max(1, D));
   let sumRms = 0;
   let validRmsCount = 0;
+  let unobservableEventCount = 0;
 
   if (method === 'ols') {
-    const P = computeQrPseudoinverse(Mflat, D, F);
-
     const y = new Float64Array(D);
     const x = new Float64Array(F);
-    const Gred = new Float64Array(F * F);
-    const cred = new Float64Array(F);
-    const aug = new Float64Array(F * (F + 1));
 
     for (let e = 0; e < n; e++) {
       let finiteD = 0;
@@ -2398,7 +2656,7 @@ export function unmixSpectral(
           const off = f * D;
           for (let d = 0; d < D; d++) s += P[off + d] * y[d];
           x[f] = s;
-          unmixedCols[f][e] = s;
+          unmixedCols[f][e] = clampFloat32Finite(s);
         }
         let sqErr = 0;
         for (let d = 0; d < D; d++) {
@@ -2409,53 +2667,37 @@ export function unmixSpectral(
           sqErr += diff * diff;
         }
         const rms = Math.sqrt(sqErr) * invSqrtD;
-        rmsResiduals[e] = rms;
+        rmsResiduals[e] = clampFloat32Finite(rms);
         if (Number.isFinite(rms)) {
           sumRms += rms;
           validRmsCount++;
         }
       } else if (finiteD >= F) {
-        // P1-FC2-1: Drop non-finite detector rows and solve reduced OLS on finite detectors
-        Gred.fill(0);
-        cred.fill(0);
-        for (let d = 0; d < D; d++) {
-          const yd = y[d];
-          if (!Number.isFinite(yd)) continue;
-          const mOff = d * F;
-          for (let i = 0; i < F; i++) {
-            const mdi = Mflat[mOff + i];
-            cred[i] += mdi * yd;
-            const gRow = i * F;
-            for (let j = i; j < F; j++) {
-              Gred[gRow + j] += mdi * Mflat[mOff + j];
-            }
+        const plan = getReducedPlan(y, finiteD);
+        if (!plan.valid) {
+          unobservableEventCount++;
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+          rmsResiduals[e] = Number.NaN;
+        } else {
+          const m = plan.activeDets.length;
+          for (let f = 0; f < F; f++) {
+            let s = 0;
+            const off = f * m;
+            for (let i = 0; i < m; i++) s += plan.Pred[off + i] * y[plan.activeDets[i]];
+            unmixedCols[f][e] = clampFloat32Finite(s);
           }
+          rmsResiduals[e] = Number.NaN;
         }
-        for (let i = 0; i < F; i++) {
-          for (let j = i + 1; j < F; j++) {
-            Gred[j * F + i] = Gred[i * F + j];
-          }
-        }
-        solveFlatSystemInPlace(Gred, cred, F, aug, x);
-        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
-        rmsResiduals[e] = Number.NaN;
       } else {
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
         rmsResiduals[e] = Number.NaN;
       }
     }
   } else if (method === 'wls') {
-    // Two-step Poisson-Gaussian WLS with adaptive noise floor:
-    // 1) Initial regularized OLS fit x0 = P_init * y -> fitted intensity mu_d = max(0, (M * x0)_d)
-    // 2) Variance-based weights w_d = 1 / (sigma0_d^2 + g_d * mu_d), with sigma0_d^2 scaled
-    //    adaptively from detector range / dim-event background variance (and bounded weight ratio
-    //    when detectorNoiseVariance is not explicitly provided) so bright Sony ID7000 / Aurora
-    //    detectors are never down-weighted >3000x relative to dim baseline channels.
     const sigma0Sq = new Float64Array(D);
     const gains = new Float64Array(D);
     const hasExplicitNoiseVar = Boolean(options?.detectorNoiseVariance);
 
-    // Optional dim-event empirical noise variance estimate (lowest 20% events by total signal, up to 2000 sampled)
     let dimIndices: number[] | null = null;
     if (!hasExplicitNoiseVar && n >= 100) {
       const sampleN = Math.min(2000, n);
@@ -2498,7 +2740,6 @@ export function unmixSpectral(
           for (let i = 0; i < dimIndices.length; i++) dimVals[i] = col[dimIndices[i]];
           dimVals.sort();
           const med = quantileOfSorted(dimVals, 0.5);
-          // Only treat as unstained background noise if dim subset is genuinely near baseline (< 5% range)
           if (Number.isFinite(med) && Math.abs(med) < effRange * 0.05) {
             const absDevs = new Float64Array(dimVals.length);
             for (let i = 0; i < dimVals.length; i++) absDevs[i] = Math.abs(dimVals[i] - med);
@@ -2517,47 +2758,30 @@ export function unmixSpectral(
       gains[d] = optGain !== undefined && Number.isFinite(optGain) && optGain > 0 ? optGain : 1;
     }
 
-    const Gflat = new Float64Array(F * F);
-    for (let i = 0; i < F; i++) {
-      for (let j = 0; j < F; j++) Gflat[i * F + j] = G[i][j];
-    }
-    const aug = new Float64Array(F * (F + 1));
-    const colRhs = new Float64Array(F);
-    const colSol = new Float64Array(F);
-    // Precompute regularized OLS projection P_init (F x D) so even rank-deficient models remain finite
-    const Pinit = new Float64Array(F * D);
-    for (let d = 0; d < D; d++) {
-      const mOff = d * F;
-      for (let f = 0; f < F; f++) colRhs[f] = Mflat[mOff + f];
-      solveFlatSystemInPlace(Gflat, colRhs, F, aug, colSol);
-      for (let f = 0; f < F; f++) Pinit[f * D + d] = colSol[f];
-    }
-
     const y = new Float64Array(D);
     const muBuf = new Float64Array(D);
-    const w = new Float64Array(D);
-    const Gw = new Float64Array(F * F);
-    const cw = new Float64Array(F);
+    const sqrtW = new Float64Array(D);
+    const Rbuf = new Float64Array(D * F);
+    const rhsBuf = new Float64Array(D);
+    const vBuf = new Float64Array(D);
     const x0 = new Float64Array(F);
     const x = new Float64Array(F);
 
     for (let e = 0; e < n; e++) {
-      let allFiniteY = true;
+      let finiteD = 0;
       for (let d = 0; d < D; d++) {
         const yd = detCols[d][e];
         y[d] = yd;
-        if (!Number.isFinite(yd)) allFiniteY = false;
+        if (Number.isFinite(yd)) finiteD++;
       }
 
-      if (allFiniteY) {
-        // Step 1: initial OLS abundance estimate x0 = P_init * y
+      if (finiteD === D) {
         for (let f = 0; f < F; f++) {
           let s = 0;
           const off = f * D;
-          for (let d = 0; d < D; d++) s += Pinit[off + d] * y[d];
+          for (let d = 0; d < D; d++) s += P[off + d] * y[d];
           x0[f] = Number.isFinite(s) ? s : 0;
         }
-        // Step 2: compute unbiased fitted-intensity Poisson-Gaussian weights w_d = 1 / (sigma0_eff^2 + g * mu_d)
         let maxWeightedMu = 0;
         for (let d = 0; d < D; d++) {
           let mu = 0;
@@ -2568,82 +2792,103 @@ export function unmixSpectral(
           const gMu = gains[d] * muPos;
           if (gMu > maxWeightedMu) maxWeightedMu = gMu;
         }
-        // Cap dynamic weight ratio (~25x) on bright events when explicit noise variances are omitted
         const adaptiveVarFloor = hasExplicitNoiseVar ? 0 : maxWeightedMu * 0.04;
         let maxW = 0;
         for (let d = 0; d < D; d++) {
           const baseVar = sigma0Sq[d] > adaptiveVarFloor ? sigma0Sq[d] : adaptiveVarFloor;
           const wd = 1 / (baseVar + gains[d] * muBuf[d]);
-          w[d] = wd;
+          sqrtW[d] = wd;
           if (wd > maxW) maxW = wd;
         }
-        // Normalize weights by maxW (mathematically invariant for WLS; keeps Gw well-scaled O(||M||^2))
-        if (maxW > 0) {
-          const invMaxW = 1 / maxW;
-          for (let d = 0; d < D; d++) w[d] *= invMaxW;
-        }
-      } else {
-        // Non-finite detector guard: zero non-finite detector weights, use inverse baseline variance on finite detectors
-        let maxW = 0;
+        const invMaxW = maxW > 0 ? 1 / maxW : 1;
         for (let d = 0; d < D; d++) {
-          if (!Number.isFinite(y[d])) {
-            w[d] = 0;
-          } else {
-            const wd = 1 / sigma0Sq[d];
-            w[d] = wd;
-            if (wd > maxW) maxW = wd;
-          }
+          sqrtW[d] = Math.sqrt(sqrtW[d] * invMaxW);
         }
-        if (maxW > 0) {
-          const invMaxW = 1 / maxW;
-          for (let d = 0; d < D; d++) w[d] *= invMaxW;
+        const solved = solveWeightedQrInPlace(Mflat, null, D, F, y, sqrtW, Rbuf, rhsBuf, vBuf, x);
+        if (!solved) {
+          unobservableEventCount++;
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+          rmsResiduals[e] = Number.NaN;
+          continue;
         }
-      }
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
 
-      Gw.fill(0);
-      cw.fill(0);
-      for (let d = 0; d < D; d++) {
-        const wd = w[d];
-        if (wd === 0) continue;
-        const mOff = d * F;
-        const wy = wd * y[d];
-        for (let i = 0; i < F; i++) {
-          const mdi = Mflat[mOff + i];
-          cw[i] += mdi * wy;
-          const wMdi = wd * mdi;
-          const gRow = i * F;
-          for (let j = i; j < F; j++) {
-            Gw[gRow + j] += wMdi * Mflat[mOff + j];
-          }
+        let sqErr = 0;
+        for (let d = 0; d < D; d++) {
+          let pred = 0;
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
+          const diff = y[d] - pred;
+          sqErr += diff * diff;
         }
-      }
-      for (let i = 0; i < F; i++) {
-        for (let j = i + 1; j < F; j++) {
-          Gw[j * F + i] = Gw[i * F + j];
+        const rms = Math.sqrt(sqErr * (1 / D));
+        rmsResiduals[e] = clampFloat32Finite(rms);
+        if (Number.isFinite(rms)) {
+          sumRms += rms;
+          validRmsCount++;
         }
-      }
-
-      solveFlatSystemInPlace(Gw, cw, F, aug, x);
-      for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
-
-      let sqErr = 0;
-      let finiteD = 0;
-      for (let d = 0; d < D; d++) {
-        if (Number.isFinite(y[d])) finiteD++;
-        let pred = 0;
-        const mOff = d * F;
-        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
-        const diff = y[d] - pred;
-        sqErr += diff * diff;
-      }
-      const rms = finiteD === D ? Math.sqrt(sqErr * (1 / D)) : Number.NaN;
-      if (finiteD < F) {
+      } else if (finiteD >= F) {
+        const plan = getReducedPlan(y, finiteD);
+        if (!plan.valid) {
+          unobservableEventCount++;
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+          rmsResiduals[e] = Number.NaN;
+          continue;
+        }
+        const m = plan.activeDets.length;
+        for (let f = 0; f < F; f++) {
+          let s = 0;
+          const off = f * m;
+          for (let i = 0; i < m; i++) s += plan.Pred[off + i] * y[plan.activeDets[i]];
+          x0[f] = Number.isFinite(s) ? s : 0;
+        }
+        let maxWeightedMu = 0;
+        for (let i = 0; i < m; i++) {
+          const d = plan.activeDets[i];
+          let mu = 0;
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) mu += Mflat[mOff + f] * x0[f];
+          const muPos = mu > 0 ? mu : 0;
+          muBuf[d] = muPos;
+          const gMu = gains[d] * muPos;
+          if (gMu > maxWeightedMu) maxWeightedMu = gMu;
+        }
+        const adaptiveVarFloor = hasExplicitNoiseVar ? 0 : maxWeightedMu * 0.04;
+        let maxW = 0;
+        for (let i = 0; i < m; i++) {
+          const d = plan.activeDets[i];
+          const baseVar = sigma0Sq[d] > adaptiveVarFloor ? sigma0Sq[d] : adaptiveVarFloor;
+          const wd = 1 / (baseVar + gains[d] * muBuf[d]);
+          sqrtW[d] = wd;
+          if (wd > maxW) maxW = wd;
+        }
+        const invMaxW = maxW > 0 ? 1 / maxW : 1;
+        for (let i = 0; i < m; i++) {
+          const d = plan.activeDets[i];
+          sqrtW[d] = Math.sqrt(sqrtW[d] * invMaxW);
+        }
+        const solved = solveWeightedQrInPlace(
+          Mflat,
+          plan.activeDets,
+          m,
+          F,
+          y,
+          sqrtW,
+          Rbuf,
+          rhsBuf,
+          vBuf,
+          x,
+        );
+        if (!solved) {
+          unobservableEventCount++;
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+        } else {
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
+        }
+        rmsResiduals[e] = Number.NaN;
+      } else {
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
-      }
-      rmsResiduals[e] = rms;
-      if (Number.isFinite(rms)) {
-        sumRms += rms;
-        validRmsCount++;
+        rmsResiduals[e] = Number.NaN;
       }
     }
   } else {
@@ -2652,7 +2897,6 @@ export function unmixSpectral(
     const c = new Float64Array(F);
     const x = new Float64Array(F);
     const scratch = createNnlsScratch(F);
-    const Gred: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
 
     for (let e = 0; e < n; e++) {
       let finiteD = 0;
@@ -2670,7 +2914,7 @@ export function unmixSpectral(
           for (let f = 0; f < F; f++) c[f] += Mflat[mOff + f] * yd;
         }
         solveNnlsFromGram(G, c, x, scratch);
-        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
 
         let sqErr = 0;
         for (let d = 0; d < D; d++) {
@@ -2681,41 +2925,40 @@ export function unmixSpectral(
           sqErr += diff * diff;
         }
         const rms = Math.sqrt(sqErr) * invSqrtD;
-        rmsResiduals[e] = rms;
+        rmsResiduals[e] = clampFloat32Finite(rms);
         if (Number.isFinite(rms)) {
           sumRms += rms;
           validRmsCount++;
         }
       } else if (finiteD >= F) {
-        // P1-FC2-1: Never silently collapse bright events to (0, 0) on a non-finite detector;
-        // solve reduced NNLS over the finite detectors.
-        for (let i = 0; i < F; i++) Gred[i].fill(0);
-        c.fill(0);
-        for (let d = 0; d < D; d++) {
-          const yd = y[d];
-          if (!Number.isFinite(yd)) continue;
-          const mOff = d * F;
-          for (let i = 0; i < F; i++) {
-            const mdi = Mflat[mOff + i];
-            c[i] += mdi * yd;
-            for (let j = i; j < F; j++) {
-              Gred[i][j] += mdi * Mflat[mOff + j];
-            }
+        const plan = getReducedPlan(y, finiteD);
+        if (!plan.valid) {
+          unobservableEventCount++;
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+          rmsResiduals[e] = Number.NaN;
+        } else {
+          const m = plan.activeDets.length;
+          c.fill(0);
+          for (let i = 0; i < m; i++) {
+            const yd = y[plan.activeDets[i]];
+            const mOff = i * F;
+            for (let f = 0; f < F; f++) c[f] += plan.MredFlat[mOff + f] * yd;
           }
+          solveNnlsFromGram(plan.Gred, c, x, scratch);
+          for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
+          rmsResiduals[e] = Number.NaN;
         }
-        for (let i = 0; i < F; i++) {
-          for (let j = i + 1; j < F; j++) {
-            Gred[j][i] = Gred[i][j];
-          }
-        }
-        solveNnlsFromGram(Gred, c, x, scratch);
-        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
-        rmsResiduals[e] = Number.NaN;
       } else {
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
         rmsResiduals[e] = Number.NaN;
       }
     }
+  }
+
+  if (unobservableEventCount > 0) {
+    warnings.push(
+      `${unobservableEventCount} event(s) had non-finite detector dropouts that rendered one or more endmembers unobservable or ill-conditioned (output set to NaN).`,
+    );
   }
 
   // Construct new dataset keeping non-detector channels (e.g. FSC-A, SSC-A, Time) + unmixed endmembers
@@ -2771,6 +3014,10 @@ export function unmixSpectral(
   outKeywords.FLOWCYTO_UNMIXED = 'true';
   outKeywords.FLOWCYTO_UNMIX_METHOD = method;
   outKeywords.FLOWCYTO_UNMIX_AF = String(model.includeAutofluorescence);
+  outKeywords.FLOWCYTO_UNMIX_CONDITION_NUMBER = fullConditionNumber.toPrecision(8);
+  if (unobservableEventCount > 0) {
+    outKeywords.FLOWCYTO_UNMIX_UNOBSERVABLE_EVENTS = String(unobservableEventCount);
+  }
 
   const outDataset: FcsDataset = {
     ...dataset,
@@ -2785,5 +3032,8 @@ export function unmixSpectral(
     method,
     rmsResiduals,
     meanRmsResidual: validRmsCount > 0 ? sumRms / validRmsCount : 0,
+    conditionNumber: fullConditionNumber,
+    unobservableEventCount,
+    warnings,
   };
 }

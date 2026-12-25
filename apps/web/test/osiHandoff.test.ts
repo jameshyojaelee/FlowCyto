@@ -3,8 +3,14 @@ import type { PopulationStats, SampleMetadataRow } from '@flowcyto/cyto-core';
 import {
   buildSigCurveHandoff,
   OSI_HANDOFF_PROTOCOL,
+  sendHandoffToSigCurve,
+  sendSvgPanelHandoffToFigSmith,
 } from '../src/store/sigcurveHandoff';
-import type { OsiHostContext } from '../src/store/desktop';
+import {
+  sanitizeOsiBridgeLabel,
+  type OsiCreateHandoffInput,
+  type OsiHostContext,
+} from '../src/store/desktop';
 
 describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
   const sampleStats: Array<{
@@ -123,6 +129,7 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
     });
 
     expect(payload.protocol).toBe(OSI_HANDOFF_PROTOCOL);
+    expect(payload.sourceApp).toBe('flowcyto');
     expect(payload.payloadContract).toBe('osi.table/1');
     expect(Object.hasOwn(payload, 'legacyProtocol')).toBe(false);
     expect(Object.hasOwn(payload, 'populationSnapshots')).toBe(false);
@@ -178,5 +185,157 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
   it('generalizes OsiHostContext platform across desktop and mobile OS targets', () => {
     const platforms: Array<OsiHostContext['platform']> = ['macos', 'windows', 'linux', 'ios', 'ipados'];
     expect(platforms).toHaveLength(5);
+  });
+
+  it('P1-3 & P2-2: links technical replicate tubes via technicalRepOf and keeps sampleId consistent across rowTitles, design.samples, and sampleMetadata', () => {
+    const repMetadata: SampleMetadataRow[] = [
+      { sampleId: 'tube1.fcs', sampleName: 'Donor1_Ctrl', condition: 'Control', donor: 'D1' },
+      { sampleId: 'tube2.fcs', sampleName: 'Donor1_Ctrl', condition: 'Control', donor: 'D1' },
+      { sampleId: 'tube3.fcs', sampleName: 'Donor2_Ctrl', condition: 'Control', donor: 'D2' },
+    ];
+    const repStats = [
+      { ...sampleStats[0], sampleId: 'tube1.fcs', sampleName: 'Donor1_Ctrl' },
+      { ...sampleStats[0], sampleId: 'tube2.fcs', sampleName: 'Donor1_Ctrl' },
+      { ...sampleStats[1], sampleId: 'tube3.fcs', sampleName: 'Donor2_Ctrl' },
+    ];
+    const repTable = {
+      headers: ['Sample', 'CD3+ T cells % Parent'],
+      rows: [
+        ['Donor1_Ctrl', 41.8],
+        ['Donor1_Ctrl', 42.2],
+        ['Donor2_Ctrl', 39.5],
+      ],
+    };
+
+    const payload = buildSigCurveHandoff({
+      handoffId: '12345678-1234-4234-8234-1234567890ad',
+      studyTitle: 'Tech Rep Study',
+      metricChannel: 'FITC-A',
+      groupTable: repTable,
+      sampleMetadata: repMetadata,
+      sampleStats: repStats,
+    });
+
+    expect(payload.sourceApp).toBe('flowcyto');
+    const rowTitles = payload.tables[0].rowTitles;
+    expect(new Set(rowTitles).size).toBe(3);
+    expect(payload.design.samples.map((s) => s.sampleId)).toEqual(rowTitles);
+    expect(payload.sampleMetadata!.map((s) => s.sampleId)).toEqual(rowTitles);
+    expect(payload.conditionAssignments!.map((s) => s.sampleName)).toEqual(rowTitles);
+
+    // Second replicate tube of (D1, Control) links technicalRepOf -> first tube's canonical sampleId
+    expect(payload.design.samples[0].technicalRepOf).toBeUndefined();
+    expect(payload.design.samples[1].technicalRepOf).toBe(payload.design.samples[0].sampleId);
+    expect(payload.sampleMetadata![1].technicalRepOf).toBe(payload.design.samples[0].sampleId);
+    expect(payload.design.samples[2].technicalRepOf).toBeUndefined();
+  });
+
+  it('P0-4 & P1-4: forwards top-level OSI v2 provenance/contract fields and NFC path-sanitized labels to plugin:osi-platform|create_handoff for both SigCurve and FigSmith', async () => {
+    const capturedCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const openedStudios: Array<{ slug: string; options?: { handoffId?: string } }> = [];
+    const prevWin = (globalThis as { window?: unknown }).window;
+
+    (globalThis as { window?: unknown }).window = {
+      __OSI_HOST__: {
+        schemaVersion: 1,
+        hostVersion: '2.0.0',
+        platform: 'macos',
+        studioSlug: 'flowcyto',
+        vaultRoot: '/vault',
+        safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+        applePencilConnected: false,
+        returnToHub: () => {},
+        openStudio: async (slug: string, options?: { handoffId?: string }) => {
+          openedStudios.push({ slug, options });
+        },
+      } satisfies OsiHostContext,
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          capturedCalls.push({ cmd, args });
+          if (cmd === 'plugin:osi-platform|create_handoff') {
+            return {
+              handoffId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+              fromStudio: 'flowcyto',
+              toStudio: 'sigcurve',
+              mimeType: 'application/json',
+              label: 'ok',
+              fileName: 'ok.json',
+              filePath: 'Handoff/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+              createdAtIso: '2026-12-25T00:00:00Z',
+            };
+          }
+          return { ok: true };
+        },
+      },
+    };
+
+    try {
+      const rawSha = '1'.repeat(64);
+      const recipeSha = '2'.repeat(64);
+      // Title containing NFD combining accent + chained "/file:secret" path token
+      const dirtyTitle = `Cafe\u0301 /file:secret ~/lab/study`;
+      expect(sanitizeOsiBridgeLabel(dirtyTitle)).toBe('Caf\u00e9 secret lab/study');
+
+      const sigPayload = buildSigCurveHandoff({
+        handoffId: '12345678-1234-4234-8234-1234567890ae',
+        studyTitle: dirtyTitle,
+        metricChannel: 'FITC-A',
+        groupTable,
+        sampleStats,
+        workspaceId: 'ws-77',
+        recipeSha256: recipeSha,
+        rawInputSha256s: [rawSha],
+      });
+
+      const sigRes = await sendHandoffToSigCurve(sigPayload);
+      expect(sigRes.transport).toBe('osi-handoff');
+
+      const sigCreate = capturedCalls.find(
+        (c) =>
+          c.cmd === 'plugin:osi-platform|create_handoff' &&
+          (c.args?.input as OsiCreateHandoffInput | undefined)?.toStudio === 'sigcurve',
+      );
+      const sigInput = sigCreate?.args?.input as OsiCreateHandoffInput;
+      expect(sigInput).toBeDefined();
+      expect(sigInput.payloadContract).toBe('osi.table/1');
+      expect(sigInput.sourceSha256).toBe(rawSha);
+      expect(sigInput.rawInputSha256s).toEqual([rawSha]);
+      expect(sigInput.recipeSha256).toBe(recipeSha);
+      expect(sigInput.runId).toBe('ws-77');
+      expect(sigInput.label).toBe('Caf\u00e9 secret lab/study');
+      expect(sigInput.label.normalize('NFC')).toBe(sigInput.label);
+
+      // FigSmith SVG panel handoff (P1-4)
+      const figRes = await sendSvgPanelHandoffToFigSmith({
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><text x="10" y="30"><tspan>CD4+</tspan> <tspan>58.2%</tspan></text></svg>',
+        label: '/Users/alice/CD4 Panel',
+        rawInputSha256s: [rawSha],
+        recipeSha256: recipeSha,
+        runId: 'ws-77',
+      });
+      expect(figRes.transport).toBe('osi-handoff');
+      expect(figRes.cleanSvg).toContain('<tspan>CD4+</tspan> <tspan>58.2%</tspan>');
+
+      const figCreate = capturedCalls.find(
+        (c) =>
+          c.cmd === 'plugin:osi-platform|create_handoff' &&
+          (c.args?.input as OsiCreateHandoffInput | undefined)?.toStudio === 'figsmith',
+      );
+      const figInput = figCreate?.args?.input as OsiCreateHandoffInput;
+      expect(figInput).toBeDefined();
+      expect(figInput.payloadContract).toBe('osi.panel.svg/1');
+      expect(figInput.cleanSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(figInput.sourceSha256).toBe(rawSha);
+      expect(figInput.rawInputSha256s).toEqual([rawSha]);
+      expect(figInput.recipeSha256).toBe(recipeSha);
+      expect(figInput.label).toBe('Users/alice/CD4 Panel');
+      expect(openedStudios.map((o) => o.slug)).toEqual(['sigcurve', 'figsmith']);
+    } finally {
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWin;
+      }
+    }
   });
 });
