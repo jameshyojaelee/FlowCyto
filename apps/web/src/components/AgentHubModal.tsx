@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type * as c from '@flowcyto/cyto-core';
 import { DesktopActions } from './DesktopActions';
-import { invoke, isOsiMobileHost } from '../store/desktop';
+import { invoke, isOsiMobileHost, listenOsiEvent } from '../store/desktop';
 import {
   CUSTOM_MODEL_SENTINEL,
   getCliModelPresets,
@@ -58,6 +58,14 @@ type LocalCliPromptResult = {
   exitCode?: number | null;
 };
 
+type LocalCliStreamEvent = {
+  requestId: string;
+  kind: 'status' | 'tool_start' | 'delta' | 'done' | 'error';
+  phase?: string | null;
+  tool?: string | null;
+  text?: string | null;
+};
+
 const AI_APPS = [
   { id: 'claude-desktop', label: 'Claude Desktop', hint: 'Claude Pro / Max', cliCheck: null },
   { id: 'claude-code', label: 'Claude Code', hint: 'Terminal & IDE', cliCheck: 'claude mcp list' },
@@ -98,9 +106,13 @@ export function AgentHubModal({ close }: { close: () => void }) {
   const [cliPrompt, setCliPrompt] = useState<string>('');
   const [includeContext, setIncludeContext] = useState<boolean>(true);
   const [cliRunning, setCliRunning] = useState<boolean>(false);
+  const [cliPhase, setCliPhase] = useState<string>('Thinking…');
+  const [cliElapsedMs, setCliElapsedMs] = useState<number>(0);
   const [cliReply, setCliReply] = useState<string>('');
   const [cliReplyModel, setCliReplyModel] = useState<string | null>(null);
   const [cliError, setCliError] = useState<string>('');
+  const activeCliReqIdRef = useRef<string | null>(null);
+  const cliOutputRef = useRef<HTMLPreElement | null>(null);
 
   const activeModelPresets = getCliModelPresets(selectedCli);
   const currentCliModel = resolveCliModelSelection(selectedCli, cliModels);
@@ -152,6 +164,51 @@ export function AgentHubModal({ close }: { close: () => void }) {
     void refreshAgentStatuses();
   }, [isDesktop]);
 
+  useEffect(() => {
+    if (!isDesktop) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenOsiEvent<LocalCliStreamEvent>('flowcyto://local-cli-stream', (ev) => {
+      if (disposed || !activeCliReqIdRef.current || ev.requestId !== activeCliReqIdRef.current) {
+        return;
+      }
+      if (ev.kind === 'status' && ev.phase) {
+        setCliPhase(ev.phase);
+      } else if (ev.kind === 'tool_start') {
+        setCliPhase(ev.tool ? `Running ${ev.tool}…` : (ev.phase ?? 'Running tool…'));
+      } else if (ev.kind === 'delta' && ev.text) {
+        setCliPhase('Responding…');
+        setCliReply((prev) => prev + ev.text);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isDesktop]);
+
+  useEffect(() => {
+    if (!cliRunning) {
+      setCliElapsedMs(0);
+      return;
+    }
+    const started = performance.now();
+    setCliElapsedMs(0);
+    const id = window.setInterval(() => {
+      setCliElapsedMs(Math.max(0, performance.now() - started));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [cliRunning]);
+
+  useEffect(() => {
+    if (cliRunning && cliOutputRef.current) {
+      cliOutputRef.current.scrollTop = cliOutputRef.current.scrollHeight;
+    }
+  }, [cliReply, cliRunning]);
+
   async function toggleStrictOffline(next: boolean) {
     setStrictOffline(next);
     try {
@@ -164,9 +221,12 @@ export function AgentHubModal({ close }: { close: () => void }) {
   async function submitLocalCliPrompt() {
     const trimmed = cliPrompt.trim();
     if (!trimmed || cliRunning) return;
+    const requestId = `fc-cli-${Date.now().toString(36)}`;
+    activeCliReqIdRef.current = requestId;
     setCliError('');
     setCliReply('');
     setCliReplyModel(null);
+    setCliPhase('Thinking…');
     setCliRunning(true);
     try {
       const fullPrompt = includeContext
@@ -176,6 +236,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
       const res = await invoke<LocalCliPromptResult>('run_local_cli_prompt', {
         cliId: selectedCli,
         prompt: fullPrompt,
+        requestId,
         ...(chosenModel ? { model: chosenModel } : {}),
       });
       if (!res) {
@@ -193,6 +254,7 @@ export function AgentHubModal({ close }: { close: () => void }) {
     } catch (e) {
       setCliError(e instanceof Error ? e.message : String(e));
     } finally {
+      activeCliReqIdRef.current = null;
       setCliRunning(false);
     }
   }
@@ -450,7 +512,15 @@ export function AgentHubModal({ close }: { close: () => void }) {
       {isDesktop && (
         <section className="agentCard" data-testid="desktop-local-cli-chat">
           <div className="row spread wrap">
-            <strong>Chat Directly Inside FlowCyto (Local CLI)</strong>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <strong>Chat Directly Inside FlowCyto (Local CLI)</strong>
+              {cliRunning && (
+                <span className="aiWorkingPill" data-testid="local-cli-working-pill">
+                  <span className="aiWorkingDot" aria-hidden="true" />
+                  Working · {(cliElapsedMs / 1000).toFixed(1)}s
+                </span>
+              )}
+            </div>
             <label className="smallText row" style={{ gap: 5, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -615,13 +685,34 @@ export function AgentHubModal({ close }: { close: () => void }) {
                     {cliRunning ? `Asking ${activeCliInfo?.label ?? 'CLI'}...` : `Ask ${activeCliInfo?.label ?? 'CLI'}`}
                   </button>
                 </div>
+                {cliRunning && (
+                  <div
+                    className="aiThinkingBar"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="local-cli-thinking"
+                  >
+                    <span className="aiThinkingDots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    <span className="aiThinkingPhase">
+                      <strong>{activeCliInfo?.label ?? selectedCli}</strong> · {cliPhase}
+                    </span>
+                    <span className="aiThinkingTimer">{(cliElapsedMs / 1000).toFixed(1)}s</span>
+                  </div>
+                )}
                 {cliError && (
                   <p className="warn smallText" data-testid="local-cli-error" style={{ margin: 0 }}>
                     {cliError}
                   </p>
                 )}
                 {cliReply && (
-                  <div className="diagBox" data-testid="local-cli-reply">
+                  <div
+                    className={`diagBox${cliRunning ? ' aiReplyStreaming' : ''}`}
+                    data-testid="local-cli-reply"
+                  >
                     <div className="row spread">
                       <strong>
                         {activeCliInfo?.label ?? selectedCli}
@@ -635,7 +726,10 @@ export function AgentHubModal({ close }: { close: () => void }) {
                         Copy
                       </button>
                     </div>
-                    <pre className="aiCliOutput">{cliReply}</pre>
+                    <pre ref={cliOutputRef} className="aiCliOutput">
+                      {cliReply}
+                      {cliRunning && <span className="aiStreamCursor" aria-hidden="true" />}
+                    </pre>
                   </div>
                 )}
               </>

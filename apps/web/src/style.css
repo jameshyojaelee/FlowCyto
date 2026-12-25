@@ -2450,6 +2450,109 @@ input[type='number'],
   max-height: 220px;
   overflow: auto;
 }
+.aiWorkingPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font: 600 10.5px/1.2 var(--font-mono);
+  color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 34%, transparent);
+  white-space: nowrap;
+}
+.aiWorkingDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: fc-ai-pulse 1.2s ease-in-out infinite;
+}
+.aiThinkingBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 38%, var(--line));
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--elev));
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.aiThinkingPhase {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aiThinkingTimer {
+  flex: 0 0 auto;
+  font: 11px/1 var(--font-mono);
+  color: var(--mute);
+}
+.aiThinkingDots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.aiThinkingDots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent, #2563eb);
+  animation: fc-ai-bounce 1.2s ease-in-out infinite;
+}
+.aiThinkingDots span:nth-child(2) {
+  animation-delay: 0.18s;
+}
+.aiThinkingDots span:nth-child(3) {
+  animation-delay: 0.36s;
+}
+.aiReplyStreaming {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 50%, var(--line));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #2563eb) 18%, transparent);
+}
+.aiStreamCursor {
+  display: inline-block;
+  width: 6px;
+  height: 12px;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  border-radius: 1px;
+  background: var(--accent, #2563eb);
+  animation: fc-ai-blink 0.9s steps(2, start) infinite;
+}
+@keyframes fc-ai-bounce {
+  0%, 80%, 100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2.5px);
+  }
+}
+@keyframes fc-ai-pulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+@keyframes fc-ai-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
 .aiAppGrid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
