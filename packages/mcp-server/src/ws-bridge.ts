@@ -856,7 +856,8 @@ export function readTrustedWsBridgeRuntime(
     }
 
     const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
-    fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | oNoFollow);
+    const oNonBlock = typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0;
+    fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | oNoFollow | oNonBlock);
     const openedStat = fs.fstatSync(fd);
     if (
       !openedStat.isFile() ||

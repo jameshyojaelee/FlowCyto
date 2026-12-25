@@ -1694,6 +1694,8 @@ export class FlowCytoMcpEngine {
   private readonly cohortPinnedSampleIds = new Set<string>();
   /** Workspace samples evicted during `load_workspace` when workspace exceeds `maxCachedDatasets` (P0-FC-1). */
   private readonly evictedWorkspaceSampleIds = new Set<string>();
+  /** Per-call working set of dataset keys protected against mid-call LRU self-eviction. */
+  private activeCallProtectedKeys: Set<string> | null = null;
   private accessCounter = 0;
   private readonly datasetAccessOrder = new Map<string, number>();
   private readonly compensatedCache = new WeakMap<
@@ -1810,15 +1812,45 @@ export class FlowCytoMcpEngine {
     this.datasetAccessOrder.set(key, ++this.accessCounter);
   }
 
-  private enforceDatasetCacheLimit(trackEvictedInto?: Set<string>, protectedKey?: string): void {
+  private protectCallKey(keyOrName: string | undefined): void {
+    if (!keyOrName || !this.activeCallProtectedKeys) return;
+    if (this.context.datasets.has(keyOrName)) {
+      this.activeCallProtectedKeys.add(keyOrName);
+      return;
+    }
+    const matches: string[] = [];
+    for (const [k, candidate] of this.context.datasets.entries()) {
+      if (candidate.sampleName === keyOrName) {
+        matches.push(k);
+      }
+    }
+    if (matches.length === 1) {
+      this.activeCallProtectedKeys.add(matches[0]);
+    }
+  }
+
+  private enforceDatasetCacheLimit(
+    trackEvictedInto?: Set<string>,
+    protectedKeys?: string | ReadonlySet<string>,
+  ): void {
+    const isProtected = (k: string): boolean => {
+      if (typeof protectedKeys === 'string' && k === protectedKeys) return true;
+      if (protectedKeys && typeof protectedKeys !== 'string' && protectedKeys.has(k)) return true;
+      if (this.activeCallProtectedKeys?.has(k)) return true;
+      return false;
+    };
+
     while (this.context.datasets.size > this.maxCachedDatasets) {
       let evictKey: string | undefined;
       let lowestSeq = Infinity;
 
-      // 1. Prefer evicting unpinned non-active transient datasets first so load_folder / load_workspace
-      //    cohorts are protected against transient inspect/qc/singleStainMap loads (P0-FC-1).
+      // 1. Prefer evicting unpinned non-active transient datasets that are NOT in the current call's working set.
       for (const k of this.context.datasets.keys()) {
-        if (k === protectedKey || k === this.context.activeSampleId || this.cohortPinnedSampleIds.has(k)) {
+        if (
+          isProtected(k) ||
+          k === this.context.activeSampleId ||
+          this.cohortPinnedSampleIds.has(k)
+        ) {
           continue;
         }
         const seq = this.datasetAccessOrder.get(k) ?? 0;
@@ -1828,24 +1860,24 @@ export class FlowCytoMcpEngine {
         }
       }
 
-      // 2. Next prefer evicting an unpinned activeSampleId (if distinct from protectedKey) before touching pinned cohort entries.
+      // 2. Next prefer evicting an unpinned activeSampleId (if not part of the active call's working set)
+      //    before touching pinned cohort entries.
       if (
         evictKey === undefined &&
         this.context.activeSampleId !== undefined &&
-        this.context.activeSampleId !== protectedKey &&
+        !isProtected(this.context.activeSampleId) &&
         this.context.datasets.has(this.context.activeSampleId) &&
         !this.cohortPinnedSampleIds.has(this.context.activeSampleId)
       ) {
         evictKey = this.context.activeSampleId;
       }
 
-      // 3. Fallback: if only pinned cohort datasets remain above maxCachedDatasets, evict oldest non-protected
-      //    pinned entry AND record it in evictedWorkspaceSampleIds so implicit cohort tools fail closed instead of
-      //    silently analyzing a truncated N - k cohort!
+      // 3. Fallback: evict oldest non-protected pinned entry (preferring non-active first) AND record it in
+      //    evictedWorkspaceSampleIds so future implicit cohort tools fail closed instead of analyzing N - k samples.
       if (evictKey === undefined) {
         lowestSeq = Infinity;
         for (const k of this.context.datasets.keys()) {
-          if (k === protectedKey || k === this.context.activeSampleId) continue;
+          if (isProtected(k) || k === this.context.activeSampleId) continue;
           const seq = this.datasetAccessOrder.get(k) ?? 0;
           if (seq < lowestSeq) {
             lowestSeq = seq;
@@ -1853,9 +1885,21 @@ export class FlowCytoMcpEngine {
           }
         }
       }
+
+      // 4. Evict activeSampleId (even if pinned) when not part of the active call's working set.
+      if (
+        evictKey === undefined &&
+        this.context.activeSampleId !== undefined &&
+        !isProtected(this.context.activeSampleId) &&
+        this.context.datasets.has(this.context.activeSampleId)
+      ) {
+        evictKey = this.context.activeSampleId;
+      }
+
+      // 5. Last resort if all entries were marked protected (prevented by assertCohortFitsCap preflight).
       if (evictKey === undefined) {
         for (const k of this.context.datasets.keys()) {
-          if (k !== protectedKey) {
+          if (!(typeof protectedKeys === 'string' && k === protectedKeys)) {
             evictKey = k;
             break;
           }
@@ -1939,6 +1983,7 @@ export class FlowCytoMcpEngine {
     this.context.datasets.set(key, ds);
     this.datasetAccessOrder.set(key, ++this.accessCounter);
     this.evictedWorkspaceSampleIds.delete(key);
+    this.activeCallProtectedKeys?.add(key);
     if (relPath !== undefined) {
       this.samplePaths.set(key, relPath);
       this.allKnownSamplePaths.set(key, relPath);
@@ -2074,10 +2119,7 @@ export class FlowCytoMcpEngine {
         ? Object.keys(args.sampleBatchMap as Record<string, unknown>).length
         : 0;
     if (!inPlace && requestedOutCount > 0) {
-      const projectedTotal = this.context.datasets.size + requestedOutCount;
-      if (projectedTotal > this.maxCachedDatasets) {
-        this.assertCohortFitsCap(projectedTotal, 'batch_normalize');
-      }
+      this.assertCohortFitsCap(requestedOutCount, 'batch_normalize');
     }
 
     const evalCtx = this.buildCompensatedContext();
@@ -2088,10 +2130,9 @@ export class FlowCytoMcpEngine {
     const outputIds = result.normalizedSamples.map((s) => s.outputSampleId);
     if (outputIds.length === 0) return result;
 
-    const existingKeys = new Set(this.context.datasets.keys());
-    const netNew = outputIds.filter((id) => !existingKeys.has(id)).length;
-    if (existingKeys.size + netNew > this.maxCachedDatasets) {
-      this.assertCohortFitsCap(existingKeys.size + netNew, 'batch_normalize');
+    this.assertCohortFitsCap(outputIds.length, 'batch_normalize');
+    if (this.activeCallProtectedKeys) {
+      this.activeCallProtectedKeys = new Set(outputIds);
     }
 
     for (const id of outputIds) this.putDataset(id, evalCtx.datasets.get(id)!);
@@ -2156,19 +2197,34 @@ export class FlowCytoMcpEngine {
   }
 
   private maybeAutoLoadSampleRef(val: string, options: { setActive?: boolean } = {}): string {
-    if (this.context.datasets.has(val)) return val;
+    if (this.context.datasets.has(val)) {
+      this.touchDataset(val);
+      this.protectCallKey(val);
+      return val;
+    }
+    const knownRelPath = this.allKnownSamplePaths.get(val);
+    if (knownRelPath) {
+      const reloadedKey = this.loadFileIntoContext(knownRelPath, options);
+      this.protectCallKey(reloadedKey);
+      return reloadedKey;
+    }
     if (val.includes('/') || val.includes('\\') || val.includes('..')) {
-      return this.loadFileIntoContext(val, options);
+      const loadedKey = this.loadFileIntoContext(val, options);
+      this.protectCallKey(loadedKey);
+      return loadedKey;
     }
     // Also auto-load bare filenames (e.g. "unstained.fcs") if present inside workspaceRoot
     try {
       const candidate = resolveSafeWorkspacePath(this.workspaceRoot, val);
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return this.loadFileIntoContext(val, options);
+        const loadedKey = this.loadFileIntoContext(val, options);
+        this.protectCallKey(loadedKey);
+        return loadedKey;
       }
     } catch (err) {
       if (err instanceof SecurityError) throw err;
     }
+    this.protectCallKey(val);
     return val;
   }
 
@@ -2567,6 +2623,7 @@ export class FlowCytoMcpEngine {
     const direct = this.context.datasets.get(requestedKey);
     if (direct) {
       this.touchDataset(requestedKey);
+      this.protectCallKey(requestedKey);
       return { key: requestedKey, dataset: direct };
     }
     // P0-FC-1: Transparently reload disk-backed single-sample datasets that were previously evicted.
@@ -2576,6 +2633,7 @@ export class FlowCytoMcpEngine {
       const reloadedDs = this.context.datasets.get(reloadedKey);
       if (reloadedDs) {
         this.touchDataset(reloadedKey);
+        this.protectCallKey(reloadedKey);
         return { key: reloadedKey, dataset: reloadedDs };
       }
     }
@@ -2587,6 +2645,7 @@ export class FlowCytoMcpEngine {
     }
     if (matches.length === 1) {
       this.touchDataset(matches[0].key);
+      this.protectCallKey(matches[0].key);
       return matches[0];
     }
     if (matches.length > 1) {
@@ -3182,6 +3241,24 @@ export class FlowCytoMcpEngine {
             }
 
             const toolName = rawName as CytoToolName;
+            this.activeCallProtectedKeys = new Set<string>();
+
+            // Protect implicit activeSampleId when the tool defaults to activeSampleId (no explicit sampleId/filePath/cohort list)
+            const hasExplicitCohortList =
+              Array.isArray(args.sampleIds) ||
+              Array.isArray(args.baselineIds) ||
+              Array.isArray(args.treatmentIds) ||
+              Boolean(args.sampleBatchMap && typeof args.sampleBatchMap === 'object');
+            if (
+              typeof args.sampleId !== 'string' &&
+              typeof args.filePath !== 'string' &&
+              !hasExplicitCohortList &&
+              toolName !== 'diff' &&
+              toolName !== 'migrate' &&
+              this.context.activeSampleId
+            ) {
+              this.protectCallKey(this.context.activeSampleId);
+            }
 
             // P0-FC-1 & P1-FC-2: Enforce count_processed == count_requested before auto-loading cohort sample lists
             // AND preflight singleStainMap / unstainedId / fmoSampleId / diff sample caps before mutating datasets.
@@ -3275,15 +3352,6 @@ export class FlowCytoMcpEngine {
               throw new Error(
                 `SAMPLE_CACHE_LIMIT_EXCEEDED (DATASET_CAP_EXCEEDED): apply_template requires an explicit sampleId when ${this.evictedWorkspaceSampleIds.size} workspace sample(s) (${[...this.evictedWorkspaceSampleIds].join(', ')}) were evicted above maxCachedDatasets=${this.maxCachedDatasets}.`,
               );
-            }
-            if (
-              (toolName === 'compensate' || toolName === 'unmix') &&
-              typeof args.outputSampleId === 'string' &&
-              args.outputSampleId.length > 0 &&
-              !this.context.datasets.has(args.outputSampleId) &&
-              simultaneousCallRefs.size + 1 > this.maxCachedDatasets
-            ) {
-              this.assertCohortFitsCap(simultaneousCallRefs.size + 1, toolName);
             }
 
             // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
@@ -4092,6 +4160,21 @@ export class FlowCytoMcpEngine {
                   }
                 }
               }
+              if (toolName === 'compensate' || toolName === 'unmix') {
+                const producedOutId =
+                  rawResult && typeof rawResult === 'object' && typeof rawResult.outputSampleId === 'string'
+                    ? rawResult.outputSampleId
+                    : undefined;
+                if (producedOutId && this.context.datasets.has(producedOutId)) {
+                  this.datasetAccessOrder.set(producedOutId, ++this.accessCounter);
+                  this.evictedWorkspaceSampleIds.delete(producedOutId);
+                }
+                // Narrow post-call protection to source + derived output so temporary single-stain/unstained controls
+                // loaded only for matrix/signature extraction are evicted before pinned cohort samples.
+                this.activeCallProtectedKeys = new Set(
+                  [sourceKeyBefore, producedOutId].filter((v): v is string => Boolean(v)),
+                );
+              }
               this.enforceDatasetCacheLimit();
             }
 
@@ -4537,6 +4620,8 @@ export class FlowCytoMcpEngine {
                 isError: true,
               },
             };
+          } finally {
+            this.activeCallProtectedKeys = null;
           }
         }
 
