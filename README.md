@@ -64,6 +64,10 @@ Convert a workspace with `flowcyto migrate legacy.wsp --out study.flowcyto.json`
 
 Before you switch a real study, compare population counts with a FlowJo export for 3–5 representative samples. Look into any gate that differs by more than 0.1% or 2 events. Most differences come from Logicle width settings or Time gates. The [migration and reproducibility guide](https://jameshyojaelee.github.io/FlowCyto/docs/ai/reproducibility) has the full checklist and benchmark results.
 
+<p align="center">
+  <img src="assets/validation-benchmark.png" alt="FlowCyto numerical validation benchmark: FlowJo .wsp and Gating-ML 2.0 event parity, Logicle precision, and spectral unmixing residual reduction with autofluorescence extraction" width="100%" />
+</p>
+
 ## CLI and AI agents
 
 The CLI and MCP server install from source (Node.js 20 or later). They aren't on npm yet.
