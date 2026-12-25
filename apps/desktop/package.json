@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/desktop",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": true,
   "description": "FlowCyto thin Tauri v2 native desktop shell with Rust vault, WS bridge, agent installer, and Rayon acceleration",
   "license": "MIT",

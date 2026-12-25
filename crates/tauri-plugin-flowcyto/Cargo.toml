@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-flowcyto"
-version = "0.1.15"
+version = "0.1.16"
 description = "Decoupled Tauri v2 iOS/iPadOS Studio Plugin for FlowCyto"
 authors = ["FlowCyto Contributors"]
 license = "MIT"

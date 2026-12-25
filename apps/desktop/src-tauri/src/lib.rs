@@ -21,8 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri_plugin_dialog::DialogExt;
 use vault::{
     create_dir_all_0700, open_regular_file_nofollow, read_bounded_regular_file, VaultFileEntry,
-    WorkspaceVault, UNIX_O_NOFOLLOW_NONBLOCK,
+    WorkspaceVault,
 };
+#[cfg(unix)]
+use vault::UNIX_O_NOFOLLOW_NONBLOCK;
 use ws_bridge::{
     allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
 };

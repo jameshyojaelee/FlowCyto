@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/web",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -12,8 +12,8 @@
     "test:smoke": "node test/smoke.mjs"
   },
   "dependencies": {
-    "@flowcyto/cyto-core": "0.1.15",
-    "@flowcyto/cyto-data": "0.1.15",
+    "@flowcyto/cyto-core": "0.1.16",
+    "@flowcyto/cyto-data": "0.1.16",
     "@fontsource/ibm-plex-mono": "^5.3.2",
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@fontsource/source-code-pro": "^5.3.2",

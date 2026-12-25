@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/cyto-data",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Curated fluorophore spectra, instrument presets, marker ontologies, gating template packs, and deterministic synthetic multi-modality FCS fixtures",
   "license": "MIT",
   "repository": {
