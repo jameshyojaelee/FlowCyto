@@ -19,6 +19,10 @@ import {
   diagnosePanel,
   evaluateGateDag,
   executeCytoTool,
+  exportOsiPopulationHandoffV2,
+  exportPrismPzfx,
+  exportStatsTable,
+  OsiHandoffError,
   parseFcs,
   parseLmd,
   parseWorkspaceJson,
@@ -26,6 +30,8 @@ import {
   resolveChannelIndex,
   runTimeSeriesQc,
   serializeWorkspaceJson,
+  sha256Hex,
+  SpilloverMatrixError,
   subsetDataset,
   TOOL_SCHEMAS,
   unmixSpectral,
@@ -42,6 +48,7 @@ import {
   type NotionPublishOptions,
   type NotionPublishResult,
   type NotionReportInput,
+  type OsiPopulationSampleInput,
   type PanelDiagnosticsResult,
   type SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
@@ -415,9 +422,20 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
     type: 'object',
     properties: {
       sampleId: { type: 'string' },
+      sampleIds: { type: 'array', items: { type: 'string' }, description: 'Optional multi-sample cohort list for osi-handoff-v2 export' },
       filePath: { type: 'string' },
       channels: { type: 'array', items: { type: 'string' } },
-      format: { type: 'string', enum: ['json', 'csv', 'tsv', 'prism'] },
+      format: { type: 'string', enum: ['json', 'csv', 'tsv', 'prism', 'osi-handoff-v2'] },
+      payloadFormat: { type: 'string', enum: ['json', 'csv'], description: 'Wire format inside osi.table/1 when format="osi-handoff-v2" (default "json")' },
+      toApp: { type: 'string', description: 'Target OSI consumer slug when format="osi-handoff-v2" (default "sigcurve")' },
+      studyTitle: { type: 'string', description: 'Study title for osi-handoff-v2 table summary' },
+      rawInputSha256s: {
+        oneOf: [
+          { type: 'array', items: { type: 'string' } },
+          { type: 'object', additionalProperties: { type: 'string' } },
+        ],
+        description: 'Optional cryptographic SHA-256 digests of raw input FCS files',
+      },
       excludeQc: { type: 'boolean', description: 'Exclude PeacoQC-flagged events before computing stats' },
     },
     additionalProperties: false,
@@ -905,6 +923,20 @@ function summarizeToolResult(toolName: string, result: unknown): string {
   if (toolName === 'qc') {
     const frac = typeof r.goodEventFraction === 'number' ? `${(r.goodEventFraction * 100).toFixed(1)}%` : '?';
     return `qc: ${r.passed ? 'PASS' : 'WARN'} (${frac} good events)`;
+  }
+  if (toolName === 'compensate') {
+    const cond = typeof r.conditionNumber === 'number' ? r.conditionNumber.toFixed(2) : '?';
+    const qc = typeof r.qcStatus === 'string' ? r.qcStatus.toUpperCase() : 'PASS';
+    const warnNote =
+      Array.isArray(r.qcWarnings) && r.qcWarnings.length > 0
+        ? ` [${r.qcWarnings.length} warning(s)]`
+        : '';
+    return `compensate: ${String(r.outputSampleId ?? 'compensated')} (conditionNumber=${cond}, qc=${qc})${warnNote}`;
+  }
+  if (toolName === 'stats' && r.format === 'osi-handoff-v2' && r.envelope && typeof r.envelope === 'object') {
+    const env = r.envelope as Record<string, unknown>;
+    const tbl = r.table as Record<string, unknown> | undefined;
+    return `stats: osi-handoff-v2 (${String(env.payloadContract ?? 'osi.table/1')}, samples=${String(tbl?.sampleCount ?? 1)}, biologicalUnits=${String(tbl?.biologicalUnitCount ?? 1)}, sha256=${String(env.rawSha256 ?? '').slice(0, 12)})`;
   }
   if (toolName === 'stats' && Array.isArray(r.stats)) {
     return `stats: computed ${r.stats.length} population(s) for ${String(r.sampleName ?? 'active sample')}`;
@@ -2719,7 +2751,8 @@ export class FlowCytoMcpEngine {
               toolName === 'compare_samples' ||
               toolName === 'cohort_highdim' ||
               toolName === 'cohort_stats' ||
-              toolName === 'batch_normalize'
+              toolName === 'batch_normalize' ||
+              toolName === 'stats'
             ) {
               const requestedCohortIds = new Set<string>();
               for (const listField of ['sampleIds', 'baselineIds', 'treatmentIds'] as const) {
@@ -3165,22 +3198,115 @@ export class FlowCytoMcpEngine {
                   qc,
                 }),
               );
-            } else if (toolName === 'stats' && args.excludeQc === true) {
-              const { key: statsKey, dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
-              const { dataset: evalDs } = this.getEvaluatedDataset(rawDs, statsKey);
-              const rootMask = runTimeSeriesQc(rawDs).mask;
-              const statsChannels = Array.isArray(args.channels) ? (args.channels as string[]) : undefined;
-              const stats = computePopulationStats(evalDs, this.context.workspace.gates, {
-                channels: statsChannels,
-                transforms: this.context.workspace.transforms,
-                rootMask,
-              });
-              rawResult = {
-                sampleName: evalDs.sampleName,
-                format: typeof args.format === 'string' ? args.format : 'json',
-                excludeQc: true,
-                stats,
-              };
+            } else if (toolName === 'stats' && (args.excludeQc === true || args.format === 'osi-handoff-v2')) {
+              const parsedStats = TOOL_SCHEMAS.stats.parse(args);
+              const fmt = parsedStats.format ?? 'json';
+              if (fmt === 'osi-handoff-v2') {
+                const targetRefs =
+                  parsedStats.sampleIds && parsedStats.sampleIds.length > 0
+                    ? parsedStats.sampleIds
+                    : [parsedStats.sampleId];
+                const handoffSamples: OsiPopulationSampleInput[] = [];
+                let activeComp: CompensationMatrix | undefined;
+                for (const ref of targetRefs) {
+                  const { key: sKey, dataset: rawDs } = this.resolveDatasetEntry(ref);
+                  const evalInfo = this.getEvaluatedDataset(rawDs, sKey);
+                  if (evalInfo.compensated && evalInfo.compMatrix && !activeComp) {
+                    activeComp = evalInfo.compMatrix;
+                  }
+                  const qcRes = parsedStats.excludeQc ? runTimeSeriesQc(rawDs) : undefined;
+                  const sampleStats = computePopulationStats(
+                    evalInfo.dataset,
+                    this.context.workspace.gates,
+                    {
+                      channels: parsedStats.channels,
+                      transforms: this.context.workspace.transforms,
+                      rootMask: qcRes ? qcRes.mask : null,
+                      includeRoot: false,
+                    },
+                  );
+                  let rawSha256: string | undefined;
+                  const relPath = this.samplePaths.get(sKey);
+                  if (relPath) {
+                    try {
+                      const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relPath);
+                      if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+                        rawSha256 = sha256Hex(readFileBytesZeroCopy(safePath));
+                      }
+                    } catch {
+                      rawSha256 = undefined;
+                    }
+                  }
+                  handoffSamples.push({
+                    sampleId: sKey,
+                    sampleName: evalInfo.dataset.sampleName,
+                    dataset: evalInfo.dataset,
+                    rawDataset: rawDs,
+                    ...(rawSha256 ? { rawSha256 } : {}),
+                    stats: sampleStats,
+                    ...(qcRes ? { qcPassed: qcRes.passed } : {}),
+                  });
+                }
+                const bundle = exportOsiPopulationHandoffV2({
+                  samples: handoffSamples,
+                  gates: this.context.workspace.gates,
+                  transforms: this.context.workspace.transforms,
+                  sampleMetadata: this.context.workspace.sampleMetadata,
+                  studyTitle: parsedStats.studyTitle ?? this.context.workspace.name,
+                  qcFilterApplied: Boolean(parsedStats.excludeQc),
+                  compensation: activeComp ?? this.context.workspace.compensationMatrices.at(-1),
+                  unmixing: this.context.workspace.unmixingModels.at(-1),
+                  toApp: parsedStats.toApp ?? 'sigcurve',
+                  payloadFormat: parsedStats.payloadFormat ?? 'json',
+                  rawInputSha256s: parsedStats.rawInputSha256s,
+                });
+                rawResult = {
+                  format: 'osi-handoff-v2',
+                  sampleName: handoffSamples[0]?.sampleName ?? 'Sample',
+                  excludeQc: Boolean(parsedStats.excludeQc),
+                  envelope: bundle.envelope,
+                  envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+                  envelopeSha256: bundle.envelopeSha256,
+                  table: bundle.table,
+                  csv: bundle.csv,
+                  stats: handoffSamples[0]?.stats ?? [],
+                };
+              } else {
+                const { key: statsKey, dataset: rawDs } = this.resolveDatasetEntry(parsedStats.sampleId);
+                const { dataset: evalDs } = this.getEvaluatedDataset(rawDs, statsKey);
+                const rootMask = runTimeSeriesQc(rawDs).mask;
+                const stats = computePopulationStats(evalDs, this.context.workspace.gates, {
+                  channels: parsedStats.channels,
+                  transforms: this.context.workspace.transforms,
+                  rootMask,
+                });
+                if (fmt === 'csv' || fmt === 'tsv') {
+                  rawResult = {
+                    sampleName: evalDs.sampleName,
+                    format: fmt,
+                    excludeQc: true,
+                    text: exportStatsTable(stats, fmt, evalDs.sampleName),
+                    stats,
+                  };
+                } else if (fmt === 'prism') {
+                  rawResult = {
+                    sampleName: evalDs.sampleName,
+                    format: 'prism',
+                    excludeQc: true,
+                    text: exportPrismPzfx([
+                      { groupName: 'All Samples', samples: [{ sampleName: evalDs.sampleName, stats }] },
+                    ]),
+                    stats,
+                  };
+                } else {
+                  rawResult = {
+                    sampleName: evalDs.sampleName,
+                    format: 'json',
+                    excludeQc: true,
+                    stats,
+                  };
+                }
+              }
             } else if (toolName === 'convert') {
               const parsedConvert = TOOL_SCHEMAS.convert.parse(args);
               const { key: convKey, dataset: rawDs } = this.resolveDatasetEntry(parsedConvert.sampleId);
@@ -3575,11 +3701,38 @@ export class FlowCytoMcpEngine {
               throw toolErr;
             }
             const msg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            const structuredErr =
+              toolErr instanceof SpilloverMatrixError
+                ? {
+                    code: toolErr.code,
+                    executed: false,
+                    qcStatus: 'fail',
+                    conditionNumber:
+                      toolErr.conditionNumber !== undefined && Number.isFinite(toolErr.conditionNumber)
+                        ? Number(toolErr.conditionNumber.toPrecision(8))
+                        : null,
+                    ...(toolErr.determinant !== undefined && Number.isFinite(toolErr.determinant)
+                      ? { determinant: Number(toolErr.determinant.toPrecision(8)) }
+                      : {}),
+                    ...(toolErr.scaledDeterminant !== undefined &&
+                    Number.isFinite(toolErr.scaledDeterminant)
+                      ? { scaledDeterminant: Number(toolErr.scaledDeterminant.toPrecision(8)) }
+                      : {}),
+                    message: msg,
+                  }
+                : toolErr instanceof OsiHandoffError
+                  ? {
+                      code: toolErr.code,
+                      executed: false,
+                      message: msg,
+                    }
+                  : undefined;
             return {
               jsonrpc: '2.0',
               id,
               result: {
                 content: [{ type: 'text', text: msg }],
+                ...(structuredErr ? { structuredContent: structuredErr } : {}),
                 isError: true,
               },
             };

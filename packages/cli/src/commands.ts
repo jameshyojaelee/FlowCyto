@@ -28,6 +28,7 @@ import {
   executeCytoTool,
   exportEventsCsv,
   exportNotionMarkdown,
+  exportOsiPopulationHandoffV2,
   exportPlotPdf,
   exportPlotSvg,
   exportPrismPzfx,
@@ -55,6 +56,7 @@ import {
   runTimeSeriesQc,
   runUmap,
   serializeWorkspaceJson,
+  sha256Hex,
   subsetDataset,
   unmixSpectral,
   validateNotionId,
@@ -1927,16 +1929,20 @@ export async function runCli(argv: string[]): Promise<number> {
         gates: ws.gates,
         workspace: ws,
       });
+      const qcStatus = comp.qcStatus ?? 'pass';
+      const qcWarnings = comp.qcWarnings ?? [];
       const payload = {
         sampleName: ds.sampleName,
         channels: comp.channels,
         conditionNumber: Number(comp.conditionNumber.toFixed(3)),
+        qcStatus,
+        qcWarnings,
         outputFile: outPath ?? null,
       };
       emitOutput(
         parsed,
         payload,
-        `Compensated ${ds.sampleName} across ${comp.channels.length} channels (cond=${payload.conditionNumber})${outPath ? ` -> ${outPath}` : ''}`,
+        `Compensated ${ds.sampleName} across ${comp.channels.length} channels (cond=${payload.conditionNumber}, qc=${qcStatus.toUpperCase()})${outPath ? ` -> ${outPath}` : ''}`,
       );
       return EXIT_OK;
     }
@@ -2418,9 +2424,9 @@ export async function runCli(argv: string[]): Promise<number> {
       const rawFlag = Boolean(flags.raw);
       const excludeQc = Boolean(flags['exclude-qc']);
       const format = strFlag(flags, 'format') ?? (parsed.json ? 'json' : 'table');
-      if (!['table', 'csv', 'tsv', 'prism', 'json'].includes(format)) {
+      if (!['table', 'csv', 'tsv', 'prism', 'json', 'osi-handoff-v2'].includes(format)) {
         throw new CliError(
-          `Unsupported stats format "${format}" (expected table|csv|tsv|prism|json)`,
+          `Unsupported stats format "${format}" (expected table|csv|tsv|prism|json|osi-handoff-v2)`,
           EXIT_USAGE,
         );
       }
@@ -2434,36 +2440,85 @@ export async function runCli(argv: string[]): Promise<number> {
       const disambiguated = disambiguateSampleFiles(files);
 
       const loadedEntries = disambiguated.map(({ fp, key }) => {
-        const rawDs = loadDatasetFile(fp);
-        return { fp, key, rawDs };
+        const { dataset: rawDs, fileBytes } = loadDatasetFileWithBytes(fp);
+        return { fp, key, rawDs, fileBytes };
       });
       const sampleNameCounts = new Map<string, number>();
       for (const e of loadedEntries) {
         sampleNameCounts.set(e.rawDs.sampleName, (sampleNameCounts.get(e.rawDs.sampleName) ?? 0) + 1);
       }
 
-      const perSample = loadedEntries.map(({ key, rawDs }) => {
+      let activeCompMatrix: cytoCore.CompensationMatrix | undefined;
+      const perSample = loadedEntries.map(({ key, rawDs, fileBytes }) => {
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag,
           hasExplicitWorkspace: hasExistingWs,
           sampleKey: key,
         });
+        if (!rawFlag && prep.compensated && prep.compMatrix && !activeCompMatrix) {
+          activeCompMatrix = prep.compMatrix;
+        }
         const ds = prep.dataset;
-        const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
+        const qcRes = excludeQc ? runTimeSeriesQc(rawDs) : undefined;
+        const rootMask = qcRes ? qcRes.mask : undefined;
         const stats = computePopulationStats(ds, ws.gates, {
           channels,
           transforms: ws.transforms,
           rootMask,
+          includeRoot: format !== 'osi-handoff-v2',
         });
         const label =
           (sampleNameCounts.get(rawDs.sampleName) ?? 0) > 1 ? key : ds.sampleName;
         return {
+          key,
           sampleName: label,
+          dataset: ds,
+          rawDataset: rawDs,
+          rawSha256: sha256Hex(fileBytes),
+          qcPassed: qcRes?.passed,
           compensated: !rawFlag && ds !== rawDs && prep.compensated,
           unmixed: !rawFlag && prep.unmixed,
           stats,
         };
       });
+
+      if (format === 'osi-handoff-v2') {
+        const bundle = exportOsiPopulationHandoffV2({
+          samples: perSample.map((s) => ({
+            sampleId: s.key,
+            sampleName: s.sampleName,
+            dataset: s.dataset,
+            rawDataset: s.rawDataset,
+            rawSha256: s.rawSha256,
+            qcPassed: s.qcPassed,
+            stats: s.stats,
+          })),
+          gates: ws.gates,
+          transforms: ws.transforms,
+          sampleMetadata: ws.sampleMetadata,
+          studyTitle: ws.name,
+          qcFilterApplied: excludeQc,
+          compensation: activeCompMatrix ?? ws.compensationMatrices.at(-1),
+          unmixing: ws.unmixingModels.at(-1),
+        });
+        const payload = {
+          format: 'osi-handoff-v2',
+          outputFile: outPath ?? null,
+          envelope: bundle.envelope,
+          envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+          envelopeSha256: bundle.envelopeSha256,
+          table: bundle.table,
+          csv: bundle.csv,
+        };
+        const serialized = JSON.stringify(payload, null, 2);
+        if (outPath) writeCliOutputFile(outPath, serialized);
+        emitOutput(
+          parsed,
+          payload,
+          outPath ? `Wrote osi-handoff-v2 bundle to ${outPath}` : serialized,
+        );
+        return EXIT_OK;
+      }
 
       if (format === 'csv' || format === 'tsv') {
         const text = exportMultiSampleStatsTable(perSample, format);

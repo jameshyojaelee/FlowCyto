@@ -215,6 +215,8 @@ export type GateNode =
   | RangeGateNode
   | BooleanGateNode;
 
+export type CompensationQcStatus = 'pass' | 'warn' | 'fail';
+
 export interface CompensationMatrix {
   id: string;
   name: string;
@@ -224,6 +226,11 @@ export interface CompensationMatrix {
   /** Precomputed inverse S^{-1} */
   inverse: number[][];
   conditionNumber: number;
+  determinant?: number;
+  scaledDeterminant?: number;
+  qcStatus?: CompensationQcStatus;
+  qcWarnings?: string[];
+  regularized?: boolean;
   ssm?: number[][];
 }
 

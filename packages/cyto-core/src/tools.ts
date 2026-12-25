@@ -48,8 +48,13 @@ import {
   buildCompensationMatrix,
   computeSpilloverFromControls,
   extractSpectralSignatures,
+  SPILLOVER_CONDITION_WARN_THRESHOLD,
   unmixSpectral,
 } from './compensation.js';
+import {
+  exportOsiPopulationHandoffV2,
+  type OsiPopulationSampleInput,
+} from './handoff.js';
 import {
   defaultFeatureChannelIndices,
   runFlowSom,
@@ -464,13 +469,15 @@ export const TOOL_SCHEMAS = {
     numBins: z.number().int().min(5).max(200).optional(),
     checkMargins: z.boolean().optional(),
   }),
-  compensate: z.object({
-    sampleId: z.string().optional(),
-    unstainedId: z.string().optional(),
-    singleStainMap: z.record(z.string(), z.string()).optional(),
-    useEmbeddedSpillover: z.boolean().optional(),
-    outputSampleId: z.string().optional(),
-  }),
+  compensate: z
+    .object({
+      sampleId: z.string().optional(),
+      unstainedId: z.string().optional(),
+      singleStainMap: z.record(z.string(), z.string()).optional(),
+      useEmbeddedSpillover: z.boolean().optional(),
+      outputSampleId: z.string().optional(),
+    })
+    .strict(),
   unmix: z.object({
     sampleId: z.string().optional(),
     unstainedId: z.string().optional(),
@@ -497,12 +504,21 @@ export const TOOL_SCHEMAS = {
     templateId: z.string().min(1),
     applyToWorkspace: z.boolean().optional(),
   }),
-  stats: z.object({
-    sampleId: z.string().optional(),
-    channels: z.array(z.string()).optional(),
-    format: z.enum(['json', 'csv', 'tsv', 'prism']).optional(),
-    excludeQc: z.boolean().optional(),
-  }),
+  stats: z
+    .object({
+      sampleId: z.string().optional(),
+      sampleIds: z.array(z.string().min(1)).min(1).optional(),
+      channels: z.array(z.string()).optional(),
+      format: z.enum(['json', 'csv', 'tsv', 'prism', 'osi-handoff-v2']).optional(),
+      payloadFormat: z.enum(['json', 'csv']).optional(),
+      toApp: z.string().min(1).optional(),
+      studyTitle: z.string().min(1).optional(),
+      rawInputSha256s: z
+        .union([z.array(z.string()), z.record(z.string(), z.string())])
+        .optional(),
+      excludeQc: z.boolean().optional(),
+    })
+    .strict(),
   dimred: z.object({
     sampleId: z.string().optional(),
     method: z.enum(['pca', 'umap', 'flowsom', 'leiden']),
@@ -782,11 +798,27 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         ...ctx.workspace.compensationMatrices.filter((m) => m.id !== comp.id),
         comp,
       ];
-      recordProvenance(ctx, 'compensate', `Compensated ${ds.sampleName} -> ${outId} (${comp.channels.length} channels)`);
+      const qcStatus =
+        comp.qcStatus ??
+        (comp.conditionNumber > SPILLOVER_CONDITION_WARN_THRESHOLD ? 'warn' : 'pass');
+      const qcWarnings = comp.qcWarnings ?? [];
+      recordProvenance(
+        ctx,
+        'compensate',
+        `Compensated ${ds.sampleName} -> ${outId} (${comp.channels.length} channels, cond=${comp.conditionNumber.toFixed(2)}, qc=${qcStatus.toUpperCase()})`,
+      );
       return {
         outputSampleId: outId,
         channels: comp.channels,
         conditionNumber: Number(comp.conditionNumber.toFixed(3)),
+        qcStatus,
+        qcWarnings,
+        ...(comp.determinant !== undefined && Number.isFinite(comp.determinant)
+          ? { determinant: Number(comp.determinant.toPrecision(6)) }
+          : {}),
+        ...(comp.scaledDeterminant !== undefined && Number.isFinite(comp.scaledDeterminant)
+          ? { scaledDeterminant: Number(comp.scaledDeterminant.toPrecision(6)) }
+          : {}),
         spillover: comp.spillover,
       };
     },
@@ -978,9 +1010,62 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   stats: {
     name: 'stats',
     description:
-      'Compute live population statistics (count, %parent, %total, MFI, gMFI, median, rSD, CV, rCV) across all gates.',
+      'Compute live population statistics (count, %parent, %total, MFI, gMFI, median, rSD, CV, rCV) across all gates, or export an osi-handoff-v2 (osi.table/1) bundle.',
     inputSchema: TOOL_SCHEMAS.stats,
     execute(input, ctx) {
+      const fmt = input.format ?? 'json';
+      if (fmt === 'osi-handoff-v2') {
+        const targetKeys: string[] =
+          input.sampleIds && input.sampleIds.length > 0
+            ? input.sampleIds
+            : [input.sampleId ?? ctx.activeSampleId ?? ctx.datasets.keys().next().value].filter(
+                (v): v is string => typeof v === 'string' && v.length > 0,
+              );
+        if (targetKeys.length === 0) {
+          throw new Error('No dataset loaded in FlowCyto context');
+        }
+        const samples: OsiPopulationSampleInput[] = targetKeys.map((key) => {
+          const sampleDs = getDataset(ctx, key);
+          const qcRes = input.excludeQc ? runTimeSeriesQc(sampleDs) : undefined;
+          const sampleStats = computePopulationStats(sampleDs, ctx.workspace.gates, {
+            channels: input.channels,
+            transforms: ctx.workspace.transforms,
+            rootMask: qcRes ? qcRes.mask : null,
+            includeRoot: false,
+          });
+          return {
+            sampleId: key,
+            sampleName: sampleDs.sampleName,
+            dataset: sampleDs,
+            stats: sampleStats,
+            ...(qcRes ? { qcPassed: qcRes.passed } : {}),
+          };
+        });
+        const bundle = exportOsiPopulationHandoffV2({
+          samples,
+          gates: ctx.workspace.gates,
+          transforms: ctx.workspace.transforms,
+          sampleMetadata: ctx.workspace.sampleMetadata,
+          studyTitle: input.studyTitle ?? ctx.workspace.name,
+          qcFilterApplied: Boolean(input.excludeQc),
+          compensation: ctx.workspace.compensationMatrices.at(-1),
+          unmixing: ctx.workspace.unmixingModels.at(-1),
+          toApp: input.toApp ?? 'sigcurve',
+          payloadFormat: input.payloadFormat ?? 'json',
+          rawInputSha256s: input.rawInputSha256s,
+        });
+        return {
+          format: 'osi-handoff-v2',
+          sampleName: samples[0].sampleName ?? samples[0].sampleId,
+          envelope: bundle.envelope,
+          envelopeCanonicalJson: bundle.envelopeCanonicalJson,
+          envelopeSha256: bundle.envelopeSha256,
+          table: bundle.table,
+          csv: bundle.csv,
+          stats: samples[0].stats ?? [],
+        };
+      }
+
       const ds = getDataset(ctx, input.sampleId);
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
       const stats = computePopulationStats(ds, ctx.workspace.gates, {
@@ -988,7 +1073,6 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         transforms: ctx.workspace.transforms,
         rootMask,
       });
-      const fmt = input.format ?? 'json';
       if (fmt === 'csv' || fmt === 'tsv') {
         return { format: fmt, text: exportStatsTable(stats, fmt, ds.sampleName), stats };
       }

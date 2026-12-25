@@ -12,6 +12,7 @@ export * from './batch-norm.js';
 export * from './cohort-stats.js';
 export * from './agentic.js';
 export * from './verify.js';
+export * from './handoff.js';
 export * from './tools.js';
 
 export * from './codecs/xml.js';

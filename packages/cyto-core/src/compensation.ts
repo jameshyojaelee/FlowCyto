@@ -4,44 +4,153 @@ import { defaultTransformForChannel, transformColumn } from './transforms.js';
 import type {
   ChannelMeta,
   CompensationMatrix,
+  CompensationQcStatus,
   FcsDataset,
   SpectralUnmixingModel,
   SpilloverMatrixData,
   TransformSpec,
 } from './types.js';
 
-/** Invert a square matrix using Gauss-Jordan elimination with partial pivoting (Float64). */
-export function invertMatrix(matrix: readonly (readonly number[])[]): number[][] {
-  const n = matrix.length;
-  if (n === 0) {
-    throw new Error('Cannot invert an empty matrix');
+/** Default 2-norm condition number above which spillover matrices emit a numerical QC warning. */
+export const SPILLOVER_CONDITION_WARN_THRESHOLD = 1_000;
+
+/** Default 2-norm condition number above which spillover matrices are refused as critically ill-conditioned. */
+export const SPILLOVER_CONDITION_MAX_THRESHOLD = 1e12;
+
+/** Minimum geometric-mean Hadamard-scaled determinant below which a matrix is refused as singular. */
+export const SPILLOVER_MIN_SCALED_DET = 1e-12;
+
+const FLOAT32_MAX_FINITE = 3.4028234663852886e38;
+
+export type SpilloverErrorCode =
+  | 'SPILLOVER_EMPTY'
+  | 'SPILLOVER_NON_SQUARE'
+  | 'SPILLOVER_DIMENSION_MISMATCH'
+  | 'SPILLOVER_DUPLICATE_CHANNEL'
+  | 'SPILLOVER_NON_FINITE'
+  | 'SPILLOVER_NON_POSITIVE_DIAGONAL'
+  | 'SPILLOVER_SINGULAR'
+  | 'SPILLOVER_ILL_CONDITIONED';
+
+export class SpilloverMatrixError extends Error {
+  readonly code: SpilloverErrorCode;
+  readonly qcStatus = 'fail' as const;
+  readonly conditionNumber?: number;
+  readonly determinant?: number;
+  readonly scaledDeterminant?: number;
+
+  constructor(
+    code: SpilloverErrorCode,
+    message: string,
+    meta?: {
+      conditionNumber?: number;
+      determinant?: number;
+      scaledDeterminant?: number;
+    },
+  ) {
+    super(message);
+    this.name = 'SpilloverMatrixError';
+    this.code = code;
+    this.conditionNumber = meta?.conditionNumber;
+    this.determinant = meta?.determinant;
+    this.scaledDeterminant = meta?.scaledDeterminant;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
+}
+
+export interface SpilloverValidationOptions {
+  /** Warning threshold for 2-norm condition number (default 1e3). */
+  warnConditionNumber?: number;
+  /** Maximum allowed 2-norm condition number before refusal (default 1e12). */
+  maxConditionNumber?: number;
+}
+
+export interface SpilloverValidationReport {
+  valid: boolean;
+  qcStatus: CompensationQcStatus;
+  code?: SpilloverErrorCode;
+  dimension: number;
+  conditionNumber: number;
+  determinant: number;
+  scaledDeterminant: number;
+  warnings: string[];
+  error?: string;
+}
+
+function matrixInfinityNorm(M: readonly (readonly number[])[]): number {
+  let maxRowSum = 0;
+  for (let i = 0; i < M.length; i++) {
+    const row = M[i];
+    if (!row) return Infinity;
+    let sum = 0;
+    for (let j = 0; j < row.length; j++) {
+      const v = row[j];
+      if (!Number.isFinite(v)) return Infinity;
+      sum += Math.abs(v);
+    }
+    if (sum > maxRowSum) maxRowSum = sum;
+  }
+  return maxRowSum;
+}
+
+function invertMatrixInternal(matrix: readonly (readonly number[])[]): {
+  inverse: number[][];
+  determinant: number;
+  scaledDeterminant: number;
+} {
+  if (!Array.isArray(matrix) || matrix.length === 0) {
+    throw new SpilloverMatrixError('SPILLOVER_EMPTY', 'Cannot invert an empty matrix');
+  }
+  const n = matrix.length;
   let maxEntry = 0;
+  let sumLogRowNorm = 0;
+  let zeroRowFound = false;
+
   const a: Float64Array[] = Array.from({ length: n }, (_, i) => {
     const srcRow = matrix[i];
-    if (!srcRow || srcRow.length !== n) {
-      throw new Error(
-        `Matrix must be square (${n}x${n}), but row ${i} has length ${srcRow?.length ?? 0}`,
+    if (!Array.isArray(srcRow) || srcRow.length !== n) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_NON_SQUARE',
+        `Matrix must be square (${n}x${n}), but row ${i} has length ${Array.isArray(srcRow) ? srcRow.length : 0}`,
       );
     }
     const row = new Float64Array(2 * n);
+    let rowNormSq = 0;
     for (let j = 0; j < n; j++) {
       const val = srcRow[j];
-      if (!Number.isFinite(val)) {
-        throw new Error(`Matrix contains non-finite value (${val}) at [${i}, ${j}]`);
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw new SpilloverMatrixError(
+          'SPILLOVER_NON_FINITE',
+          `Matrix contains non-finite value (${String(val)}) at [${i}, ${j}]`,
+        );
       }
       const absV = Math.abs(val);
       if (absV > maxEntry) maxEntry = absV;
+      rowNormSq += val * val;
       row[j] = val;
+    }
+    if (rowNormSq > 0) {
+      sumLogRowNorm += 0.5 * Math.log(rowNormSq);
+    } else {
+      zeroRowFound = true;
     }
     row[n + i] = 1;
     return row;
   });
 
-  if (maxEntry === 0) {
-    throw new Error('Matrix is singular (all entries are zero)');
+  if (maxEntry === 0 || zeroRowFound) {
+    throw new SpilloverMatrixError(
+      'SPILLOVER_SINGULAR',
+      maxEntry === 0
+        ? 'Matrix is singular (all entries are zero)'
+        : 'Matrix is singular (contains an all-zero row)',
+      { conditionNumber: Infinity, determinant: 0, scaledDeterminant: 0 },
+    );
   }
-  const pivTol = 1e-12 * maxEntry;
+  const pivTol = 1e-14 * maxEntry;
+  let swapSign = 1;
+  let pivotSign = 1;
+  let logAbsDet = 0;
 
   for (let col = 0; col < n; col++) {
     let pivotRow = col;
@@ -54,14 +163,22 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
       }
     }
     if (!Number.isFinite(maxAbs) || maxAbs < pivTol) {
-      throw new Error(`Matrix is singular or nearly singular at pivot column ${col}`);
+      throw new SpilloverMatrixError(
+        'SPILLOVER_SINGULAR',
+        `Matrix is singular or nearly singular at pivot column ${col}`,
+        { conditionNumber: Infinity, determinant: 0, scaledDeterminant: 0 },
+      );
     }
     if (pivotRow !== col) {
       const tmp = a[col];
       a[col] = a[pivotRow];
       a[pivotRow] = tmp;
+      swapSign = -swapSign;
     }
     const pivotVal = a[col][col];
+    if (pivotVal < 0) pivotSign = -pivotSign;
+    logAbsDet += Math.log(Math.abs(pivotVal));
+
     const rowCol = a[col];
     for (let j = col; j < 2 * n; j++) {
       rowCol[j] /= pivotVal;
@@ -77,17 +194,35 @@ export function invertMatrix(matrix: readonly (readonly number[])[]): number[][]
     }
   }
 
-  return Array.from({ length: n }, (_, i) => {
+  const inverse = Array.from({ length: n }, (_, i) => {
     const out = new Array<number>(n);
     for (let j = 0; j < n; j++) {
       const v = a[i][n + j];
       if (!Number.isFinite(v)) {
-        throw new Error(`Matrix inversion produced non-finite value at [${i}, ${j}]`);
+        throw new SpilloverMatrixError(
+          'SPILLOVER_SINGULAR',
+          `Matrix inversion produced non-finite value at [${i}, ${j}]`,
+          { conditionNumber: Infinity, determinant: 0, scaledDeterminant: 0 },
+        );
       }
-      out[j] = v;
+      out[j] = Object.is(v, -0) ? 0 : v;
     }
     return out;
   });
+
+  const rawDet = swapSign * pivotSign * Math.exp(logAbsDet);
+  const determinant = Number.isFinite(rawDet) ? (Object.is(rawDet, -0) ? 0 : rawDet) : rawDet;
+  const hadamardRatio = Math.exp(logAbsDet - sumLogRowNorm);
+  const scaledDeterminant = Number.isFinite(hadamardRatio)
+    ? Math.max(0, Math.min(1, hadamardRatio))
+    : 0;
+
+  return { inverse, determinant, scaledDeterminant };
+}
+
+/** Invert a square matrix using Gauss-Jordan elimination with partial pivoting (Float64). */
+export function invertMatrix(matrix: readonly (readonly number[])[]): number[][] {
+  return invertMatrixInternal(matrix).inverse;
 }
 
 /** Symmetric cyclic Jacobi eigendecomposition returning eigenvalues of a real symmetric matrix. */
@@ -152,19 +287,19 @@ export function symmetricEigenvalues(mat: readonly (readonly number[])[]): numbe
  * directly on M (avoids squaring condition number in M^T M and handles arbitrary matrix scales cleanly).
  */
 export function matrixConditionNumber(M: readonly (readonly number[])[]): number {
+  if (!Array.isArray(M) || M.length === 0) return Infinity;
   const rows = M.length;
-  const cols = M[0]?.length ?? 0;
-  if (rows === 0 || cols === 0) return 1;
-  if (rows < cols) return Infinity; // Underdetermined matrix cannot have full column rank
+  const cols = Array.isArray(M[0]) ? M[0].length : 0;
+  if (cols === 0 || rows < cols) return Infinity; // Empty or underdetermined matrix cannot have full column rank
 
   // Copy columns of M into V[0..cols-1] and validate shape & finiteness
   const V: Float64Array[] = Array.from({ length: cols }, () => new Float64Array(rows));
   for (let r = 0; r < rows; r++) {
     const row = M[r];
-    if (!row || row.length !== cols) return Infinity;
+    if (!Array.isArray(row) || row.length !== cols) return Infinity;
     for (let c = 0; c < cols; c++) {
       const val = row[c];
-      if (!Number.isFinite(val)) return Infinity;
+      if (typeof val !== 'number' || !Number.isFinite(val)) return Infinity;
       V[c][r] = val;
     }
   }
@@ -177,7 +312,7 @@ export function matrixConditionNumber(M: readonly (readonly number[])[]): number
   }
 
   // One-sided Hestenes Jacobi orthogonalization of columns
-  for (let sweep = 0; sweep < 50; sweep++) {
+  for (let sweep = 0; sweep < 80; sweep++) {
     let rotated = false;
     for (let p = 0; p < cols - 1; p++) {
       const vp = V[p];
@@ -226,16 +361,20 @@ export function matrixConditionNumber(M: readonly (readonly number[])[]): number
   return maxSigma / minSigma;
 }
 
-/** Check whether a square spillover matrix is numerically invertible (non-singular). */
-export function isSpilloverInvertible(matrix: readonly (readonly number[])[]): boolean {
-  const n = matrix.length;
-  if (n === 0) return false;
-  try {
-    invertMatrix(matrix);
-    return true;
-  } catch {
-    return false;
-  }
+/**
+ * Check whether a square spillover matrix is physically valid and numerically invertible
+ * (square, finite entries, strictly positive diagonal, non-singular, and conditionNumber <= maxConditionNumber).
+ */
+export function isSpilloverInvertible(
+  matrix: readonly (readonly number[])[],
+  options?: SpilloverValidationOptions,
+): boolean {
+  if (!Array.isArray(matrix) || matrix.length === 0) return false;
+  const channels = Array.from({ length: matrix.length }, (_, i) => `CH_${i + 1}`);
+  return validateSpilloverMatrix(
+    { channels, matrix: matrix.map((r) => (Array.isArray(r) ? [...r] : [])) },
+    options,
+  ).valid;
 }
 
 /**
@@ -286,84 +425,376 @@ function diagnoseSingularity(
 ): string {
   const k = channels.length;
   const dupPairs: string[] = [];
+  const nearCollinearPairs: string[] = [];
   for (let i = 0; i < k && dupPairs.length < 3; i++) {
     const ri = matrix[i];
     if (!ri) continue;
+    let normI = 0;
+    for (let c = 0; c < k; c++) normI += (ri[c] ?? 0) ** 2;
+    normI = Math.sqrt(normI);
     for (let j = i + 1; j < k && dupPairs.length < 3; j++) {
       const rj = matrix[j];
       if (!rj) continue;
       let maxDiff = 0;
+      let dot = 0;
+      let normJ = 0;
       for (let c = 0; c < k; c++) {
-        const d = Math.abs((ri[c] ?? 0) - (rj[c] ?? 0));
+        const a = ri[c] ?? 0;
+        const b = rj[c] ?? 0;
+        const d = Math.abs(a - b);
         if (d > maxDiff) maxDiff = d;
+        dot += a * b;
+        normJ += b * b;
       }
+      normJ = Math.sqrt(normJ);
       if (maxDiff <= 1e-9) {
         dupPairs.push(`${channels[i]}/${channels[j]}`);
+      } else if (normI > 0 && normJ > 0 && Math.abs(dot) / (normI * normJ) >= 1 - 1e-6) {
+        if (nearCollinearPairs.length < 3) {
+          nearCollinearPairs.push(`${channels[i]}/${channels[j]}`);
+        }
       }
     }
   }
   if (dupPairs.length > 0) {
     return ` (identical spillover rows for ${dupPairs.join(', ')}; remove redundant Height/Area or duplicate detector channels)`;
   }
+  if (nearCollinearPairs.length > 0) {
+    return ` (near-collinear spillover rows for ${nearCollinearPairs.join(', ')}; check co-emitting fluorophores or duplicate detectors)`;
+  }
   return '';
 }
 
-/** Build a CompensationMatrix object with precomputed inverse and condition number. */
+function validateSpilloverStructureAndEntries(spill: SpilloverMatrixData): {
+  dimension: number;
+  channels: string[];
+} {
+  if (!spill || !Array.isArray(spill.channels) || !Array.isArray(spill.matrix)) {
+    throw new SpilloverMatrixError(
+      'SPILLOVER_EMPTY',
+      'Spillover matrix input must provide channels and matrix arrays',
+    );
+  }
+  const rows = spill.matrix.length;
+  for (let i = 0; i < rows; i++) {
+    const r = spill.matrix[i];
+    if (!Array.isArray(r) || r.length !== rows) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_NON_SQUARE',
+        `Spillover matrix must be square (${rows}x${rows}), but row ${i} has length ${Array.isArray(r) ? r.length : 0}`,
+      );
+    }
+  }
+  if (spill.channels.length === 0 || rows === 0) {
+    throw new SpilloverMatrixError(
+      'SPILLOVER_EMPTY',
+      'Spillover matrix must contain at least one channel and row (got empty matrix)',
+    );
+  }
+  if (spill.channels.length !== rows) {
+    throw new SpilloverMatrixError(
+      'SPILLOVER_DIMENSION_MISMATCH',
+      `Spillover matrix dimension (${rows}x${rows}) does not match channel count (${spill.channels.length})`,
+    );
+  }
+  const normalizedChannels: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < spill.channels.length; i++) {
+    const raw = spill.channels[i];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed.length === 0) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_DUPLICATE_CHANNEL',
+        `Spillover matrix channel name at index ${i} must be a non-empty string`,
+      );
+    }
+    if (seen.has(trimmed)) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_DUPLICATE_CHANNEL',
+        `Spillover matrix contains duplicate channel name "${trimmed}"`,
+      );
+    }
+    seen.add(trimmed);
+    normalizedChannels.push(raw);
+  }
+
+  for (let i = 0; i < rows; i++) {
+    const row = spill.matrix[i];
+    for (let j = 0; j < rows; j++) {
+      const val = row[j];
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw new SpilloverMatrixError(
+          'SPILLOVER_NON_FINITE',
+          `Spillover matrix contains non-finite value (${String(val)}) at [${i}, ${j}] (${normalizedChannels[i]} -> ${normalizedChannels[j]})`,
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < rows; i++) {
+    const diag = spill.matrix[i][i];
+    if (!(diag > 0)) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_NON_POSITIVE_DIAGONAL',
+        `Spillover matrix has non-positive (zero or negative) diagonal entry (${diag}) at [${i}, ${i}] for channel "${normalizedChannels[i]}"; diagonal self-spillover must be strictly positive`,
+      );
+    }
+  }
+
+  return { dimension: rows, channels: normalizedChannels };
+}
+
+function evaluateValidatedSpillover(
+  spill: SpilloverMatrixData,
+  options?: SpilloverValidationOptions & { singularHandling?: 'throw' | 'pseudoinverse' },
+): {
+  inverse: number[][];
+  conditionNumber: number;
+  determinant: number;
+  scaledDeterminant: number;
+  qcStatus: CompensationQcStatus;
+  warnings: string[];
+  regularized: boolean;
+} {
+  const warnThreshold = options?.warnConditionNumber ?? SPILLOVER_CONDITION_WARN_THRESHOLD;
+  const maxThreshold = options?.maxConditionNumber ?? SPILLOVER_CONDITION_MAX_THRESHOLD;
+  const { dimension: n, channels } = validateSpilloverStructureAndEntries(spill);
+  const warnings: string[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const diag = spill.matrix[i][i];
+    if (Math.abs(diag - 1) > 0.05) {
+      warnings.push(
+        `Spillover diagonal entry [${i}, ${i}] (${channels[i]}) is ${Number(diag.toPrecision(6))} instead of 1.0.`,
+      );
+    }
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const v = spill.matrix[i][j];
+      if (v < -1e-6) {
+        warnings.push(
+          `Negative off-diagonal spillover entry (${Number(v.toPrecision(6))}) at [${i}, ${j}] (${channels[i]} -> ${channels[j]}).`,
+        );
+      } else if (v > 1.5) {
+        warnings.push(
+          `High secondary spillover entry (${Number(v.toPrecision(6))} > 1.5) at [${i}, ${j}] (${channels[i]} -> ${channels[j]}); verify primary detector assignment.`,
+        );
+      }
+    }
+  }
+
+  const svdConditionNumber = matrixConditionNumber(spill.matrix);
+
+  try {
+    if (!Number.isFinite(svdConditionNumber)) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_SINGULAR',
+        `Spillover matrix is singular or rank-deficient${diagnoseSingularity(channels, spill.matrix)}`,
+        { conditionNumber: Infinity, determinant: 0, scaledDeterminant: 0 },
+      );
+    }
+    if (svdConditionNumber > maxThreshold) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_ILL_CONDITIONED',
+        `Spillover matrix is critically ill-conditioned / nearly singular (conditionNumber = ${svdConditionNumber.toExponential(2)} exceeds maximum ${maxThreshold.toExponential(0)})${diagnoseSingularity(channels, spill.matrix)}`,
+        { conditionNumber: svdConditionNumber },
+      );
+    }
+
+    const invRes = invertMatrixInternal(spill.matrix);
+    const normInfS = matrixInfinityNorm(spill.matrix);
+    const normInfInv = matrixInfinityNorm(invRes.inverse);
+    const infLowerBound = (normInfS * normInfInv) / n;
+    const conditionNumber = Math.max(svdConditionNumber, infLowerBound);
+
+    if (!Number.isFinite(conditionNumber) || !isConsistentInverse(spill.matrix, invRes.inverse)) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_SINGULAR',
+        `Spillover matrix is singular or numerically non-invertible${diagnoseSingularity(channels, spill.matrix)}`,
+        {
+          conditionNumber: Infinity,
+          determinant: invRes.determinant,
+          scaledDeterminant: invRes.scaledDeterminant,
+        },
+      );
+    }
+
+    if (conditionNumber > maxThreshold) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_ILL_CONDITIONED',
+        `Spillover matrix is critically ill-conditioned / nearly singular (conditionNumber = ${conditionNumber.toExponential(2)} exceeds maximum ${maxThreshold.toExponential(0)})${diagnoseSingularity(channels, spill.matrix)}`,
+        {
+          conditionNumber,
+          determinant: invRes.determinant,
+          scaledDeterminant: invRes.scaledDeterminant,
+        },
+      );
+    }
+
+    if (conditionNumber > warnThreshold) {
+      warnings.push(
+        `Spillover matrix is ill-conditioned (conditionNumber = ${conditionNumber.toFixed(1)} > ${warnThreshold}); collinear fluorophores will amplify compensation spreading and noise.`,
+      );
+    }
+
+    return {
+      inverse: invRes.inverse,
+      conditionNumber,
+      determinant: invRes.determinant,
+      scaledDeterminant: invRes.scaledDeterminant,
+      qcStatus: warnings.length > 0 ? 'warn' : 'pass',
+      warnings,
+      regularized: false,
+    };
+  } catch (err) {
+    const isSingularOrIllCond =
+      err instanceof SpilloverMatrixError &&
+      (err.code === 'SPILLOVER_SINGULAR' || err.code === 'SPILLOVER_ILL_CONDITIONED');
+    if (options?.singularHandling === 'pseudoinverse' && isSingularOrIllCond) {
+      const pseudoInv = computeRegularizedPseudoInverse(spill.matrix);
+      warnings.push(
+        `Spillover matrix was rank-deficient or ill-conditioned; applied Tikhonov-regularized pseudoinverse${diagnoseSingularity(channels, spill.matrix)}.`,
+      );
+      return {
+        inverse: pseudoInv,
+        conditionNumber: svdConditionNumber,
+        determinant: err.determinant ?? 0,
+        scaledDeterminant: err.scaledDeterminant ?? 0,
+        qcStatus: 'warn',
+        warnings,
+        regularized: true,
+      };
+    }
+    if (err instanceof SpilloverMatrixError && err.code === 'SPILLOVER_SINGULAR') {
+      const hint = diagnoseSingularity(channels, spill.matrix);
+      if (hint && !err.message.includes(hint)) {
+        throw new SpilloverMatrixError('SPILLOVER_SINGULAR', `${err.message}${hint}`, {
+          conditionNumber: err.conditionNumber ?? Infinity,
+          determinant: err.determinant ?? 0,
+          scaledDeterminant: err.scaledDeterminant ?? 0,
+        });
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Validate a spillover matrix without throwing, returning exact 2-norm `conditionNumber`,
+ * `determinant`, `scaledDeterminant`, `qcStatus` ('pass' | 'warn' | 'fail'), structured `code`, and `warnings`.
+ */
+export function validateSpilloverMatrix(
+  spill: SpilloverMatrixData,
+  options?: SpilloverValidationOptions,
+): SpilloverValidationReport {
+  const dimension = Array.isArray(spill?.matrix) ? spill.matrix.length : 0;
+  try {
+    const res = evaluateValidatedSpillover(spill, options);
+    return {
+      valid: true,
+      qcStatus: res.qcStatus,
+      dimension,
+      conditionNumber: res.conditionNumber,
+      determinant: res.determinant,
+      scaledDeterminant: res.scaledDeterminant,
+      warnings: res.warnings,
+    };
+  } catch (err) {
+    if (err instanceof SpilloverMatrixError) {
+      return {
+        valid: false,
+        qcStatus: 'fail',
+        code: err.code,
+        dimension,
+        conditionNumber: err.conditionNumber ?? Infinity,
+        determinant: err.determinant ?? Number.NaN,
+        scaledDeterminant: err.scaledDeterminant ?? 0,
+        warnings: [],
+        error: err.message,
+      };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      valid: false,
+      qcStatus: 'fail',
+      code: 'SPILLOVER_SINGULAR',
+      dimension,
+      conditionNumber: Infinity,
+      determinant: Number.NaN,
+      scaledDeterminant: 0,
+      warnings: [],
+      error: msg,
+    };
+  }
+}
+
+/** Build a CompensationMatrix object with precomputed inverse, condition number, and numerical QC guardrails. */
 export function buildCompensationMatrix(
   spill: SpilloverMatrixData,
   id = 'comp_matrix',
   name = 'Compensation Matrix',
-  options?: { singularHandling?: 'throw' | 'pseudoinverse' },
+  options?: SpilloverValidationOptions & { singularHandling?: 'throw' | 'pseudoinverse' },
 ): CompensationMatrix {
-  if (spill.channels.length !== spill.matrix.length) {
-    throw new Error(
-      `Spillover matrix dimension (${spill.matrix.length}) does not match channel count (${spill.channels.length})`,
-    );
-  }
-  if (new Set(spill.channels).size !== spill.channels.length) {
-    throw new Error('Spillover matrix contains duplicate channel names');
-  }
-  let inverse: number[][];
-  try {
-    inverse = invertMatrix(spill.matrix);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (options?.singularHandling === 'pseudoinverse' && /singular/i.test(msg)) {
-      inverse = computeRegularizedPseudoInverse(spill.matrix);
-    } else if (/singular/i.test(msg)) {
-      throw new Error(`${msg}${diagnoseSingularity(spill.channels, spill.matrix)}`);
-    } else {
-      throw err;
-    }
-  }
-  const conditionNumber = matrixConditionNumber(spill.matrix);
+  const evaluated = evaluateValidatedSpillover(spill, options);
   return {
     id,
     name,
     channels: [...spill.channels],
     spillover: spill.matrix.map((r) => [...r]),
-    inverse,
-    conditionNumber,
+    inverse: evaluated.inverse,
+    conditionNumber: evaluated.conditionNumber,
+    determinant: evaluated.determinant,
+    scaledDeterminant: evaluated.scaledDeterminant,
+    qcStatus: evaluated.qcStatus,
+    ...(evaluated.warnings.length > 0 ? { qcWarnings: evaluated.warnings } : {}),
+    ...(evaluated.regularized ? { regularized: true } : {}),
   };
 }
 
 /**
- * Safely attempt to build a CompensationMatrix, returning a structured warning instead of
- * throwing on singular/rank-deficient vendor $SPILLOVER matrices (e.g. Gallios FL3-H/FL3-A).
+ * Safely attempt to build a CompensationMatrix, returning a structured warning and error code instead of
+ * throwing on singular/rank-deficient/ill-conditioned vendor $SPILLOVER matrices (e.g. Gallios FL3-H/FL3-A).
  */
 export function buildCompensationMatrixSafe(
   spill: SpilloverMatrixData,
   id = 'comp_matrix',
   name = 'Compensation Matrix',
-): { matrix: CompensationMatrix | null; singular: boolean; warning?: string } {
+  options?: SpilloverValidationOptions,
+): {
+  matrix: CompensationMatrix | null;
+  singular: boolean;
+  code?: SpilloverErrorCode;
+  qcStatus: CompensationQcStatus;
+  conditionNumber?: number;
+  warnings?: string[];
+  warning?: string;
+} {
   try {
-    const matrix = buildCompensationMatrix(spill, id, name);
-    return { matrix, singular: false };
+    const matrix = buildCompensationMatrix(spill, id, name, options);
+    return {
+      matrix,
+      singular: false,
+      qcStatus: matrix.qcStatus ?? 'pass',
+      conditionNumber: matrix.conditionNumber,
+      ...(matrix.qcWarnings && matrix.qcWarnings.length > 0
+        ? { warnings: matrix.qcWarnings, warning: matrix.qcWarnings[0] }
+        : {}),
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const code = err instanceof SpilloverMatrixError ? err.code : undefined;
+    const isSingular =
+      code === 'SPILLOVER_SINGULAR' ||
+      code === 'SPILLOVER_ILL_CONDITIONED' ||
+      /singular|ill-conditioned/i.test(msg);
     return {
       matrix: null,
-      singular: /singular/i.test(msg),
+      singular: isSingular,
+      ...(code ? { code } : {}),
+      qcStatus: 'fail',
+      ...(err instanceof SpilloverMatrixError && err.conditionNumber !== undefined
+        ? { conditionNumber: err.conditionNumber }
+        : {}),
       warning: `Skipped invalid compensation matrix "${name}": ${msg}`,
     };
   }
@@ -798,26 +1229,30 @@ function isConsistentInverse(
 export function applyCompensation(
   dataset: FcsDataset,
   comp: CompensationMatrix | SpilloverMatrixData,
+  options?: SpilloverValidationOptions,
 ): FcsDataset {
-  const channels = comp.channels;
-  const spillover = 'spillover' in comp ? comp.spillover : comp.matrix;
+  const channels = comp?.channels;
+  const spillover = comp && 'spillover' in comp ? comp.spillover : comp?.matrix;
+  const isRegularized = Boolean(comp && 'regularized' in comp && comp.regularized === true);
+  const evaluated = evaluateValidatedSpillover(
+    { channels: channels ?? [], matrix: spillover ?? [] },
+    {
+      ...options,
+      ...(isRegularized ? { singularHandling: 'pseudoinverse' as const } : {}),
+    },
+  );
   const k = channels.length;
-  if (k === 0 || spillover.length !== k) {
-    throw new Error(
-      `Compensation matrix dimension (${spillover.length}) does not match channel count (${k})`,
-    );
-  }
-  if (new Set(channels).size !== k) {
-    throw new Error('Compensation matrix contains duplicate channel names');
-  }
   const inv =
-    'inverse' in comp && isConsistentInverse(spillover, comp.inverse)
+    !isRegularized && 'inverse' in comp && isConsistentInverse(spillover, comp.inverse)
       ? comp.inverse
-      : invertMatrix(spillover);
+      : evaluated.inverse;
 
   const colIdx = channels.map((c) => getChannelIdx(dataset, c));
   if (new Set(colIdx).size !== k) {
-    throw new Error('Compensation channels map to duplicate dataset columns');
+    throw new SpilloverMatrixError(
+      'SPILLOVER_DUPLICATE_CHANNEL',
+      'Compensation channels map to duplicate dataset columns',
+    );
   }
   const n = dataset.eventCount;
 
@@ -830,7 +1265,14 @@ export function applyCompensation(
   const invT = new Float64Array(k * k);
   for (let i = 0; i < k; i++) {
     for (let j = 0; j < k; j++) {
-      invT[i * k + j] = inv[j][i];
+      const v = inv[j]?.[i];
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        throw new SpilloverMatrixError(
+          'SPILLOVER_NON_FINITE',
+          `Compensation inverse contains non-finite value (${String(v)}) at [${j}, ${i}]`,
+        );
+      }
+      invT[i * k + j] = v;
     }
   }
 
@@ -839,8 +1281,17 @@ export function applyCompensation(
   const yBuf = new Float64Array(k);
 
   for (let e = 0; e < n; e++) {
+    let allFiniteEvent = true;
     for (let j = 0; j < k; j++) {
-      yBuf[j] = srcCols[j][e];
+      const raw = srcCols[j][e];
+      yBuf[j] = raw;
+      if (!Number.isFinite(raw)) allFiniteEvent = false;
+    }
+    if (!allFiniteEvent) {
+      for (let i = 0; i < k; i++) {
+        dstCols[i][e] = Number.NaN;
+      }
+      continue;
     }
     for (let i = 0; i < k; i++) {
       const rowOff = i * k;
@@ -848,6 +1299,9 @@ export function applyCompensation(
       for (let j = 0; j < k; j++) {
         sum += invT[rowOff + j] * yBuf[j];
       }
+      // Guard Float64 -> Float32 narrowing so finite events NEVER overflow Float32Array to +/-Infinity
+      if (sum > FLOAT32_MAX_FINITE) sum = FLOAT32_MAX_FINITE;
+      else if (sum < -FLOAT32_MAX_FINITE) sum = -FLOAT32_MAX_FINITE;
       dstCols[i][e] = sum;
     }
   }
@@ -860,6 +1314,10 @@ export function applyCompensation(
     newKeywords[key] = val;
   }
   newKeywords.FLOWCYTO_COMPENSATED = 'true';
+  newKeywords.FLOWCYTO_COMP_CONDITION_NUMBER = Number.isFinite(evaluated.conditionNumber)
+    ? evaluated.conditionNumber.toFixed(4)
+    : 'Infinity';
+  newKeywords.FLOWCYTO_COMP_QC_STATUS = evaluated.qcStatus;
   newKeywords.FLOWCYTO_APPLIED_SPILLOVER = formatSpilloverKeyword({
     channels: [...channels],
     matrix: spillover.map((r) => [...r]),
