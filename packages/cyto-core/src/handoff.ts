@@ -1171,12 +1171,15 @@ export function buildOsiPopulationSummaryTable(
       (!hasExplicitSampleDesign ? inf?.donor?.trim() : undefined) ||
       designSampleId;
     const unitId = resolveUnitId(rawUnit);
-    const role = normalizeOsiRole(entry.role, entry.dataset);
+    const rawRole = normalizeOsiRole(entry.role ?? meta?.role, entry.dataset);
+    const resolvedQcPassed = entry.qcPassed ?? meta?.qcPassed ?? null;
+    const role: OsiDesignV1Role = resolvedQcPassed === false ? 'excluded' : rawRole;
     const batch = entry.batch?.trim() || meta?.batch?.trim() || undefined;
     const cage = entry.cage?.trim() || undefined;
     const timepoint = entry.timepoint?.trim() || meta?.timepoint?.trim() || undefined;
     const well = entry.well?.trim() || meta?.well?.trim() || null;
-    const exclusionReason = entry.exclusionReason?.trim() || undefined;
+    const exclusionReason =
+      entry.exclusionReason?.trim() || (resolvedQcPassed === false ? 'qc_failed' : undefined);
 
     perSampleComputed.push({
       designSample: {
@@ -1192,7 +1195,7 @@ export function buildOsiPopulationSummaryTable(
       rawSampleId: entry.sampleId,
       sampleName,
       well,
-      qcPassed: entry.qcPassed ?? null,
+      qcPassed: resolvedQcPassed,
       stats,
     });
   }
@@ -1271,20 +1274,20 @@ export function buildOsiPopulationSummaryTable(
     const ds = item.designSample;
     for (const st of item.stats) {
       const estimable = Boolean(st.estimable) && st.parentCount > 0;
-      const pctParent = estimable ? finiteRoundedOrNull(st.pctParent, 4) : null;
-      const pctTotal = st.totalCount > 0 ? finiteRoundedOrNull(st.pctTotal, 4) : null;
+      const pctParent = estimable ? finiteRoundedOrNull(st.pctParent) : null;
+      const pctTotal = st.totalCount > 0 ? finiteRoundedOrNull(st.pctTotal) : null;
       const channelSummaries: Record<string, OsiPopulationChannelSummary> = Object.create(null);
       for (const [chName, cs] of Object.entries(st.channels)) {
         if (!cs) continue;
         const hasEvents = st.count > 0;
         channelSummaries[chName] = {
-          mean: hasEvents ? finiteRoundedOrNull(cs.mean, 4) : null,
-          gMFI: hasEvents ? finiteRoundedOrNull(cs.gMFI, 4) : null,
-          median: hasEvents ? finiteRoundedOrNull(cs.median, 4) : null,
-          sd: hasEvents ? finiteRoundedOrNull(cs.sd, 4) : null,
-          rSD: hasEvents ? finiteRoundedOrNull(cs.rSD, 4) : null,
-          cv: hasEvents ? finiteRoundedOrNull(cs.cv, 4) : null,
-          rCV: hasEvents ? finiteRoundedOrNull(cs.rCV, 4) : null,
+          mean: hasEvents ? finiteRoundedOrNull(cs.mean) : null,
+          gMFI: hasEvents ? finiteRoundedOrNull(cs.gMFI) : null,
+          median: hasEvents ? finiteRoundedOrNull(cs.median) : null,
+          sd: hasEvents ? finiteRoundedOrNull(cs.sd) : null,
+          rSD: hasEvents ? finiteRoundedOrNull(cs.rSD) : null,
+          cv: hasEvents ? finiteRoundedOrNull(cs.cv) : null,
+          rCV: hasEvents ? finiteRoundedOrNull(cs.rCV) : null,
         };
       }
       rows.push({
@@ -1329,7 +1332,7 @@ export function buildOsiPopulationSummaryTable(
     const values = perSampleComputed.map((item) => {
       const st = item.stats.find((s) => s.gateId === g.gateId);
       if (!st || !st.estimable || st.parentCount <= 0) return null;
-      return finiteRoundedOrNull(st.pctParent, 4);
+      return finiteRoundedOrNull(st.pctParent);
     });
     if (values.some((v) => v !== null)) {
       pctCols.push({
@@ -1364,7 +1367,7 @@ export function buildOsiPopulationSummaryTable(
       const values = perSampleComputed.map((item) => {
         const st = item.stats.find((s) => s.gateId === g.gateId);
         if (!st || st.count <= 0) return null;
-        return finiteRoundedOrNull(st.channels[chosenMetricChannel]?.median, 4);
+        return finiteRoundedOrNull(st.channels[chosenMetricChannel]?.median);
       });
       if (values.some((v) => v !== null)) {
         mfiCols.push({
@@ -3054,9 +3057,27 @@ export function exportOsiSvgPanelHandoffV2(
         'exportOsiSvgPanelHandoffV2 requires either svg or (dataset + plot)',
       );
     }
+    const targetWidthMm = options.plot.widthMm ?? 85;
+    const minFontPt =
+      options.styleContract?.fontFloorPt ?? DEFAULT_OSI_STYLE_CONTRACT.fontFloorPt;
+    const resolvedPlotType =
+      options.plot.plotType ?? (options.plot.yChannel ? 'density' : 'histogram');
+    const is2DRasterPlot =
+      Boolean(options.plot.yChannel) &&
+      resolvedPlotType !== 'histogram' &&
+      resolvedPlotType !== 'contour' &&
+      resolvedPlotType !== 'zebra';
+    const pressBins =
+      options.plot.bins ??
+      (is2DRasterPlot
+        ? Math.min(1024, Math.max(200, Math.ceil((targetWidthMm / 25.4) * 300)))
+        : undefined);
     svg = exportPlotSvg(options.dataset, {
       ...options.plot,
       theme: options.plot.theme ?? 'light',
+      widthMm: targetWidthMm,
+      minFontPt: options.plot.minFontPt ?? minFontPt,
+      ...(pressBins !== undefined ? { bins: pressBins } : {}),
     });
   }
 

@@ -176,7 +176,7 @@ describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats
     const tmp = makeTempDir('flowcyto-loop1-mcp-handoff-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-    const pbmc = generatePbmcStarterBundle(500);
+    const pbmc = generatePbmcStarterBundle(1000);
     const healthyBytes = pbmc.files['PBMC_Healthy_Donor1.fcs'];
     const stimBytes = pbmc.files['PBMC_Stimulated_Donor1.fcs'];
     const healthySha = crypto.createHash('sha256').update(healthyBytes).digest('hex');
@@ -246,7 +246,7 @@ describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats
     expect(sc.table.design.unitVsCondition).toBe('crossed');
     expect(sc.table.biologicalUnitCount).toBe(1);
     expect(sc.table.rows.length).toBeGreaterThanOrEqual(4);
-    expect(parseFcs(healthyBytes).eventCount).toBe(500);
+    expect(parseFcs(healthyBytes).eventCount).toBe(1000);
 
     // Uncompensated CyTOF sample loaded into a workspace that already holds a fluorescence compensation matrix
     // MUST report compensationQc.applied === false (never falsely inheriting the incompatible fluorescence matrix!)

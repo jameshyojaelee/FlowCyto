@@ -18,6 +18,8 @@ export interface SampleMetadataRow {
   batch?: string;
   well?: string;
   replicate?: number;
+  qcPassed?: boolean;
+  role?: string;
 }
 
 // ---------------------------------------------------------------------------

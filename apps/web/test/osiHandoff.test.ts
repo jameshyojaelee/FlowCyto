@@ -338,4 +338,138 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
       }
     }
   });
+
+  it('Loop 13 P0-1 & P2-1: excludes qcPassed:false and role:excluded from conditionAssignments and preserves sub-0.0001% rare precision', () => {
+    const rarePct = 0.00004;
+    const mrdGroupTable = {
+      headers: ['Sample', 'MRD Blasts % Parent', 'MRD Blasts MFI (FITC-A)'],
+      rows: [
+        ['Healthy Donor 1', rarePct, 1200.123456],
+        ['Treated Donor 2', 0.0002, 2400.5],
+        ['Treated Donor 3', 0.00015, 1800.25],
+        ['Treated Donor 4', 0.0001, 1500.75],
+      ],
+    };
+    const payload = buildSigCurveHandoff({
+      handoffId: '12345678-1234-4234-8234-1234567890af',
+      studyTitle: 'MRD Cohort',
+      metricChannel: 'FITC-A',
+      groupTable: mrdGroupTable,
+      workspaceId: 'ws-mrd-13',
+      sampleStats: [
+        {
+          sampleId: 'Healthy_D1.fcs',
+          sampleName: 'Healthy Donor 1',
+          role: 'sample',
+          qcPassed: true,
+          stats: [
+            {
+              gateId: 'mrd',
+              gateName: 'MRD Blasts',
+              parentId: 'live',
+              count: 4,
+              parentCount: 10_000_000,
+              totalCount: 10_000_000,
+              pctParent: rarePct,
+              pctTotal: rarePct,
+              estimable: true,
+              maskDigest: '1'.repeat(64),
+              channels: {},
+            },
+          ],
+        },
+        {
+          sampleId: 'Treated_D2_QC_Fail.fcs',
+          sampleName: 'Treated Donor 2',
+          role: 'sample',
+          qcPassed: false,
+          stats: [
+            {
+              gateId: 'mrd',
+              gateName: 'MRD Blasts',
+              parentId: 'live',
+              count: 20,
+              parentCount: 10_000_000,
+              totalCount: 10_000_000,
+              pctParent: 0.0002,
+              pctTotal: 0.0002,
+              estimable: true,
+              maskDigest: '2'.repeat(64),
+              channels: {},
+            },
+          ],
+        },
+        {
+          sampleId: 'Treated_D3_Manual_Excl.fcs',
+          sampleName: 'Treated Donor 3',
+          role: 'excluded',
+          qcPassed: true,
+          stats: [
+            {
+              gateId: 'mrd',
+              gateName: 'MRD Blasts',
+              parentId: 'live',
+              count: 15,
+              parentCount: 10_000_000,
+              totalCount: 10_000_000,
+              pctParent: 0.00015,
+              pctTotal: 0.00015,
+              estimable: true,
+              maskDigest: '3'.repeat(64),
+              channels: {},
+            },
+          ],
+        },
+        {
+          sampleId: 'Treated_D4.fcs',
+          sampleName: 'Treated Donor 4',
+          role: 'sample',
+          qcPassed: true,
+          stats: [
+            {
+              gateId: 'mrd',
+              gateName: 'MRD Blasts',
+              parentId: 'live',
+              count: 10,
+              parentCount: 10_000_000,
+              totalCount: 10_000_000,
+              pctParent: 0.0001,
+              pctTotal: 0.0001,
+              estimable: true,
+              maskDigest: '4'.repeat(64),
+              channels: {},
+            },
+          ],
+        },
+      ],
+      sampleMetadata: [
+        { sampleId: 'Healthy_D1.fcs', sampleName: 'Healthy Donor 1', condition: 'Healthy', donor: 'D1', qcPassed: true },
+        { sampleId: 'Treated_D2_QC_Fail.fcs', sampleName: 'Treated Donor 2', condition: 'Treated', donor: 'D2', qcPassed: false },
+        { sampleId: 'Treated_D3_Manual_Excl.fcs', sampleName: 'Treated Donor 3', condition: 'Treated', donor: 'D3', role: 'excluded' },
+        { sampleId: 'Treated_D4.fcs', sampleName: 'Treated Donor 4', condition: 'Treated', donor: 'D4', qcPassed: true },
+      ],
+    });
+
+    // P2-1: rare-event 0.00004% must NOT round to 0
+    const pctTable = payload.tables.find((t) => t.id === 'fc-pct-parent');
+    expect(pctTable?.columns[0].values[0]).toBe(rarePct);
+
+    // P0-1: QC-failed and explicitly excluded samples must be marked excluded in design & metadata
+    // and omitted from conditionAssignments
+    const qcFailDesign = payload.design.samples.find((s) => s.sampleId === 'Treated Donor 2');
+    expect(qcFailDesign?.role).toBe('excluded');
+    expect(qcFailDesign?.exclusionReason).toBe('qc_failed');
+    const exclDesign = payload.design.samples.find((s) => s.sampleId === 'Treated Donor 3');
+    expect(exclDesign?.role).toBe('excluded');
+
+    const qcFailMeta = payload.sampleMetadata?.find((m) => m.sampleId === 'Treated Donor 2');
+    expect(qcFailMeta?.qcPassed).toBe(false);
+    expect(qcFailMeta?.role).toBe('excluded');
+
+    const assignedNames = (payload.conditionAssignments ?? []).map((a) => a.sampleName);
+    expect(assignedNames).toContain('Healthy Donor 1');
+    expect(assignedNames).toContain('Treated Donor 4');
+    expect(assignedNames).not.toContain('Treated Donor 2');
+    expect(assignedNames).not.toContain('Treated Donor 3');
+  });
 });

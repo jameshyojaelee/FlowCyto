@@ -322,11 +322,23 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private extractNegotiatedSubprotocol(req: http.IncomingMessage): {
     token?: string;
     echoProtocol?: string;
+    invalid?: boolean;
   } {
-    const raw = req.headers['sec-websocket-protocol'];
-    const joined = Array.isArray(raw) ? raw.join(',') : raw ?? '';
-    if (!joined) return {};
-    const parts = joined
+    const values: string[] = [];
+    if (Array.isArray(req.rawHeaders) && req.rawHeaders.length >= 2) {
+      for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+        if (req.rawHeaders[i].toLowerCase() === 'sec-websocket-protocol') {
+          values.push(req.rawHeaders[i + 1]);
+        }
+      }
+    } else {
+      const raw = req.headers['sec-websocket-protocol'];
+      if (Array.isArray(raw)) values.push(...raw);
+      else if (typeof raw === 'string') values.push(raw);
+    }
+    if (values.length === 0) return {};
+    const parts = values
+      .join(',')
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
@@ -336,28 +348,61 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       if (p === 'flowcyto-v1') {
         echoProtocol = 'flowcyto-v1';
       } else if (p.startsWith('flowcyto-token.')) {
-        token = p.slice('flowcyto-token.'.length);
+        const candidate = p.slice('flowcyto-token.'.length);
+        if (!candidate || token !== undefined) {
+          return { invalid: true };
+        }
+        token = candidate;
       }
     }
     return { token, echoProtocol };
   }
 
   private isAuthorizedUpgrade(req: http.IncomingMessage): boolean {
-    if (verifyBearerToken(req.headers.authorization, this.authToken)) {
-      return true;
+    // Mirror Rust ws_bridge.rs: reject duplicate Authorization headers and fail closed on
+    // any supplied Authorization header without falling through to subprotocol/query tokens.
+    const authHeaders: string[] = [];
+    if (Array.isArray(req.rawHeaders) && req.rawHeaders.length >= 2) {
+      for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+        if (req.rawHeaders[i].toLowerCase() === 'authorization') {
+          authHeaders.push(req.rawHeaders[i + 1]);
+        }
+      }
+    } else if (req.headers.authorization !== undefined) {
+      if (Array.isArray(req.headers.authorization)) {
+        authHeaders.push(...req.headers.authorization);
+      } else {
+        authHeaders.push(req.headers.authorization);
+      }
     }
+    if (authHeaders.length > 1) {
+      return false;
+    }
+    if (authHeaders.length === 1) {
+      return verifyBearerToken(authHeaders[0], this.authToken);
+    }
+
     const sub = this.extractNegotiatedSubprotocol(req);
-    if (sub.token && verifyTokenConstantTime(sub.token, this.authToken)) {
-      return true;
+    if (sub.invalid) {
+      return false;
     }
+    if (sub.token !== undefined) {
+      return verifyTokenConstantTime(sub.token, this.authToken);
+    }
+
     try {
       const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const queryToken = parsed.searchParams.get('token') ?? undefined;
-      if (verifyTokenConstantTime(queryToken, this.authToken)) {
-        return true;
+      const queryTokens = parsed.searchParams.getAll('token');
+      if (queryTokens.length > 1) {
+        return false;
+      }
+      if (queryTokens.length === 1) {
+        const qTok = queryTokens[0];
+        if (!qTok) return false;
+        return verifyTokenConstantTime(qTok, this.authToken);
       }
     } catch {
-      // ignore malformed URL
+      return false;
     }
     return false;
   }
@@ -630,15 +675,19 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         continue;
       }
 
-      if (opcode === 0x1 || opcode === 0x2) {
+      if (opcode === 0x2) {
+        // Mirror Rust ws_bridge.rs: reject RFC 6455 binary frames with 1003 Unsupported Data
+        this.closeClient(client, 1003, 'Binary frames are not supported');
+        return;
+      }
+
+      if (opcode === 0x1) {
         if (client.fragmentOpcode !== null) {
           this.closeClient(client, 1002, 'Unexpected data frame during fragmented message');
           return;
         }
         if (fin) {
-          if (opcode === 0x1) {
-            this.handleTextMessage(client, payload.toString('utf8'));
-          }
+          this.handleTextMessage(client, payload.toString('utf8'));
         } else {
           client.fragmentOpcode = opcode;
           client.fragmentChunks = [payload];

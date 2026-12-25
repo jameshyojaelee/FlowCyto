@@ -242,6 +242,9 @@ export function parseXml(rawXml: string, options?: ParseXmlOptions): XmlNode {
       } else if (xml.startsWith('<!--', pos)) {
         const end = xml.indexOf('-->', pos + 4);
         if (end < 0) throw new Error('Unterminated XML comment');
+        if (strict && xml.slice(pos + 4, end).includes('--')) {
+          throw new Error('XML comment contains forbidden "--" sequence');
+        }
         pos = end + 3;
       } else if (
         xml.slice(pos, pos + 9).toUpperCase() === '<!DOCTYPE' &&

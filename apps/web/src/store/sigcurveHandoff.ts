@@ -301,7 +301,7 @@ export function buildSigCurveHandoff(args: {
     const header = groupTable.headers[colIdx];
     const values = groupTable.rows.map((r) => {
       const v = r[colIdx];
-      return typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(4)) : null;
+      return typeof v === 'number' && Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : null;
     });
     if (!values.some((v) => v !== null)) continue;
 
@@ -394,7 +394,10 @@ export function buildSigCurveHandoff(args: {
     ).slice(0, 128);
     const donor = hasConfirmedMetadata ? meta?.donor?.trim() : inf?.donor?.trim();
     const unitId = (donor || canonicalSampleId).slice(0, 128);
-    const role = normalizeStudySampleRole(sampleStat?.role);
+    const qcPassed = sampleStat?.qcPassed ?? meta?.qcPassed;
+    const rawRole = normalizeStudySampleRole(sampleStat?.role ?? meta?.role);
+    const role: OsiStudySampleRole = qcPassed === false ? 'excluded' : rawRole;
+    const exclusionReason = qcPassed === false ? 'qc_failed' : undefined;
 
     let technicalRepOf: string | undefined;
     if (isPrimaryBiologicalSampleRole(role)) {
@@ -418,6 +421,7 @@ export function buildSigCurveHandoff(args: {
       ...(meta?.batch ? { batch: meta.batch.slice(0, 128) } : {}),
       ...(meta?.timepoint ? { timepoint: meta.timepoint.slice(0, 128) } : {}),
       ...(technicalRepOf ? { technicalRepOf } : {}),
+      ...(exclusionReason ? { exclusionReason } : {}),
       role,
     });
 
@@ -429,26 +433,33 @@ export function buildSigCurveHandoff(args: {
       ...(meta?.batch ? { batch: meta.batch.slice(0, 128) } : {}),
       ...(meta?.timepoint ? { timepoint: meta.timepoint.slice(0, 128) } : {}),
       ...(technicalRepOf ? { technicalRepOf } : {}),
-      ...(sampleStat?.qcPassed !== undefined ? { qcPassed: sampleStat.qcPassed } : {}),
+      ...(qcPassed !== undefined ? { qcPassed } : {}),
       role,
     });
   });
 
   const isCrossed = [...conditionsPerUnit.values()].some((s) => s.size > 1);
+  // Exclude QC-failed (`qcPassed === false`) and `role === 'excluded'` samples from conditionAssignments
+  // so they can never leak into SigCurve inferential statistics (Loop 13 P0-1).
   const conditionAssignments: SigCurveConditionAssignment[] | undefined = hasConfirmedMetadata
-    ? sampleMetadataOut.map((s) => ({
-        sampleName: s.sampleId,
-        condition: s.condition,
-        ...(s.donor ? { donor: s.donor, biologicalReplicateId: s.donor } : {}),
-        ...(s.unitId ? { unitId: s.unitId } : {}),
-        ...(s.batch ? { batch: s.batch } : {}),
-        ...(s.timepoint ? { timepoint: s.timepoint } : {}),
-      }))
-    : inferred?.map((row, idx) => ({
-        sampleName: rowTitles[idx] ?? row.sampleName,
-        condition: row.condition,
-        ...(row.donor ? { donor: row.donor } : {}),
-      }));
+    ? sampleMetadataOut
+        .filter((s) => s.role !== 'excluded' && s.qcPassed !== false)
+        .map((s) => ({
+          sampleName: s.sampleId,
+          condition: s.condition,
+          ...(s.donor ? { donor: s.donor, biologicalReplicateId: s.donor } : {}),
+          ...(s.unitId ? { unitId: s.unitId } : {}),
+          ...(s.batch ? { batch: s.batch } : {}),
+          ...(s.timepoint ? { timepoint: s.timepoint } : {}),
+        }))
+    : inferred
+        ?.map((row, idx) => ({ row, meta: sampleMetadataOut[idx], idx }))
+        .filter(({ meta }) => meta?.role !== 'excluded' && meta?.qcPassed !== false)
+        .map(({ row, idx }) => ({
+          sampleName: rowTitles[idx] ?? row.sampleName,
+          condition: row.condition,
+          ...(row.donor ? { donor: row.donor } : {}),
+        }));
 
   const rawDigests: string[] = Array.isArray(args.rawInputSha256s)
     ? args.rawInputSha256s.filter((h) => /^[0-9a-f]{64}$/i.test(h)).map((h) => h.toLowerCase())

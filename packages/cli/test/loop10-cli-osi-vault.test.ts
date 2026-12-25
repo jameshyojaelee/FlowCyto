@@ -118,6 +118,25 @@ describe('Loop 10 @flowcyto/cli OSI v2 Vault bundle export (stats & plot)', () =
       );
       expect(symRes.status).not.toBe(0);
       expect(symRes.stderr).toMatch(/symlink/i);
+
+      // P2-FC-2: Non-existent subdirectory under a symlinked ancestor MUST ALSO be refused (never mkdir through symlink!)
+      const symNested = path.join(symTarget, 'nonexistent_subdir');
+      const symNestedRes = runFlowCyto(
+        [
+          'stats',
+          fcsPath,
+          '--workspace',
+          wsPath,
+          '--format',
+          'osi-handoff-v2',
+          '--out',
+          symNested,
+        ],
+        tmp,
+      );
+      expect(symNestedRes.status).not.toBe(0);
+      expect(symNestedRes.stderr).toMatch(/symlink/i);
+      expect(fs.existsSync(path.join(realElsewhere, 'nonexistent_subdir'))).toBe(false);
     }
   });
 

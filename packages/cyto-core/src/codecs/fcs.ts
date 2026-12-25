@@ -1464,6 +1464,7 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   const version: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
   const hasFloatTransform =
     dataset.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
+    dataset.keywords.FLOWCYTO_UNMIXED?.toLowerCase() === 'true' ||
     Boolean(dataset.keywords.FLOWCYTO_BATCH_NORMALIZED);
   const defaultDataType: FcsDataType =
     hasFloatTransform && dataset.dataType !== 'D' ? 'F' : (dataset.dataType ?? 'F');

@@ -2252,15 +2252,25 @@ function solveWeightedQrInPlace(
   vBuf: Float64Array,
   xOut: Float64Array,
 ): boolean {
+  // Scale-normalize weighted M by maxAbs so Householder QR never overflows/underflows on extreme scales (e.g. 1e200)
+  let maxAbs = 0;
   for (let i = 0; i < m; i++) {
     const d = activeDets ? activeDets[i] : i;
     const sw = sqrtW[d];
     const mOff = d * F;
     const rOff = i * F;
     for (let f = 0; f < F; f++) {
-      Rbuf[rOff + f] = sw * Mflat[mOff + f];
+      const v = sw * Mflat[mOff + f];
+      Rbuf[rOff + f] = v;
+      const av = Math.abs(v);
+      if (av > maxAbs) maxAbs = av;
     }
     rhsBuf[i] = sw * y[d];
+  }
+  if (!(maxAbs > 0) || !Number.isFinite(maxAbs)) return false;
+  const invMaxAbs = 1 / maxAbs;
+  for (let i = 0; i < m * F; i++) {
+    Rbuf[i] *= invMaxAbs;
   }
 
   for (let k = 0; k < F; k++) {
@@ -2320,6 +2330,11 @@ function solveWeightedQrInPlace(
     if (!Number.isFinite(sol)) return false;
     xOut[i] = sol;
   }
+  for (let f = 0; f < F; f++) {
+    const scaled = xOut[f] * invMaxAbs;
+    if (!Number.isFinite(scaled)) return false;
+    xOut[f] = scaled;
+  }
   return true;
 }
 
@@ -2355,13 +2370,15 @@ function buildReducedDetectorPlan(
     MredRows[i] = row;
   }
 
+  let redScale = 0;
   for (let f = 0; f < F; f++) {
-    let colNormSq = 0;
+    let colMax = 0;
     for (let i = 0; i < m; i++) {
-      const v = MredFlat[i * F + f];
-      colNormSq += v * v;
+      const av = Math.abs(MredFlat[i * F + f]);
+      if (av > colMax) colMax = av;
     }
-    if (!(colNormSq > 0)) return empty();
+    if (!(colMax > 0)) return empty();
+    if (colMax > redScale) redScale = colMax;
   }
 
   const cond = matrixConditionNumber(MredRows);
@@ -2376,11 +2393,15 @@ function buildReducedDetectorPlan(
     return empty();
   }
 
+  // Scale-normalize reduced MredFlat so Gram Gred = Mscaled^T Mscaled never overflows on extreme scales
+  const invRedScale = 1 / redScale;
   const Gred: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
   for (let i = 0; i < F; i++) {
     for (let j = i; j < F; j++) {
       let s = 0;
-      for (let r = 0; r < m; r++) s += MredFlat[r * F + i] * MredFlat[r * F + j];
+      for (let r = 0; r < m; r++) {
+        s += (MredFlat[r * F + i] * invRedScale) * (MredFlat[r * F + j] * invRedScale);
+      }
       Gred[i][j] = s;
       Gred[j][i] = s;
     }
@@ -2398,10 +2419,22 @@ function buildReducedDetectorPlan(
 
 /**
  * Compute full-precision pseudoinverse P = R^{-1} Q^T (F x D) of tall matrix M (D x F, D >= F)
- * via Householder QR decomposition without forming normal equations M^T M.
+ * via scale-normalized Householder QR decomposition without forming normal equations M^T M.
  */
 function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Float64Array {
-  const R = Float64Array.from(Mflat); // D x F
+  let maxAbs = 0;
+  for (let i = 0; i < Mflat.length; i++) {
+    const av = Math.abs(Mflat[i]);
+    if (av > maxAbs) maxAbs = av;
+  }
+  if (!(maxAbs > 0) || !Number.isFinite(maxAbs)) {
+    throw new Error('Spectral signature matrix is singular (rank 0)');
+  }
+  const invScale = 1 / maxAbs;
+  const R = new Float64Array(Mflat.length); // D x F, scaled to maxAbs === 1
+  for (let i = 0; i < Mflat.length; i++) {
+    R[i] = Mflat[i] * invScale;
+  }
   // Apply Householder reflections simultaneously to R and to Q^T (initialized to I_D)
   const Qt = new Float64Array(D * D);
   for (let d = 0; d < D; d++) Qt[d * D + d] = 1;
@@ -2462,7 +2495,7 @@ function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Floa
     }
   }
 
-  // Back-substitute R (F x F upper triangular) * P (F x D) = Qt[0..F-1, :]
+  // Back-substitute R (F x F upper triangular) * P_scaled (F x D) = Qt[0..F-1, :], then rescale by 1/maxAbs
   const P = new Float64Array(F * D);
   for (let col = 0; col < D; col++) {
     for (let i = F - 1; i >= 0; i--) {
@@ -2472,6 +2505,9 @@ function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Floa
       }
       P[i * D + col] = sum / R[i * F + i];
     }
+  }
+  for (let i = 0; i < P.length; i++) {
+    P[i] *= invScale;
   }
   return P;
 }
@@ -2525,6 +2561,9 @@ export function unmixSpectral(
     detIdxSet.add(idx);
     return idx;
   });
+  if (detIdxSet.size !== D) {
+    throw new Error('Spectral model detectors map to duplicate dataset columns');
+  }
   const detCols = detChannelIndices.map((idx) => dataset.columns[idx]);
 
   // Flat signature matrix Mflat[d * F + f] for cache-friendly inner loops
@@ -2551,19 +2590,22 @@ export function unmixSpectral(
     );
   }
 
-  // Upfront rank & 2-norm condition-number validation across ALL 3 methods (ols, wls, nnls) (P0-FC-2)
+  // Upfront rank & 2-norm condition-number validation across ALL 3 methods (ols, wls, nnls) (P0-FC-2 / P1-FC-3)
+  let sigMaxAbs = 0;
   for (let f = 0; f < F; f++) {
-    let colNormSq = 0;
+    let colMax = 0;
     for (let d = 0; d < D; d++) {
-      const v = Mflat[d * F + f];
-      colNormSq += v * v;
+      const av = Math.abs(Mflat[d * F + f]);
+      if (av > colMax) colMax = av;
     }
-    if (!(colNormSq > 0)) {
+    if (!(colMax > 0)) {
       throw new Error(
         `Spectral signature matrix is singular: endmember "${endmembers[f]}" (column ${f}) is all zeros`,
       );
     }
+    if (colMax > sigMaxAbs) sigMaxAbs = colMax;
   }
+  const invSigScale = 1 / sigMaxAbs;
   const P = computeQrPseudoinverse(Mflat, D, F);
   const fullConditionNumber = matrixConditionNumber(signatures);
   if (!Number.isFinite(fullConditionNumber)) {
@@ -2582,12 +2624,14 @@ export function unmixSpectral(
     );
   }
 
-  // Precompute Gram matrix G = M^T M (F x F)
+  // Precompute scale-normalized Gram matrix G = M_scaled^T M_scaled (F x F) preventing overflow at 1e200
   const G: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
   for (let i = 0; i < F; i++) {
     for (let j = i; j < F; j++) {
       let s = 0;
-      for (let d = 0; d < D; d++) s += Mflat[d * F + i] * Mflat[d * F + j];
+      for (let d = 0; d < D; d++) {
+        s += (Mflat[d * F + i] * invSigScale) * (Mflat[d * F + j] * invSigScale);
+      }
       G[i][j] = s;
       G[j][i] = s;
     }
@@ -2689,6 +2733,7 @@ export function unmixSpectral(
           rmsResiduals[e] = Number.NaN;
         }
       } else {
+        unobservableEventCount++;
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
         rmsResiduals[e] = Number.NaN;
       }
@@ -2887,6 +2932,7 @@ export function unmixSpectral(
         }
         rmsResiduals[e] = Number.NaN;
       } else {
+        unobservableEventCount++;
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
         rmsResiduals[e] = Number.NaN;
       }
@@ -2911,10 +2957,13 @@ export function unmixSpectral(
         for (let d = 0; d < D; d++) {
           const yd = y[d];
           const mOff = d * F;
-          for (let f = 0; f < F; f++) c[f] += Mflat[mOff + f] * yd;
+          for (let f = 0; f < F; f++) c[f] += (Mflat[mOff + f] * invSigScale) * yd;
         }
         solveNnlsFromGram(G, c, x, scratch);
-        for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
+        for (let f = 0; f < F; f++) {
+          x[f] *= invSigScale;
+          unmixedCols[f][e] = clampFloat32Finite(x[f]);
+        }
 
         let sqErr = 0;
         for (let d = 0; d < D; d++) {
@@ -2938,17 +2987,27 @@ export function unmixSpectral(
           rmsResiduals[e] = Number.NaN;
         } else {
           const m = plan.activeDets.length;
+          let redScale = 0;
+          for (let i = 0; i < plan.MredFlat.length; i++) {
+            const av = Math.abs(plan.MredFlat[i]);
+            if (av > redScale) redScale = av;
+          }
+          const invRedScale = redScale > 0 ? 1 / redScale : 1;
           c.fill(0);
           for (let i = 0; i < m; i++) {
             const yd = y[plan.activeDets[i]];
             const mOff = i * F;
-            for (let f = 0; f < F; f++) c[f] += plan.MredFlat[mOff + f] * yd;
+            for (let f = 0; f < F; f++) c[f] += (plan.MredFlat[mOff + f] * invRedScale) * yd;
           }
           solveNnlsFromGram(plan.Gred, c, x, scratch);
-          for (let f = 0; f < F; f++) unmixedCols[f][e] = clampFloat32Finite(x[f]);
+          for (let f = 0; f < F; f++) {
+            x[f] *= invRedScale;
+            unmixedCols[f][e] = clampFloat32Finite(x[f]);
+          }
           rmsResiduals[e] = Number.NaN;
         }
       } else {
+        unobservableEventCount++;
         for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
         rmsResiduals[e] = Number.NaN;
       }
@@ -3021,6 +3080,7 @@ export function unmixSpectral(
 
   const outDataset: FcsDataset = {
     ...dataset,
+    dataType: dataset.dataType === 'D' ? 'D' : 'F',
     channels: outChannels,
     columns: outColumns,
     keywords: outKeywords,

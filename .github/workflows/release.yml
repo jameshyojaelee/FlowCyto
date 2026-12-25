@@ -12,7 +12,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
@@ -121,6 +121,8 @@ jobs:
     name: Create Draft Release
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.release_tag.outputs.tag }}
     steps:
@@ -328,6 +330,8 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare-release, release-desktop]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all installer artifacts
         uses: actions/download-artifact@v4

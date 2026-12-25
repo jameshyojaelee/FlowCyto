@@ -491,10 +491,47 @@ function writeCliFileAtomic0600(targetPath: string, data: string | Uint8Array): 
   }
 }
 
+function assertNoSymlinkedAncestors(targetDir: string, originalArg: string): void {
+  const resolved = path.resolve(targetDir);
+  let cur = resolved;
+  // Walk up to the deepest existing ancestor, then verify every existing component up to root
+  // (tolerating only macOS top-level OS symlinks `/var`, `/tmp`, `/etc` -> `/private/*`).
+  const visited = new Set<string>();
+  while (!visited.has(cur)) {
+    visited.add(cur);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const isMacOsSystemRootLink =
+          process.platform === 'darwin' &&
+          (cur === '/tmp' || cur === '/var' || cur === '/etc') &&
+          fs.realpathSync(cur) === `/private${cur}`;
+        if (!isMacOsSystemRootLink) {
+          throw new CliError(
+            `Refusing to write OSI handoff Vault bundle through symlinked ancestor "${cur}" (from "${originalArg}")`,
+            EXIT_ERROR,
+          );
+        }
+      } else if (cur === resolved && !st.isDirectory()) {
+        throw new CliError(
+          `Refusing to write OSI handoff Vault bundle into non-directory "${originalArg}"`,
+          EXIT_ERROR,
+        );
+      }
+    } catch (err) {
+      if (err instanceof CliError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /**
  * Write a canonical OSI v2 Vault handoff bundle directory:
  * `<baseDir>/<handoffId>/{envelope.json, payload/<fileName>, receipts/}`
- * with strict 0700 directories, 0600 files, and symlink refusal (P1-1).
+ * with strict 0700 directories, 0600 files, and symlink refusal (P1-1 / P2-FC-2).
  */
 function writeOsiHandoffVaultBundle(
   baseDir: string,
@@ -505,15 +542,7 @@ function writeOsiHandoffVaultBundle(
   },
 ): { bundleDir: string; envelopePath: string; payloadPath: string; receiptsDir: string } {
   const resolvedBase = path.resolve(baseDir);
-  if (fs.existsSync(resolvedBase)) {
-    const baseStat = fs.lstatSync(resolvedBase);
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      throw new CliError(
-        `Refusing to write OSI handoff Vault bundle into symlink or non-directory "${baseDir}"`,
-        EXIT_ERROR,
-      );
-    }
-  }
+  assertNoSymlinkedAncestors(resolvedBase, baseDir);
   const bundleDir = path.join(resolvedBase, bundle.envelope.handoffId);
   const payloadDir = path.join(bundleDir, 'payload');
   const receiptsDir = path.join(bundleDir, 'receipts');

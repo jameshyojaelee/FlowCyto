@@ -208,7 +208,9 @@ function buildMonotoneSpline(
   const n = x.length;
   // Tied goal quantiles would flatten the curve; keep a small positive slope so ranks survive.
   for (let i = 1; i < n; i++) {
-    y[i] = Math.max(y[i], y[i - 1] + 1e-6 * (x[i] - x[i - 1]));
+    const relFloor = Math.max(1, Math.abs(y[i - 1])) * 1e-12;
+    const step = Math.max(1e-6 * (x[i] - x[i - 1]), relFloor);
+    y[i] = Math.max(y[i], y[i - 1] + step);
   }
   if (n === 1) return { x, y, m: [1], tailSlope: 1 };
 
@@ -219,8 +221,13 @@ function buildMonotoneSpline(
   m.push(secant[n - 2]);
   // Fritsch & Carlson (1980) §4 downward-closed radius-3 circle limiter, matching R splinefun(method = "monoH.FC").
   // Enforcing alpha^2 + beta^2 <= 9 guarantees alpha, beta <= 3 so subsequent shrinkage of m[i+1] on
-  // interval i+1 strictly preserves monotonicity on interval i (P0-FC2-3).
+  // interval i+1 strictly preserves monotonicity on interval i (P0-FC2-3 / P1-FC-1).
   for (let i = 0; i < n - 1; i++) {
+    if (secant[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+      continue;
+    }
     const alpha = m[i] / secant[i];
     const beta = m[i + 1] / secant[i];
     const r2 = alpha * alpha + beta * beta;
@@ -308,16 +315,34 @@ function assertInvertibleTransform(channel: string, spec: TransformSpec): void {
   if (!ok) throw new Error(`Transform for channel "${channel}" is degenerate and cannot be inverted`);
 }
 
-/** Index of the nearest centroid; non-finite coordinates are ignored. */
+/** Index of the nearest centroid; non-finite coordinates are ignored and distances are scale-normalized to prevent diff*diff overflow on >1.34e154 scales. */
 function nearestCentroid(point: Float64Array, offset: number, centroids: number[][]): number {
   let best = 0;
   let bestDist = Infinity;
   for (let c = 0; c < centroids.length; c++) {
     const centroid = centroids[c];
-    let dist = 0;
+    let maxAbs = 0;
     for (let j = 0; j < centroid.length; j++) {
       const diff = point[offset + j] - centroid[j];
-      if (Number.isFinite(diff)) dist += diff * diff;
+      if (Number.isFinite(diff)) {
+        const a = Math.abs(diff);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+    let dist: number;
+    if (maxAbs === 0) {
+      dist = 0;
+    } else {
+      const inv = 1 / maxAbs;
+      let sumSq = 0;
+      for (let j = 0; j < centroid.length; j++) {
+        const diff = point[offset + j] - centroid[j];
+        if (Number.isFinite(diff)) {
+          const s = diff * inv;
+          sumSq += s * s;
+        }
+      }
+      dist = maxAbs * Math.sqrt(sumSq);
     }
     if (dist < bestDist) {
       bestDist = dist;

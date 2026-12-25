@@ -562,6 +562,8 @@ export interface PlotExportOptions {
   widthMm?: number;
   /** Optional physical print height in millimeters */
   heightMm?: number;
+  /** Optional minimum rendered font floor in PostScript points (e.g. 7 pt for OSI/FigSmith) */
+  minFontPt?: number;
 }
 
 export interface FigurePanelInput {
@@ -1208,6 +1210,7 @@ function renderGateSvg(
   clipId: string,
   ann: PlotGateAnnotation | undefined,
   drawnCrosshairs: Set<string>,
+  gateFontSize = 10,
 ): GateSvgOutput {
   const safeStroke = escapeXmlSafe(strokeColor);
   const isRaw = gate.coordinateSpace === 'raw';
@@ -1222,7 +1225,7 @@ function renderGateSvg(
   const clampLabelX = (x: number, halfW: number) =>
     Math.max(padL + halfW + 4, Math.min(padL + pw - halfW - 4, x));
   const clampLabelY = (y: number) =>
-    Math.max(padT + 14, Math.min(padT + ph - 6, y));
+    Math.max(padT + Math.ceil(gateFontSize * 1.4), Math.min(padT + ph - 6, y));
 
   const renderPillLabel = (
     cx: number,
@@ -1232,10 +1235,10 @@ function renderGateSvg(
     anchor: 'start' | 'middle' | 'end' = 'middle',
   ): string => {
     const full = pctText ? `${nameText} ${pctText}` : nameText;
-    const textW = estimatePlainWidth(full, 10);
+    const textW = estimatePlainWidth(full, gateFontSize);
     const padX = 4;
     const boxW = textW + padX * 2;
-    const boxH = 14;
+    const boxH = Math.round(gateFontSize * 1.4);
     const bx =
       anchor === 'middle' ? cx - boxW / 2 : anchor === 'end' ? cx - boxW + padX : cx - padX;
     const tx = anchor === 'middle' ? cx : anchor === 'end' ? cx : cx;
@@ -1243,8 +1246,8 @@ function renderGateSvg(
       ? `<tspan font-weight="${isActive ? '700' : '600'}">${escapeXmlSafe(nameText)}</tspan> <tspan font-weight="500">${escapeXmlSafe(pctText)}</tspan>`
       : `${escapeXmlSafe(nameText)}`;
     return `<g class="gate-label">
-      <rect x="${bx.toFixed(1)}" y="${(cy - 10.5).toFixed(1)}" width="${boxW.toFixed(1)}" height="${boxH}" rx="3" fill="${bgColor}" fill-opacity="0.80"/>
-      <text x="${tx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${safeStroke}" font-size="10" font-weight="${isActive ? '600' : '500'}" text-anchor="${anchor}">${tspans}</text>
+      <rect x="${bx.toFixed(1)}" y="${(cy - gateFontSize * 1.05).toFixed(1)}" width="${boxW.toFixed(1)}" height="${boxH}" rx="3" fill="${bgColor}" fill-opacity="0.80"/>
+      <text x="${tx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${safeStroke}" font-size="${gateFontSize}" font-weight="${isActive ? '600' : '500'}" text-anchor="${anchor}">${tspans}</text>
     </g>`;
   };
 
@@ -1406,11 +1409,30 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
   const axisLabelMode = options.axisLabelMode ?? 'both';
   const hasComparator = Boolean(options.comparator);
 
-  const padL = 64;
+  // Compute physical user-unit font floor when `minFontPt` (or `widthMm` with `minFontPt`) is requested
+  const ptPerUu =
+    options.widthMm && Number.isFinite(options.widthMm) && options.widthMm > 0
+      ? ((options.widthMm * 72) / 25.4) / width
+      : 0.75;
+  const minFontUu =
+    options.minFontPt && Number.isFinite(options.minFontPt) && options.minFontPt > 0
+      ? Math.ceil((options.minFontPt / ptPerUu) * 10) / 10
+      : 0;
+  const tickFontSize = Math.max(10, minFontUu);
+  const gateFontSize = Math.max(10, minFontUu);
+  const histYLabelFontSize = Math.max(11.5, Number((minFontUu * 1.05).toFixed(1)));
+  const axisLabelFontSize = Math.max(12, Number((minFontUu * 1.1).toFixed(1)));
+  const titleFontMax = Math.max(13, Number((minFontUu * 1.15).toFixed(1)));
+  const titleFontMin = Math.max(9.5, minFontUu);
+  const legFontMax = Math.max(10, minFontUu);
+  const legFontMin = Math.max(8.5, minFontUu);
+  const fontScaleExtra = Math.max(0, tickFontSize - 10);
+
+  const padL = Math.round(64 + fontScaleExtra * 1.8);
   const padR = 24;
   // Reserve clean header strip above plot box when comparator legend is shown (never overlaps peaks!)
-  const padT = hasComparator ? 54 : 36;
-  const padB = 52;
+  const padT = Math.round((hasComparator ? 54 : 36) + fontScaleExtra * 1.1);
+  const padB = Math.round(52 + fontScaleExtra * 1.6);
   const pw = width - padL - padR;
   const ph = height - padT - padB;
 
@@ -1494,11 +1516,11 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
       const yy = py(frac * peakHeadroom);
       axisEls.push(
         `<line x1="${(padL - 5).toFixed(1)}" y1="${yy.toFixed(1)}" x2="${padL}" y2="${yy.toFixed(1)}" stroke="${fg}" stroke-width="1"/>`,
-        `<text x="${(padL - 8).toFixed(1)}" y="${(yy + 3.5).toFixed(1)}" fill="${fg}" font-size="10" text-anchor="end">${tickText}</text>`,
+        `<text x="${(padL - 8).toFixed(1)}" y="${(yy + tickFontSize * 0.35).toFixed(1)}" fill="${fg}" font-size="${tickFontSize}" text-anchor="end">${tickText}</text>`,
       );
     }
     labelEls.push(
-      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="11.5" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">Norm. Count (% Max)</text>`,
+      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="${histYLabelFontSize}" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">Norm. Count (% Max)</text>`,
     );
   } else {
     const yIdx = findChannelIndex(dataset, options.yChannel);
@@ -1507,7 +1529,8 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
     const yTx = options.yTransform ?? defaultTransformForChannel(yCh, dataset.modality);
     resolvedYIdx = yIdx;
     resolvedYTx = yTx;
-    const defaultBins = plotType === 'density' ? 200 : 128;
+    const isContour = plotType === 'contour' || plotType === 'zebra';
+    const defaultBins = isContour ? 128 : 200;
     const bins = options.bins !== undefined ? options.bins : defaultBins;
     const binned = bin2D(dataset.columns[xIdx], dataset.columns[yIdx], options.mask ?? null, {
       bins,
@@ -1582,12 +1605,12 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
       );
       if (showYLabels.has(idx)) {
         axisEls.push(
-          `<text x="${(padL - 8).toFixed(1)}" y="${(yy + 3.5).toFixed(1)}" fill="${fg}" font-size="10" text-anchor="end">${escapeXmlSafe(t.label)}</text>`,
+          `<text x="${(padL - 8).toFixed(1)}" y="${(yy + tickFontSize * 0.35).toFixed(1)}" fill="${fg}" font-size="${tickFontSize}" text-anchor="end">${escapeXmlSafe(t.label)}</text>`,
         );
       }
     });
     labelEls.push(
-      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">${escapeXmlSafe(yLabelText)}</text>`,
+      `<text x="16" y="${(padT + ph / 2).toFixed(1)}" fill="${fg}" font-size="${axisLabelFontSize}" font-weight="600" text-anchor="middle" transform="rotate(-90 16 ${(padT + ph / 2).toFixed(1)})">${escapeXmlSafe(yLabelText)}</text>`,
     );
   }
 
@@ -1595,12 +1618,18 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
   if (options.comparator) {
     const compColor = sanitizeSvgColor(options.comparator.color, '#f97316');
     const maxItemW = Math.max(60, (pw - 68) / 2);
-    const primaryFit = fitTextToWidth(options.primaryLabel ?? dataset.sampleName, maxItemW, 10, 8.5, '…');
+    const primaryFit = fitTextToWidth(
+      options.primaryLabel ?? dataset.sampleName,
+      maxItemW,
+      legFontMax,
+      legFontMin,
+      '…',
+    );
     const compFit = fitTextToWidth(
       options.comparator.label ?? options.comparator.dataset.sampleName,
       maxItemW,
-      10,
-      8.5,
+      legFontMax,
+      legFontMin,
       '…',
     );
     const legFont = Math.min(primaryFit.fontSize, compFit.fontSize);
@@ -1631,7 +1660,7 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
     );
     if (showXLabels.has(idx)) {
       axisEls.push(
-        `<text x="${xx.toFixed(1)}" y="${(padT + ph + 18).toFixed(1)}" fill="${fg}" font-size="10" text-anchor="middle">${escapeXmlSafe(t.label)}</text>`,
+        `<text x="${xx.toFixed(1)}" y="${(padT + ph + Math.round(14 + tickFontSize * 0.4)).toFixed(1)}" fill="${fg}" font-size="${tickFontSize}" text-anchor="middle">${escapeXmlSafe(t.label)}</text>`,
       );
     }
   });
@@ -1662,6 +1691,7 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
         clipId,
         ann,
         drawnCrosshairs,
+        gateFontSize,
       );
       if (rendered.shape) gateShapeEls.push(rendered.shape);
       if (rendered.label) gateLabelEls.push(rendered.label);
@@ -1670,14 +1700,14 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
 
   const xLabelText = formatAxisLabel(xCh, axisLabelMode);
   const rawTitle = options.title ?? `${dataset.sampleName} — ${xLabelText}${yLabelText ? ` vs ${yLabelText}` : ''}`;
-  const fittedTitle = fitTextToWidth(rawTitle, width - 24, 13, 9.5, '…');
+  const fittedTitle = fitTextToWidth(rawTitle, width - 24, titleFontMax, titleFontMin, '…');
   const titleY = hasComparator ? 19 : 22;
 
   labelEls.unshift(
     `<text x="${(padL + pw / 2).toFixed(1)}" y="${titleY}" fill="${fg}" font-size="${fittedTitle.fontSize}" font-weight="600" text-anchor="middle">${escapeXmlSafe(fittedTitle.text)}</text>`,
   );
   labelEls.push(
-    `<text x="${(padL + pw / 2).toFixed(1)}" y="${height - 12}" fill="${fg}" font-size="12" font-weight="600" text-anchor="middle">${escapeXmlSafe(xLabelText)}</text>`,
+    `<text x="${(padL + pw / 2).toFixed(1)}" y="${height - 12}" fill="${fg}" font-size="${axisLabelFontSize}" font-weight="600" text-anchor="middle">${escapeXmlSafe(xLabelText)}</text>`,
   );
 
   const clipDef = `<clipPath id="${escapeXmlSafe(clipId)}"><rect x="${padL}" y="${padT}" width="${pw}" height="${ph}"/></clipPath>`;
