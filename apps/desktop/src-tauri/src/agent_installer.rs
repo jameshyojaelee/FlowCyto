@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,6 +44,8 @@ pub enum InstallerError {
     SymlinkNotAllowed(String),
     #[error("target path is not a regular file: {0}")]
     NotARegularFile(String),
+    #[error("refusing to overwrite read-only configuration file: {0}")]
+    ReadOnlyConfig(String),
     #[error("bundled FlowCyto MCP server script not found (refusing unpinned npx fallback)")]
     MissingBundledMcpServer,
     #[error("invalid workspace root for MCP installer: {0}")]
@@ -200,11 +202,20 @@ impl AgentTarget {
                     Ok((xdg, path))
                 }
             }
-            Self::Codex => Ok((home.clone(), home.join(".codex").join("config.toml"))),
+            Self::Codex => {
+                if let Some(codex_home) = std::env::var_os("CODEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                {
+                    Ok((codex_home.clone(), codex_home.join("config.toml")))
+                } else {
+                    Ok((home.clone(), home.join(".codex").join("config.toml")))
+                }
+            }
             Self::Antigravity => Ok((
                 home.clone(),
                 home.join(".gemini")
-                    .join("antigravity")
+                    .join("config")
                     .join("mcp_config.json"),
             )),
             Self::Chatgpt => Ok((
@@ -462,9 +473,9 @@ fn resolve_bundled_script(
     find_script_in_roots(&dev_roots, &dev_rels)
 }
 
-/// Validates an explicit `workspace_root` for the MCP installer (P0-FC-5).
-/// Refuses missing/empty roots, filesystem roots (`/` or `C:\`), and `$HOME` so an external
-/// AI agent is never granted unrestricted access to the entire home directory or filesystem.
+/// Validates an explicit `workspace_root` for the MCP installer (P0-FC-5 / P0-FC-2 / P0-XS-2).
+/// Refuses missing/empty roots, filesystem roots (`/` or `C:\`), `$HOME`, `/tmp`, `/etc`, and
+/// sensitive dotfile trees (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`).
 pub fn validate_workspace_root(workspace_root: Option<&Path>) -> Result<PathBuf, InstallerError> {
     let raw = workspace_root
         .filter(|p| !p.as_os_str().is_empty())
@@ -479,10 +490,18 @@ pub fn validate_workspace_root(workspace_root: Option<&Path>) -> Result<PathBuf,
             "workspace_root must not be empty or contain NUL bytes".to_string(),
         ));
     }
-    let normalized = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-    if normalized.parent().is_none() {
+    if crate::is_forbidden_vault_root_str(&raw_str) {
         return Err(InstallerError::InvalidWorkspaceRoot(format!(
-            "refusing filesystem root as workspace_root: {}",
+            "refusing unsafe or forbidden directory as workspace_root: {}",
+            clean_path_string(raw)
+        )));
+    }
+    let normalized = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    if normalized.parent().is_none()
+        || crate::is_forbidden_vault_root_str(&normalized.to_string_lossy())
+    {
+        return Err(InstallerError::InvalidWorkspaceRoot(format!(
+            "refusing unsafe or forbidden directory as workspace_root: {}",
             clean_path_string(&normalized)
         )));
     }
@@ -496,6 +515,140 @@ pub fn validate_workspace_root(workspace_root: Option<&Path>) -> Result<PathBuf,
         }
     }
     Ok(raw.to_path_buf())
+}
+
+const MAX_INSTALLER_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing commas before
+/// `}` or `]` while preserving JSON string literals verbatim (P1-XS-2).
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            let ch = raw[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            if ch == '\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let next_ch = raw[i..].chars().next().unwrap();
+                    no_comments.push(next_ch);
+                    i += next_ch.len_utf8();
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if let Some(end_rel) = raw[i + 2..].find("*/") {
+                for ch in raw[i + 2..i + 2 + end_rel].chars() {
+                    if ch == '\n' {
+                        no_comments.push('\n');
+                    }
+                }
+                i += 2 + end_rel + 2;
+                continue;
+            }
+            // Unterminated block comment: leave remainder so serde_json reports syntax error.
+            no_comments.push_str(&raw[i..]);
+            break;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Second string-aware pass: drop trailing commas followed only by whitespace before `}` or `]`.
+    let nc_bytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    let mut in_str2 = false;
+    while j < nc_bytes.len() {
+        if in_str2 {
+            let ch = no_comments[j..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' {
+                j += 1;
+                if j < nc_bytes.len() {
+                    let next_ch = no_comments[j..].chars().next().unwrap();
+                    out.push(next_ch);
+                    j += next_ch.len_utf8();
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_str2 = false;
+            }
+            j += ch.len_utf8();
+            continue;
+        }
+        if nc_bytes[j] == b'"' {
+            in_str2 = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if nc_bytes[j] == b',' {
+            let mut look = j + 1;
+            while look < nc_bytes.len() && nc_bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < nc_bytes.len() && (nc_bytes[look] == b'}' || nc_bytes[look] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let ch = no_comments[j..].chars().next().unwrap();
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    out
+}
+
+fn read_config_file_nofollow(path: &Path) -> Result<String, InstallerError> {
+    let bytes = crate::vault::read_bounded_regular_file(path, MAX_INSTALLER_CONFIG_BYTES)
+        .map_err(|e| match e {
+            crate::vault::VaultError::OutsideVault(p) => InstallerError::SymlinkNotAllowed(p),
+            crate::vault::VaultError::InvalidPath(p) => InstallerError::NotARegularFile(p),
+            crate::vault::VaultError::Io(io_err) => InstallerError::Io(io_err),
+            other => InstallerError::Io(std::io::Error::other(other.to_string())),
+        })?;
+    String::from_utf8(bytes)
+        .map_err(|e| InstallerError::Io(std::io::Error::new(ErrorKind::InvalidData, e)))
+}
+
+fn ensure_target_writable(path: &Path, path_label: &str) -> Result<(), InstallerError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(InstallerError::SymlinkNotAllowed(path_label.to_string()));
+    }
+    if meta.permissions().readonly() {
+        return Err(InstallerError::ReadOnlyConfig(path_label.to_string()));
+    }
+    #[cfg(unix)]
+    if (meta.permissions().mode() & 0o222) == 0 {
+        return Err(InstallerError::ReadOnlyConfig(path_label.to_string()));
+    }
+    Ok(())
 }
 
 /// Resolves the MCP launcher configuration strictly from Tauri's bundled `resources/flowcyto-mcp.cjs`
@@ -581,8 +734,9 @@ pub fn merge_vscode_mcp_config_with_launcher(
 ) -> Result<String, InstallerError> {
     let mut root_obj: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
+            let cleaned = strip_jsonc(raw);
             let parsed: Value =
-                serde_json::from_str(raw).map_err(|source| InstallerError::InvalidJson {
+                serde_json::from_str(&cleaned).map_err(|source| InstallerError::InvalidJson {
                     path: path_label.to_string(),
                     source,
                 })?;
@@ -646,8 +800,9 @@ pub fn merge_json_mcp_config_with_launcher(
 ) -> Result<String, InstallerError> {
     let mut root_obj: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
+            let cleaned = strip_jsonc(raw);
             let parsed: Value =
-                serde_json::from_str(raw).map_err(|source| InstallerError::InvalidJson {
+                serde_json::from_str(&cleaned).map_err(|source| InstallerError::InvalidJson {
                     path: path_label.to_string(),
                     source,
                 })?;
@@ -959,8 +1114,11 @@ fn install_target_inner(
 
     ensure_no_symlink_subdirs(&root_dir, &path)?;
     let existed = check_target_not_symlink(&path)?;
+    if existed && !dry_run {
+        ensure_target_writable(&path, &path_label)?;
+    }
     let existing_content = if existed {
-        Some(fs::read_to_string(&path)?)
+        Some(read_config_file_nofollow(&path)?)
     } else {
         None
     };
@@ -986,10 +1144,11 @@ fn install_target_inner(
     if !dry_run {
         ensure_no_symlink_subdirs(&root_dir, &path)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::vault::create_dir_all_0700(parent)?;
         }
 
         if existed {
+            ensure_target_writable(&path, &path_label)?;
             let backup_path = create_timestamped_backup(&path)?;
             backup_path_out = Some(clean_path_string(&backup_path));
         }
@@ -1066,7 +1225,7 @@ fn inspect_target_status(
         });
     }
 
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = read_config_file_nofollow(&path) else {
         return Ok(AgentStatus {
             target,
             configured: false,
@@ -1078,7 +1237,8 @@ fn inspect_target_status(
 
     match (target, target.format()) {
         (AgentTarget::Vscode, _) => {
-            let entry = serde_json::from_str::<Value>(&raw)
+            let cleaned = strip_jsonc(&raw);
+            let entry = serde_json::from_str::<Value>(&cleaned)
                 .ok()
                 .and_then(|v| v.get("servers")?.get("flowcyto").cloned());
             let cmd = entry
@@ -1105,7 +1265,8 @@ fn inspect_target_status(
             })
         }
         (_, ConfigFormat::Json) => {
-            let entry = serde_json::from_str::<Value>(&raw)
+            let cleaned = strip_jsonc(&raw);
+            let entry = serde_json::from_str::<Value>(&cleaned)
                 .ok()
                 .and_then(|v| v.get("mcpServers")?.get("flowcyto").cloned());
             let cmd = entry
@@ -1211,6 +1372,9 @@ fn open_private_new_file(path: &Path) -> Result<File, std::io::Error> {
     #[cfg(unix)]
     {
         opts.mode(0o600);
+        if crate::vault::UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+            opts.custom_flags(crate::vault::UNIX_O_NOFOLLOW_NONBLOCK);
+        }
     }
     let file = opts.open(path)?;
     #[cfg(unix)]
@@ -1236,9 +1400,16 @@ fn create_timestamped_backup(original: &Path) -> Result<PathBuf, InstallerError>
         .unwrap_or("config");
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
 
-    // Read original bytes once before creating the backup file.
-    let mut orig_bytes = Vec::new();
-    File::open(original)?.read_to_end(&mut orig_bytes)?;
+    // Read original bytes once via O_NOFOLLOW | O_NONBLOCK bounded regular-file read.
+    let orig_bytes =
+        crate::vault::read_bounded_regular_file(original, MAX_INSTALLER_CONFIG_BYTES).map_err(
+            |e| match e {
+                crate::vault::VaultError::OutsideVault(p) => InstallerError::SymlinkNotAllowed(p),
+                crate::vault::VaultError::InvalidPath(p) => InstallerError::NotARegularFile(p),
+                crate::vault::VaultError::Io(io_err) => InstallerError::Io(io_err),
+                other => InstallerError::Io(std::io::Error::other(other.to_string())),
+            },
+        )?;
 
     let mut attempt = 0u32;
     let (backup_path, mut backup_file) = loop {
@@ -1743,5 +1914,86 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         };
         let md = merge_markdown_config_with_launcher(None, &launcher);
         assert!(!md.contains("npx"), "Markdown must never emit unpinned npx: {md}");
+    }
+
+    #[test]
+    fn loop7_installer_jsonc_readonly_antigravity_path_and_forbidden_roots() {
+        let dir = tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let launcher = McpLauncherConfig {
+            command: "/usr/local/bin/node".to_string(),
+            args: vec![
+                "/app/flowcyto-mcp.cjs".to_string(),
+                "--workspace-root".to_string(),
+                clean_path_string(&vault),
+            ],
+            mcp_script: Some(PathBuf::from("/app/flowcyto-mcp.cjs")),
+            cli_script: None,
+            workspace_root: Some(vault.clone()),
+        };
+
+        // 1. JSONC comments + trailing commas + URL strings with // merge cleanly
+        let jsonc = r#"{
+  // User VS Code / Cursor comments
+  "mcpServers": {
+    /* keep existing entry */
+    "other": {
+      "command": "node",
+      "url": "http://127.0.0.1:8080",
+    },
+  },
+}"#;
+        let merged = merge_json_mcp_config_with_launcher(Some(jsonc), "mcp.json", &launcher).unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["url"], "http://127.0.0.1:8080");
+        assert_eq!(parsed["mcpServers"]["flowcyto"]["command"], "/usr/local/bin/node");
+
+        // 2. Antigravity resolves to ~/.gemini/config/mcp_config.json
+        if let Ok(agy_path) = AgentTarget::Antigravity.resolve_path() {
+            let norm = agy_path.to_string_lossy().replace('\\', "/");
+            assert!(
+                norm.ends_with("/.gemini/config/mcp_config.json"),
+                "expected ~/.gemini/config/mcp_config.json, got {norm}"
+            );
+        }
+
+        // 3. Forbidden roots (/tmp, /etc, ~/.ssh, ~/.config) rejected by validate_workspace_root
+        for bad in ["/tmp", "/etc"] {
+            assert!(matches!(
+                validate_workspace_root(Some(Path::new(bad))),
+                Err(InstallerError::InvalidWorkspaceRoot(_))
+            ));
+        }
+        if let Some(home) = home_dir() {
+            for sub in [".ssh", ".aws", ".gnupg", ".config"] {
+                assert!(matches!(
+                    validate_workspace_root(Some(&home.join(sub))),
+                    Err(InstallerError::InvalidWorkspaceRoot(_))
+                ));
+            }
+        }
+
+        // 4. 0444 read-only config file refused BEFORE creating any .bak file
+        #[cfg(unix)]
+        {
+            let target_path = AgentTarget::Cursor.resolve_path_in_dir(dir.path());
+            fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+            let orig = "{\"mcpServers\":{\"locked\":{\"command\":\"x\"}}}\n";
+            fs::write(&target_path, orig).unwrap();
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+            let res = install_target_in_dir(AgentTarget::Cursor, dir.path(), false);
+            // Restore permissions immediately for TempDir cleanup
+            let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600));
+            assert!(matches!(res, Err(InstallerError::ReadOnlyConfig(_))));
+            assert_eq!(fs::read_to_string(&target_path).unwrap(), orig);
+            let baks: Vec<_> = fs::read_dir(target_path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+                .collect();
+            assert!(baks.is_empty(), "read-only refusal must not leave .bak files");
+        }
     }
 }

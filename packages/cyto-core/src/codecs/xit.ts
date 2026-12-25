@@ -282,9 +282,14 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
     return { binTypes, addInfos };
   };
 
-  const readValueRecord = (): unknown => {
+  const MAX_PARSE_DEPTH = 64;
+
+  const readValueRecord = (depth = 0): unknown => {
+    if (depth > MAX_PARSE_DEPTH) {
+      throw new Error(`NRBF stream exceeds maximum nesting depth (${MAX_PARSE_DEPTH})`);
+    }
     while (true) {
-      const rec = readRecord();
+      const rec = readRecord(depth + 1);
       if (rec && typeof rec === 'object' && '$rec' in rec && (rec as { $rec?: string }).$rec === 'Library') {
         continue;
       }
@@ -292,17 +297,34 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
     }
   };
 
-  const readClassMembers = (cls: NrbfClassMeta): Record<string, unknown> => {
-    const obj: Record<string, unknown> = { $type: cls.name };
+  const readClassMembers = (cls: NrbfClassMeta, depth: number): Record<string, unknown> => {
+    if (depth > MAX_PARSE_DEPTH) {
+      throw new Error(`NRBF stream exceeds maximum nesting depth (${MAX_PARSE_DEPTH})`);
+    }
+    const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    obj.$type = cls.name;
     objects.set(cls.objectId, obj);
     for (let i = 0; i < cls.memberNames.length; i++) {
       const bt = cls.binTypes[i];
-      obj[cls.memberNames[i]] = bt === 0 ? r.prim(cls.addInfos[i] as number) : readValueRecord();
+      const val = bt === 0 ? r.prim(cls.addInfos[i] as number) : readValueRecord(depth + 1);
+      const memberName = cls.memberNames[i];
+      if (memberName === '__proto__' || memberName === 'constructor' || memberName === 'prototype') {
+        continue;
+      }
+      Object.defineProperty(obj, memberName, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return obj;
   };
 
-  const readRecord = (): unknown => {
+  const readRecord = (depth = 0): unknown => {
+    if (depth > MAX_PARSE_DEPTH) {
+      throw new Error(`NRBF stream exceeds maximum nesting depth (${MAX_PARSE_DEPTH})`);
+    }
     const rt = r.u8();
     switch (rt) {
       case 0: {
@@ -319,7 +341,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
         const metaId = r.i32();
         const meta = classes.get(metaId);
         if (!meta) throw new Error(`Missing NRBF class metadata ${metaId}`);
-        return readClassMembers({ ...meta, objectId });
+        return readClassMembers({ ...meta, objectId }, depth + 1);
       }
       case 2: {
         // SystemClassWithMembers
@@ -330,7 +352,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
           addInfos: ci.memberNames.map(() => null),
         };
         classes.set(ci.objectId, cls);
-        return readClassMembers(cls);
+        return readClassMembers(cls, depth + 1);
       }
       case 3: {
         // ClassWithMembers
@@ -342,7 +364,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
           addInfos: ci.memberNames.map(() => null),
         };
         classes.set(ci.objectId, cls);
-        return readClassMembers(cls);
+        return readClassMembers(cls, depth + 1);
       }
       case 4: {
         // SystemClassWithMembersAndTypes
@@ -350,7 +372,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
         const mti = readMemberTypeInfo(ci.memberNames.length);
         const cls: NrbfClassMeta = { ...ci, ...mti };
         classes.set(ci.objectId, cls);
-        return readClassMembers(cls);
+        return readClassMembers(cls, depth + 1);
       }
       case 5: {
         // ClassWithMembersAndTypes
@@ -359,7 +381,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
         r.i32(); // libraryId
         const cls: NrbfClassMeta = { ...ci, ...mti };
         classes.set(ci.objectId, cls);
-        return readClassMembers(cls);
+        return readClassMembers(cls, depth + 1);
       }
       case 6: {
         // BinaryObjectString
@@ -401,7 +423,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
             values.push(r.prim(ai as number));
             i++;
           } else {
-            const v = readValueRecord();
+            const v = readValueRecord(depth + 1);
             if (v && typeof v === 'object' && '$nullCount' in v) {
               const count = Math.min((v as { $nullCount: number }).$nullCount, total - i);
               for (let k = 0; k < count; k++) values.push(null);
@@ -461,7 +483,7 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
         objects.set(objectId, arr);
         let i = 0;
         while (i < len) {
-          const v = readValueRecord();
+          const v = readValueRecord(depth + 1);
           if (v && typeof v === 'object' && '$nullCount' in v) {
             const count = Math.min((v as { $nullCount: number }).$nullCount, len - i);
             for (let k = 0; k < count; k++) arr.push(null);

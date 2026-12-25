@@ -233,15 +233,20 @@ export async function checkDesktopUpdate(
   }
 }
 
+export async function isStrictOfflineDesktop(): Promise<boolean> {
+  if (typeof window === 'undefined' || !window.__TAURI__ || isOsiMobileHost()) return false;
+  try {
+    return Boolean(await invoke<boolean>('get_strict_offline_mode'));
+  } catch {
+    return false;
+  }
+}
+
 export async function openDownloadPage(): Promise<void> {
   if (isOsiMobileHost()) return;
-  if (window.__TAURI__) {
-    try {
-      await invoke<void>('open_download_page');
-      return;
-    } catch {
-      /* Fall back to browser window.open if command unavailable in test harness. */
-    }
+  if (typeof window !== 'undefined' && window.__TAURI__) {
+    await invoke<void>('open_download_page');
+    return;
   }
   window.open(DOWNLOAD_PORTAL_URL, '_blank', 'noopener,noreferrer');
 }

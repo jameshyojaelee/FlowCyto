@@ -102,10 +102,12 @@ export interface McpServerOptions {
   wsBridge?: WsBridgeBroadcaster;
   preloadStarterFixture?: boolean;
   notionFetch?: typeof fetch;
-  /** Maximum number of FCS/LMD datasets held simultaneously in memory (default 32). */
+  /** Maximum number of FCS/LMD datasets held simultaneously in memory (default 256). */
   maxCachedDatasets?: number;
-  /** OSI v2 privacy tier: 'summary_only' (default) redacts identifying FCS keywords and writes PNGs to disk instead of inline base64. */
+  /** OSI v2 privacy tier: 'summary_only' (default) redacts identifying FCS keywords, withholds inline event/plot rasters, and blocks external cloud uploads unless allowCloudPublish is true. */
   privacyTier?: PrivacyTier;
+  /** Explicit opt-in permitting notion_publish cloud uploads while privacyTier === 'summary_only'. */
+  allowCloudPublish?: boolean;
   /** Internal: share immutable preloaded starter datasets across isolated HTTP sessions. */
   preloadedStarterDatasets?: ReadonlyMap<string, FcsDataset>;
 }
@@ -198,6 +200,116 @@ export const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string,
   },
 };
 
+const TRANSFORM_SPEC_JSON_SCHEMA: Record<string, unknown> = {
+  description: 'TransformSpec (linear | log10 | arcsinh | logicle)',
+  oneOf: [
+    {
+      type: 'object',
+      properties: {
+        type: { const: 'linear' },
+        min: { type: 'number' },
+        max: { type: 'number' },
+        gain: { type: 'number' },
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['type'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: {
+        type: { const: 'log10' },
+        minDecade: { type: 'number' },
+        maxDecade: { type: 'number' },
+        floor: { type: 'number' },
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['type'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: {
+        type: { const: 'arcsinh' },
+        cofactor: { type: 'number' },
+        min: { type: 'number' },
+        max: { type: 'number' },
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['type', 'cofactor'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: {
+        type: { const: 'logicle' },
+        T: { type: 'number' },
+        W: { type: 'number' },
+        M: { type: 'number' },
+        A: { type: 'number' },
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['type', 'T', 'W', 'M', 'A'],
+      additionalProperties: false,
+    },
+  ],
+};
+
+const BASE_GATE_COMMON_PROPS: Record<string, unknown> = {
+  id: { type: 'string' },
+  name: { type: 'string' },
+  parentId: { type: ['string', 'null'] },
+  color: { type: 'string' },
+  coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
+  xTransform: TRANSFORM_SPEC_JSON_SCHEMA,
+  yTransform: TRANSFORM_SPEC_JSON_SCHEMA,
+  complement: { type: 'boolean' },
+  halfOpenMax: { type: 'boolean' },
+  compensationRef: { type: 'string' },
+  extraDimensions: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        channel: { type: 'string' },
+        min: { type: ['number', 'string', 'null'] },
+        max: { type: ['number', 'string', 'null'] },
+        transform: TRANSFORM_SPEC_JSON_SCHEMA,
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['channel'],
+      additionalProperties: false,
+    },
+  },
+  ndEllipsoid: {
+    type: 'object',
+    properties: {
+      channels: { type: 'array', items: { type: 'string' }, minItems: 2 },
+      mean: { type: 'array', items: { type: 'number' } },
+      covariance: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+      distanceSquare: { type: 'number' },
+      transforms: { type: 'array', items: TRANSFORM_SPEC_JSON_SCHEMA },
+    },
+    required: ['channels', 'mean', 'covariance', 'distanceSquare'],
+    additionalProperties: false,
+  },
+  metadata: {
+    type: 'object',
+    properties: {
+      confidence: { type: 'number' },
+      rationale: { type: 'string' },
+      proposedBy: { type: 'string', enum: ['user', 'ai', 'template', 'wsp', 'gatingml', 'xit'] },
+      fmoChecked: { type: 'boolean' },
+    },
+    additionalProperties: false,
+  },
+};
+
 const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
   description:
     'GateNode specification. Common fields: id, name, parentId (string | null), coordinateSpace ("display" in [0,1] or "raw"), optional color.',
@@ -205,9 +317,7 @@ const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'polygon' },
         xChannel: { type: 'string' },
         yChannel: { type: 'string' },
@@ -216,35 +326,29 @@ const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
           minItems: 3,
           items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
         },
-        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
-        color: { type: 'string' },
       },
       required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'vertices'],
+      additionalProperties: false,
     },
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'rectangle' },
         xChannel: { type: 'string' },
         yChannel: { type: 'string' },
-        xMin: { type: 'number' },
-        xMax: { type: 'number' },
-        yMin: { type: 'number' },
-        yMax: { type: 'number' },
-        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
-        color: { type: 'string' },
+        xMin: { type: ['number', 'string', 'null'] },
+        xMax: { type: ['number', 'string', 'null'] },
+        yMin: { type: ['number', 'string', 'null'] },
+        yMax: { type: ['number', 'string', 'null'] },
       },
       required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'xMin', 'xMax', 'yMin', 'yMax'],
+      additionalProperties: false,
     },
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'ellipse' },
         xChannel: { type: 'string' },
         yChannel: { type: 'string' },
@@ -253,55 +357,46 @@ const GATE_NODE_JSON_SCHEMA: Record<string, unknown> = {
         rx: { type: 'number' },
         ry: { type: 'number' },
         angleRad: { type: 'number' },
-        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
-        color: { type: 'string' },
       },
       required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'cx', 'cy', 'rx', 'ry', 'angleRad'],
+      additionalProperties: false,
     },
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'quadrant' },
         xChannel: { type: 'string' },
         yChannel: { type: 'string' },
         cx: { type: 'number' },
         cy: { type: 'number' },
         region: { type: 'string', enum: ['Q1', 'Q2', 'Q3', 'Q4'] },
-        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
-        color: { type: 'string' },
       },
       required: ['id', 'name', 'parentId', 'type', 'xChannel', 'yChannel', 'cx', 'cy', 'region'],
+      additionalProperties: false,
     },
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'range' },
         xChannel: { type: 'string' },
-        min: { type: 'number' },
-        max: { type: 'number' },
-        coordinateSpace: { type: 'string', enum: ['display', 'raw'] },
-        color: { type: 'string' },
+        min: { type: ['number', 'string', 'null'] },
+        max: { type: ['number', 'string', 'null'] },
       },
       required: ['id', 'name', 'parentId', 'type', 'xChannel', 'min', 'max'],
+      additionalProperties: false,
     },
     {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        parentId: { type: ['string', 'null'] },
+        ...BASE_GATE_COMMON_PROPS,
         type: { const: 'boolean' },
         op: { type: 'string', enum: ['AND', 'OR', 'NOT'] },
         refs: { type: 'array', items: { type: 'string' }, minItems: 1 },
-        color: { type: 'string' },
       },
       required: ['id', 'name', 'parentId', 'type', 'op', 'refs'],
+      additionalProperties: false,
     },
   ],
 };
@@ -340,8 +435,10 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
         type: 'object',
         properties: { xChannel: { type: 'string' }, yChannel: { type: 'string' } },
         required: ['xChannel'],
+        additionalProperties: false,
       },
     },
+    additionalProperties: false,
   },
   qc: {
     type: 'object',
@@ -492,8 +589,8 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       filePath: { type: 'string' },
       xChannel: { type: 'string', description: 'X-axis channel name, stain, or ontology alias' },
       yChannel: { type: 'string', description: 'Optional Y-axis channel (omit for 1D histogram)' },
-      xTransform: { type: 'object', description: 'Optional TransformSpec override for X-axis' },
-      yTransform: { type: 'object', description: 'Optional TransformSpec override for Y-axis' },
+      xTransform: TRANSFORM_SPEC_JSON_SCHEMA,
+      yTransform: TRANSFORM_SPEC_JSON_SCHEMA,
       format: { type: 'string', enum: ['svg', 'pdf', 'png', 'ascii'] },
       plotType: { type: 'string', enum: ['density', 'contour', 'histogram'] },
       theme: { type: 'string', enum: ['light', 'dark'] },
@@ -602,9 +699,12 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       embedUrl: { type: 'string' },
       includeDiagnostics: { type: 'boolean' },
       includeComparison: { type: 'boolean' },
+      baselineIds: { type: 'array', items: { type: 'string' } },
+      treatmentIds: { type: 'array', items: { type: 'string' } },
       channels: { type: 'array', items: { type: 'string' } },
       notes: { type: 'string' },
     },
+    additionalProperties: false,
   },
   verify_reproducibility: {
     type: 'object',
@@ -687,6 +787,7 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       nonParametric: { type: 'boolean', description: 'Use the rank-based test for the chosen design' },
       postHoc: { type: 'string', enum: ['tukey', 'dunnett'], description: 'Parametric multi-group-anova only (default tukey)' },
       alpha: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1 },
+      aggregateByDonor: { type: 'boolean' },
       designSource: {
         type: 'string',
         enum: ['user_confirmed', 'inferred_from_filename'],
@@ -832,12 +933,130 @@ function damerauLevenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
-function getAllowedArgKeys(toolName: AllMcpToolName): Set<string> {
-  const schema = isWorkspaceTool(toolName)
-    ? WORKSPACE_TOOL_SCHEMAS[toolName]
+function getToolRootSchema(toolName: AllMcpToolName): Record<string, unknown> {
+  return isWorkspaceTool(toolName)
+    ? (WORKSPACE_TOOL_SCHEMAS[toolName] as Record<string, unknown>)
     : TOOL_JSON_SCHEMAS[toolName];
-  const props = (schema?.properties ?? {}) as Record<string, unknown>;
-  return new Set(Object.keys(props));
+}
+
+function findBestCandidate(key: string, allowedList: readonly string[]): string | null {
+  const lowKey = key.toLowerCase();
+  let best: string | null = null;
+  let bestDist = Infinity;
+  for (const cand of allowedList) {
+    const dist = damerauLevenshtein(lowKey, cand.toLowerCase());
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+  const maxDist = Math.max(2, Math.floor(Math.max(key.length, (best ?? '').length) * 0.45));
+  return best !== null && bestDist <= maxDist ? best : null;
+}
+
+function collectNestedUnknownArgs(
+  value: unknown,
+  schema: Record<string, unknown> | undefined,
+  pathPrefix: string,
+  out: Array<{ fullPath: string; leafKey: string; allowed: string[] }>,
+): void {
+  if (!schema || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    const itemSchema = schema.items;
+    if (itemSchema && typeof itemSchema === 'object' && !Array.isArray(itemSchema)) {
+      for (let i = 0; i < value.length; i++) {
+        collectNestedUnknownArgs(
+          value[i],
+          itemSchema as Record<string, unknown>,
+          `${pathPrefix}[${i}]`,
+          out,
+        );
+      }
+    }
+    return;
+  }
+  if (typeof value !== 'object') return;
+  const obj = value as Record<string, unknown>;
+
+  // Handle discriminated / union schemas (e.g. GateNodeSchema, TransformSpecSchema, rawInputSha256s)
+  const branches = (schema.oneOf ?? schema.anyOf) as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(branches) && branches.length > 0) {
+    const objBranches = branches.filter(
+      (b) => b && (b.type === 'object' || (b.properties && typeof b.properties === 'object')),
+    );
+    if (objBranches.length === 0) return;
+    // Narrow by matching discriminator `type: { const: ... }` when present
+    const valType = typeof obj.type === 'string' ? obj.type : undefined;
+    let targetBranches = objBranches;
+    if (valType !== undefined) {
+      const matched = objBranches.filter((b) => {
+        const p = b.properties as Record<string, Record<string, unknown>> | undefined;
+        return p?.type?.const === valType;
+      });
+      if (matched.length > 0) targetBranches = matched;
+    }
+    if (targetBranches.length === 1) {
+      collectNestedUnknownArgs(value, targetBranches[0], pathPrefix, out);
+      return;
+    }
+    // If any branch explicitly allows open map values (e.g. rawInputSha256s record<string,string>), skip unknown-key rejection
+    if (
+      targetBranches.some(
+        (b) =>
+          b.additionalProperties === true ||
+          (b.additionalProperties && typeof b.additionalProperties === 'object' && !b.properties),
+      )
+    ) {
+      return;
+    }
+    const unionProps: Record<string, unknown> = {};
+    for (const b of targetBranches) {
+      const p = (b.properties ?? {}) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(p)) {
+        if (Object.hasOwn(p, k)) unionProps[k] = v;
+      }
+    }
+    collectNestedUnknownArgs(
+      value,
+      { type: 'object', properties: unionProps, additionalProperties: false },
+      pathPrefix,
+      out,
+    );
+    return;
+  }
+
+  const hasProps = Boolean(schema.properties && typeof schema.properties === 'object');
+  const addProps = schema.additionalProperties;
+  const allowsArbitraryMapKeys =
+    addProps === true || (!hasProps && addProps !== false);
+
+  if (allowsArbitraryMapKeys) {
+    if (addProps && typeof addProps === 'object') {
+      for (const k of Object.keys(obj)) {
+        if (!Object.hasOwn(obj, k)) continue;
+        const childPath = pathPrefix ? `${pathPrefix}.${k}` : k;
+        collectNestedUnknownArgs(obj[k], addProps as Record<string, unknown>, childPath, out);
+      }
+    }
+    return;
+  }
+
+  const props = (schema.properties ?? {}) as Record<string, unknown>;
+  const allowedSet = new Set(Object.keys(props));
+  const allowedSorted = [...allowedSet].sort();
+
+  for (const k of Object.keys(obj)) {
+    if (!Object.hasOwn(obj, k)) continue;
+    const childPath = pathPrefix ? `${pathPrefix}.${k}` : k;
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype' || !allowedSet.has(k)) {
+      out.push({ fullPath: childPath, leafKey: k, allowed: allowedSorted });
+    } else {
+      const childSchema = props[k];
+      if (childSchema && typeof childSchema === 'object' && !Array.isArray(childSchema)) {
+        collectNestedUnknownArgs(obj[k], childSchema as Record<string, unknown>, childPath, out);
+      }
+    }
+  }
 }
 
 function validateClosedToolArgs(
@@ -852,24 +1071,29 @@ function validateClosedToolArgs(
   allowedArguments: string[];
   message: string;
 } | null {
-  const allowed = getAllowedArgKeys(toolName);
-  const unknown = Object.keys(args).filter((k) => !allowed.has(k));
-  if (unknown.length === 0) return null;
-  const allowedList = [...allowed].sort();
+  const rootSchema = getToolRootSchema(toolName);
+  const topProps = ((rootSchema?.properties ?? {}) as Record<string, unknown>);
+  const topAllowedList = Object.keys(topProps).sort();
+  const findings: Array<{ fullPath: string; leafKey: string; allowed: string[] }> = [];
+  collectNestedUnknownArgs(
+    args,
+    { ...rootSchema, additionalProperties: false },
+    '',
+    findings,
+  );
+  if (findings.length === 0) return null;
+  const unknown = findings.map((f) => f.fullPath);
   const did_you_mean: Record<string, string | null> = {};
-  for (const key of unknown) {
-    const lowKey = key.toLowerCase();
-    let best: string | null = null;
-    let bestDist = Infinity;
-    for (const cand of allowedList) {
-      const dist = damerauLevenshtein(lowKey, cand.toLowerCase());
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = cand;
-      }
+  for (const f of findings) {
+    const bestLeaf = findBestCandidate(f.leafKey, f.allowed);
+    if (bestLeaf) {
+      const parentPrefix = f.fullPath.endsWith(`.${f.leafKey}`)
+        ? f.fullPath.slice(0, f.fullPath.length - f.leafKey.length)
+        : '';
+      did_you_mean[f.fullPath] = `${parentPrefix}${bestLeaf}`;
+    } else {
+      did_you_mean[f.fullPath] = null;
     }
-    const maxDist = Math.max(2, Math.floor(Math.max(key.length, (best ?? '').length) * 0.45));
-    did_you_mean[key] = best !== null && bestDist <= maxDist ? best : null;
   }
   const hints = unknown
     .map((u) => (did_you_mean[u] ? `"${u}" (did you mean "${did_you_mean[u]}"?)` : `"${u}"`))
@@ -880,13 +1104,13 @@ function validateClosedToolArgs(
     tool: toolName,
     unknownArguments: unknown,
     did_you_mean,
-    allowedArguments: allowedList,
-    message: `Unknown argument(s) for tool "${toolName}": ${hints}. Tool was NOT executed. Allowed arguments: ${allowedList.join(', ')}.`,
+    allowedArguments: topAllowedList,
+    message: `Unknown argument(s) for tool "${toolName}": ${hints}. Tool was NOT executed. Allowed arguments: ${topAllowedList.join(', ')}.`,
   };
 }
 
 const SENSITIVE_FCS_KEYWORD_RE =
-  /(?:^|\$)(?:PATID|PATIENT|SUBJECT|OP|INST|COM|DONOR_NAME|MRN|DOB|SSN|EMAIL|PHONE|ADDRESS)/i;
+  /(?:^|[$_\-.])(?:PATID|PATIENT|SUBJECT|OP|INST|COM|SRC|SMNO|EXP|PROJ|CELLS|DONOR|MRN|DOB|SSN|EMAIL|PHONE|ADDRESS)(?:$|[^a-z0-9])/i;
 
 function redactSensitiveFcsKeywords(
   keywords: Record<string, string> | undefined,
@@ -1021,7 +1245,7 @@ function isSupportedWorkspaceFile(fileName: string): boolean {
 const MAX_FCS_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_WORKSPACE_SCAN_FILES = 500;
-const DEFAULT_MAX_CACHED_DATASETS = 32;
+const DEFAULT_MAX_CACHED_DATASETS = 256;
 const MAX_INLINE_CONVERT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_HTTP_SESSION_TTL_MS = 15 * 60 * 1000;
 
@@ -1388,21 +1612,55 @@ function assertFileSizeWithin(safePath: string, maxBytes: number, label: string)
 
 function writeFileAtomic(targetPath: string, data: string | Uint8Array): number {
   const parentDir = path.dirname(targetPath);
-  fs.mkdirSync(parentDir, { recursive: true });
+  fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  const parentStat = fs.lstatSync(parentDir);
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new SecurityError(
+      `SYMLINK_REFUSED: Refusing to write inside symlink or non-directory "${parentDir}"`,
+      400,
+    );
+  }
+  try {
+    const existing = fs.lstatSync(targetPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new SecurityError(
+        `SYMLINK_REFUSED: Refusing to overwrite symlink or non-regular file "${targetPath}"`,
+        400,
+      );
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
   const tmpPath = path.join(
     parentDir,
     `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`,
   );
+  const oNoFollow =
+    typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow;
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+  let fd = -1;
   try {
-    if (typeof data === 'string') {
-      fs.writeFileSync(tmpPath, data, 'utf8');
-      fs.renameSync(tmpPath, targetPath);
-      return Buffer.byteLength(data, 'utf8');
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, 0o600);
     }
-    fs.writeFileSync(tmpPath, data);
+    fs.writeSync(fd, buf, 0, buf.byteLength, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
     fs.renameSync(tmpPath, targetPath);
-    return data.byteLength;
+    return buf.byteLength;
   } catch (err) {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
     try {
       fs.rmSync(tmpPath, { force: true });
     } catch {
@@ -1419,9 +1677,16 @@ export class FlowCytoMcpEngine {
   readonly notionFetch?: typeof fetch;
   readonly maxCachedDatasets: number;
   readonly privacyTier: PrivacyTier;
+  readonly allowCloudPublish: boolean;
   private readonly samplePaths = new Map<string, string>();
   /** Persistent disk path index preserved across single-sample LRU eviction for transparent on-demand reload. */
   private readonly allKnownSamplePaths = new Map<string, string>();
+  /** Synthetic `--demo` starter sample IDs, isolated/cleared when real user samples are loaded (P0-FC-1). */
+  private readonly demoSampleIds = new Set<string>();
+  /** Cohort sample IDs loaded via `load_folder` so multi-folder loads refuse LRU eviction (P0-FC-1). */
+  private readonly cohortPinnedSampleIds = new Set<string>();
+  /** Workspace samples evicted during `load_workspace` when workspace exceeds `maxCachedDatasets` (P0-FC-1). */
+  private readonly evictedWorkspaceSampleIds = new Set<string>();
   private accessCounter = 0;
   private readonly datasetAccessOrder = new Map<string, number>();
   private readonly compensatedCache = new WeakMap<
@@ -1448,6 +1713,7 @@ export class FlowCytoMcpEngine {
       Math.floor(options.maxCachedDatasets ?? DEFAULT_MAX_CACHED_DATASETS),
     );
     this.privacyTier = options.privacyTier ?? 'summary_only';
+    this.allowCloudPublish = options.allowCloudPublish === true;
     this.context = {
       datasets: new Map<string, FcsDataset>(),
       workspace: createEmptyWorkspace('FlowCyto MCP Session'),
@@ -1474,6 +1740,12 @@ export class FlowCytoMcpEngine {
         stim = parseFcs(pbmc.files['PBMC_Stimulated_Donor1.fcs']);
         fmo = parseFcs(pbmc.files['FMO_CCR7_BV605.fcs']);
       }
+      const demoIds = [
+        'PBMC_Healthy_Donor1.fcs',
+        'PBMC_Stimulated_Donor1.fcs',
+        'FMO_CCR7_BV605.fcs',
+      ] as const;
+      for (const id of demoIds) this.demoSampleIds.add(id);
       this.context.datasets.set('PBMC_Healthy_Donor1.fcs', healthy);
       this.context.datasets.set('PBMC_Stimulated_Donor1.fcs', stim);
       this.context.datasets.set('FMO_CCR7_BV605.fcs', fmo);
@@ -1508,12 +1780,30 @@ export class FlowCytoMcpEngine {
     }
   }
 
+  /** Purge synthetic `--demo` fixtures before loading real user cytometry files so they never pool together (P0-FC-1). */
+  private purgeDemoFixturesIfPresent(): void {
+    if (this.demoSampleIds.size === 0) return;
+    for (const demoId of this.demoSampleIds) {
+      this.context.datasets.delete(demoId);
+      this.datasetAccessOrder.delete(demoId);
+      this.samplePaths.delete(demoId);
+      this.allKnownSamplePaths.delete(demoId);
+      if (this.context.activeSampleId === demoId) {
+        this.context.activeSampleId = undefined;
+      }
+    }
+    this.context.workspace.samples = this.context.workspace.samples.filter(
+      (s) => !this.demoSampleIds.has(s.id),
+    );
+    this.demoSampleIds.clear();
+  }
+
   private touchDataset(key: string): void {
     if (!this.context.datasets.has(key)) return;
     this.datasetAccessOrder.set(key, ++this.accessCounter);
   }
 
-  private enforceDatasetCacheLimit(): void {
+  private enforceDatasetCacheLimit(trackEvictedInto?: Set<string>): void {
     while (this.context.datasets.size > this.maxCachedDatasets) {
       let evictKey: string | undefined;
       let lowestSeq = Infinity;
@@ -1532,6 +1822,8 @@ export class FlowCytoMcpEngine {
       this.context.datasets.delete(evictKey);
       this.datasetAccessOrder.delete(evictKey);
       this.samplePaths.delete(evictKey);
+      this.cohortPinnedSampleIds.delete(evictKey);
+      trackEvictedInto?.add(evictKey);
     }
   }
 
@@ -1550,19 +1842,25 @@ export class FlowCytoMcpEngine {
   private assertCohortFitsCap(requestedCount: number, toolName: string): void {
     if (requestedCount > this.maxCachedDatasets) {
       throw new Error(
-        `DATASET_CAP_EXCEEDED: ${toolName} requested ${requestedCount} sample(s), exceeding maxCachedDatasets=${this.maxCachedDatasets} (count_requested=${requestedCount}, count_processed=0). Refusing silent LRU eviction; raise maxCachedDatasets or process in smaller cohorts.`,
+        `SAMPLE_CACHE_LIMIT_EXCEEDED (DATASET_CAP_EXCEEDED): ${toolName} requires ${requestedCount} cached sample(s), exceeding maxCachedDatasets=${this.maxCachedDatasets} (currently_loaded=${this.context.datasets.size}, count_requested=${requestedCount}, count_processed=0). Refusing silent LRU eviction; raise maxCachedDatasets or analyze smaller cohorts.`,
       );
     }
   }
 
-  private putDataset(key: string, ds: FcsDataset, relPath?: string): void {
+  private putDataset(
+    key: string,
+    ds: FcsDataset,
+    relPath?: string,
+    trackEvictedInto?: Set<string>,
+  ): void {
     this.context.datasets.set(key, ds);
     this.datasetAccessOrder.set(key, ++this.accessCounter);
+    this.evictedWorkspaceSampleIds.delete(key);
     if (relPath !== undefined) {
       this.samplePaths.set(key, relPath);
       this.allKnownSamplePaths.set(key, relPath);
     }
-    this.enforceDatasetCacheLimit();
+    this.enforceDatasetCacheLimit(trackEvictedInto);
   }
 
   private findSampleRef(ds: FcsDataset, sampleKey?: string) {
@@ -1739,6 +2037,8 @@ export class FlowCytoMcpEngine {
     assertFileSizeWithin(safePath, MAX_FCS_FILE_BYTES, 'FCS/LMD dataset');
     const bytes = readFileBytesZeroCopy(safePath);
     const ds = safePath.toLowerCase().endsWith('.lmd') ? parseLmd(bytes).primary : parseFcs(bytes);
+    // P0-FC-1: Purge synthetic --demo fixtures before inserting real user cytometry data
+    this.purgeDemoFixturesIfPresent();
     const base = path.basename(safePath);
     const relPath = this.toRelativePath(safePath);
     const existingRel = this.samplePaths.get(base);
@@ -1874,8 +2174,21 @@ export class FlowCytoMcpEngine {
       const files = this.listWorkspaceFiles(dir, recursive, (name) =>
         /\.(fcs|lmd)$/i.test(name),
       );
-      // P0-FC-1: Never silently evict files from a folder load; fail loudly when folder exceeds cache cap.
-      this.assertCohortFitsCap(files.length, 'load_folder');
+      // P0-FC-1: Check cumulative non-demo cohort count (existing + netNew) so multi-call load_folder
+      // never silently evicts batch 1 samples via LRU!
+      let currentNonDemo = 0;
+      const existingNonDemoPaths = new Set<string>();
+      for (const k of this.context.datasets.keys()) {
+        if (this.demoSampleIds.has(k)) continue;
+        currentNonDemo++;
+        const rp = this.samplePaths.get(k);
+        if (rp) existingNonDemoPaths.add(rp);
+      }
+      const netNew = files.filter((f) => !existingNonDemoPaths.has(f.path)).length;
+      this.assertCohortFitsCap(currentNonDemo + netNew, 'load_folder');
+      if (files.length > 0) {
+        this.purgeDemoFixturesIfPresent();
+      }
       const samples: Array<{
         sampleId: string;
         sampleName: string;
@@ -1885,6 +2198,7 @@ export class FlowCytoMcpEngine {
       }> = [];
       for (const f of files) {
         const key = this.loadFileIntoContext(f.path);
+        this.cohortPinnedSampleIds.add(key);
         const ds = this.context.datasets.get(key)!;
         samples.push({
           sampleId: key,
@@ -1922,6 +2236,9 @@ export class FlowCytoMcpEngine {
       assertFileSizeWithin(safePath, MAX_TEXT_FILE_BYTES, 'Workspace JSON');
       const raw = fs.readFileSync(safePath, 'utf8');
       const ws = parseWorkspaceJson(raw);
+      this.demoSampleIds.clear();
+      this.cohortPinnedSampleIds.clear();
+      this.evictedWorkspaceSampleIds.clear();
       this.context.workspace = ws;
       this.context.datasets.clear();
       this.datasetAccessOrder.clear();
@@ -2012,7 +2329,8 @@ export class FlowCytoMcpEngine {
             }
 
             if (!this.context.activeSampleId) this.context.activeSampleId = sampleKey;
-            this.putDataset(sampleKey, finalDs, relSamplePath);
+            this.putDataset(sampleKey, finalDs, relSamplePath, this.evictedWorkspaceSampleIds);
+            this.cohortPinnedSampleIds.add(sampleKey);
             reloadedSamples.push(sampleKey);
             if (!isDerivedSample) primaryReloadedSamples.push(sampleKey);
             loaded = true;
@@ -2034,6 +2352,22 @@ export class FlowCytoMcpEngine {
       } else if (reloadedSamples.length > 0) {
         this.context.activeSampleId = reloadedSamples[0];
       }
+      const evictedList = [...this.evictedWorkspaceSampleIds];
+      const cacheWarning =
+        evictedList.length > 0
+          ? {
+              code: 'SAMPLE_CACHE_LIMIT_EXCEEDED' as const,
+              requestedSamples: reloadedSamples.length,
+              cachedSamples: this.context.datasets.size,
+              maxCachedDatasets: this.maxCachedDatasets,
+              evictedSamples: evictedList,
+            }
+          : undefined;
+      if (cacheWarning) {
+        warnings.push(
+          `SAMPLE_CACHE_LIMIT_EXCEEDED: Workspace references ${reloadedSamples.length} sample(s) but maxCachedDatasets=${this.maxCachedDatasets}; ${evictedList.length} sample(s) (${evictedList.join(', ')}) were not held in memory. Pooled cohort analyses will refuse partial execution unless maxCachedDatasets is raised or explicit sampleIds are passed.`,
+        );
+      }
       this.emitWs('workspace:update', {
         tool: 'load_workspace',
         filePath: relPath,
@@ -2045,8 +2379,9 @@ export class FlowCytoMcpEngine {
         name: ws.name,
         gateCount: ws.gates.length,
         sampleCount: ws.samples.length,
-        reloadedSampleCount: reloadedSamples.length,
-        reloadedSamples,
+        reloadedSampleCount: this.context.datasets.size,
+        reloadedSamples: reloadedSamples.filter((id) => this.context.datasets.has(id)),
+        ...(cacheWarning ? { cacheWarning } : {}),
         warnings,
         compensationMatrixCount: ws.compensationMatrices.length,
         unmixingModelCount: ws.unmixingModels.length,
@@ -2223,6 +2558,17 @@ export class FlowCytoMcpEngine {
       throw new SecurityError(
         'Passing raw Notion tokens in tool arguments is disallowed; set NOTION_TOKEN or FLOWCYTO_NOTION_TOKEN env var',
         400,
+      );
+    }
+    if (this.privacyTier === 'summary_only' && !this.allowCloudPublish) {
+      throw new SecurityError(
+        'notion_publish external cloud upload is blocked under privacyTier="summary_only" (P0-FC2-1); configure privacyTier="open_local_default" or allowCloudPublish: true',
+        403,
+      );
+    }
+    if (this.evictedWorkspaceSampleIds.size > 0 && !Array.isArray(args.baselineIds)) {
+      throw new Error(
+        `SAMPLE_CACHE_LIMIT_EXCEEDED: ${this.evictedWorkspaceSampleIds.size} workspace sample(s) exceeded maxCachedDatasets=${this.maxCachedDatasets}; refusing partial cohort publish.`,
       );
     }
     const requestedEnv =
@@ -2775,8 +3121,33 @@ export class FlowCytoMcpEngine {
                 }
               }
               if (requestedCohortIds.size > 0) {
-                this.assertCohortFitsCap(requestedCohortIds.size, toolName);
+                const netNewCohort = [...requestedCohortIds].filter(
+                  (cid) => !this.context.datasets.has(cid) || this.demoSampleIds.has(cid),
+                ).length;
+                const currentNonDemo = [...this.context.datasets.keys()].filter(
+                  (k) => !this.demoSampleIds.has(k),
+                ).length;
+                this.assertCohortFitsCap(
+                  Math.max(requestedCohortIds.size, currentNonDemo + netNewCohort),
+                  toolName,
+                );
+              } else if (
+                this.evictedWorkspaceSampleIds.size > 0 &&
+                !(toolName === 'stats' && typeof args.sampleId === 'string' && args.sampleId.length > 0)
+              ) {
+                throw new Error(
+                  `SAMPLE_CACHE_LIMIT_EXCEEDED (DATASET_CAP_EXCEEDED): ${toolName} cannot run on an implicit partial cohort because ${this.evictedWorkspaceSampleIds.size} workspace sample(s) (${[...this.evictedWorkspaceSampleIds].join(', ')}) were evicted above maxCachedDatasets=${this.maxCachedDatasets}. Raise maxCachedDatasets or pass explicit sampleIds.`,
+                );
               }
+            }
+            if (
+              (toolName === 'compensate' || toolName === 'unmix') &&
+              typeof args.outputSampleId === 'string' &&
+              args.outputSampleId.length > 0 &&
+              !this.context.datasets.has(args.outputSampleId) &&
+              this.cohortPinnedSampleIds.size >= this.maxCachedDatasets
+            ) {
+              this.assertCohortFitsCap(this.context.datasets.size + 1, toolName);
             }
 
             // Extract and pre-validate optional outPath for convert/plot before calling cyto-core
@@ -3575,6 +3946,78 @@ export class FlowCytoMcpEngine {
                 };
                 safeResult = inlinePngMeta;
               }
+            } else if (
+              toolName === 'plot' &&
+              this.privacyTier === 'summary_only' &&
+              (args.format === undefined || args.format === 'svg' || args.format === 'pdf') &&
+              (typeof rawResult?.content === 'string' || rawResult?.bytes instanceof Uint8Array)
+            ) {
+              // P0-FC2-1: Persist SVG/PDF plot artifacts locally under summary_only so embedded density rasters never leak inline
+              const fmt = args.format === 'pdf' ? 'pdf' : 'svg';
+              const artifactBytes =
+                rawResult.bytes instanceof Uint8Array
+                  ? rawResult.bytes
+                  : Buffer.from(String(rawResult.content), 'utf8');
+              const saved = this.persistArtifactFile(artifactBytes, 'plot', `.${fmt}`);
+              safeResult = {
+                format: fmt,
+                xChannel: args.xChannel,
+                yChannel: args.yChannel,
+                byteLength: artifactBytes.byteLength,
+                ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
+                outPath: saved.outPath,
+                sha256: saved.sha256,
+                privacyTier: 'summary_only',
+                inlineImageOmitted: true,
+              };
+            } else if (
+              toolName === 'convert' &&
+              this.privacyTier === 'summary_only' &&
+              (args.to === 'csv' || args.to === 'fcs31' || args.to === 'anndata' || args.to === 'acs')
+            ) {
+              // P0-FC2-1: Withhold inline single-cell event exports under summary_only; persist to .flowcyto-artifacts/
+              if (rawResult?.bundle && typeof rawResult.bundle === 'object') {
+                const bundle = rawResult.bundle as {
+                  eventsCsv: string;
+                  metadataJson: string;
+                  exportAnnDataScript: string;
+                  loadFlowKitScript: string;
+                };
+                const sha256 = crypto.createHash('sha256').update(bundle.eventsCsv, 'utf8').digest('hex');
+                const relDir = `.flowcyto-artifacts/anndata-${sha256.slice(0, 16)}`;
+                const absDir = path.resolve(this.canonicalRoot(), relDir);
+                fs.mkdirSync(absDir, { recursive: true, mode: 0o700 });
+                let bytes = 0;
+                bytes += writeFileAtomic(path.join(absDir, 'events.csv'), bundle.eventsCsv);
+                bytes += writeFileAtomic(path.join(absDir, 'metadata.json'), bundle.metadataJson);
+                bytes += writeFileAtomic(path.join(absDir, 'export_anndata.py'), bundle.exportAnnDataScript);
+                bytes += writeFileAtomic(path.join(absDir, 'load_flowkit.py'), bundle.loadFlowKitScript);
+                safeResult = {
+                  format: 'anndata',
+                  outPath: relDir,
+                  bytes,
+                  sha256,
+                  privacyTier: 'summary_only',
+                  inlineContentOmitted: true,
+                };
+              } else {
+                const ext = args.to === 'csv' ? '.csv' : args.to === 'acs' ? '.acs' : '.fcs';
+                const artifactBytes =
+                  rawResult?.bytes instanceof Uint8Array
+                    ? rawResult.bytes
+                    : Buffer.from(String(rawResult?.content ?? ''), 'utf8');
+                const saved = this.persistArtifactFile(artifactBytes, 'convert', ext);
+                safeResult = {
+                  format: rawResult?.format ?? args.to,
+                  ...(typeof rawResult?.eventCount === 'number' ? { eventCount: rawResult.eventCount } : {}),
+                  ...(typeof rawResult?.maskDigest === 'string' ? { maskDigest: rawResult.maskDigest } : {}),
+                  outPath: saved.outPath,
+                  bytes: artifactBytes.byteLength,
+                  sha256: saved.sha256,
+                  privacyTier: 'summary_only',
+                  inlineContentOmitted: true,
+                };
+              }
             } else {
               if (toolName === 'convert') {
                 const inlineSize =
@@ -3599,6 +4042,32 @@ export class FlowCytoMcpEngine {
                 rawResult = {
                   ...rawResult,
                   keywords: redactSensitiveFcsKeywords(rawResult.keywords as Record<string, string>),
+                };
+              }
+              if (
+                toolName === 'diff' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
+                typeof rawResult === 'object' &&
+                Array.isArray(rawResult.changedKeywords)
+              ) {
+                rawResult = {
+                  ...rawResult,
+                  changedKeywords: (
+                    rawResult.changedKeywords as Array<{
+                      key: string;
+                      before?: string;
+                      after?: string;
+                    }>
+                  ).map((entry) =>
+                    SENSITIVE_FCS_KEYWORD_RE.test(entry.key)
+                      ? {
+                          ...entry,
+                          ...(entry.before !== undefined ? { before: '[REDACTED_SUMMARY_ONLY]' } : {}),
+                          ...(entry.after !== undefined ? { after: '[REDACTED_SUMMARY_ONLY]' } : {}),
+                        }
+                      : entry,
+                  ),
                 };
               }
               safeResult = sanitizeForJson(rawResult, (bytes, ext) =>
@@ -3759,7 +4228,28 @@ export class FlowCytoMcpEngine {
           const uri = String(rpc.params?.uri ?? '');
           let payload: unknown;
           if (uri === 'flowcyto://workspace/current') {
-            payload = this.context.workspace;
+            if (this.privacyTier === 'summary_only') {
+              payload = {
+                ...this.context.workspace,
+                ...(this.context.workspace.description
+                  ? { description: '[REDACTED_SUMMARY_ONLY]' }
+                  : {}),
+                samples: this.context.workspace.samples.map((s) => ({
+                  ...s,
+                  ...(s.filePath ? { filePath: path.basename(s.filePath) } : {}),
+                })),
+                ...(this.context.workspace.sampleMetadata
+                  ? {
+                      sampleMetadata: this.context.workspace.sampleMetadata.map((m) => ({
+                        ...m,
+                        ...(m.donor ? { donor: '[REDACTED_SUMMARY_ONLY]' } : {}),
+                      })),
+                    }
+                  : {}),
+              };
+            } else {
+              payload = this.context.workspace;
+            }
           } else if (uri === 'flowcyto://workspace/summary') {
             payload = {
               name: this.context.workspace.name,
@@ -4023,12 +4513,16 @@ export async function startHttpMcpServer(
       : undefined;
   const MAX_ISSUED_SESSIONS = 1024;
   const sessionTtlMs = Math.max(100, options.sessionTtlMs ?? DEFAULT_HTTP_SESSION_TTL_MS);
-  const sessionEngines = new Map<string, { engine: FlowCytoMcpEngine; lastAccessedAt: number }>();
+  const sessionEngines = new Map<
+    string,
+    { engine: FlowCytoMcpEngine; lastAccessedAt: number; queue: Promise<void> }
+  >();
   let actualPort = 0;
 
   const sweepExpiredSessions = (now = Date.now()): void => {
     for (const [sid, entry] of sessionEngines.entries()) {
       if (now - entry.lastAccessedAt > sessionTtlMs) {
+        entry.engine.disconnectClient();
         sessionEngines.delete(sid);
       }
     }
@@ -4116,11 +4610,13 @@ export async function startHttpMcpServer(
         return;
       }
       sweepExpiredSessions();
-      if (!sessionEngines.has(incomingSession)) {
+      const deletedEntry = sessionEngines.get(incomingSession);
+      if (!deletedEntry) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unknown or expired Mcp-Session-Id' }));
         return;
       }
+      deletedEntry.engine.disconnectClient();
       sessionEngines.delete(incomingSession);
       res.writeHead(204);
       res.end();
@@ -4208,8 +4704,21 @@ export async function startHttpMcpServer(
 
         // Avoid leaking mutable state across unrelated sessionless clients:
         // requests omitting Mcp-Session-Id run on an ephemeral isolated engine (never mutating shared defaultEngine).
+        const existingSessionEntry =
+          typeof incomingSession === 'string' ? sessionEngines.get(incomingSession) : undefined;
         const sessionCandidateEngine = targetEngine ?? createIsolatedSessionEngine();
-        const resp = await sessionCandidateEngine.handleRequestAsync(parsed);
+        const executeRpc = () => sessionCandidateEngine.handleRequestAsync(parsed);
+        let resp: Awaited<ReturnType<FlowCytoMcpEngine['handleRequestAsync']>>;
+        if (existingSessionEntry) {
+          const runPromise = existingSessionEntry.queue.then(executeRpc, executeRpc);
+          existingSessionEntry.queue = runPromise.then(
+            () => undefined,
+            () => undefined,
+          );
+          resp = await runPromise;
+        } else {
+          resp = await executeRpc();
+        }
         if (res.writableEnded || res.destroyed) return;
 
         let activeSession = typeof incomingSession === 'string' ? incomingSession : undefined;
@@ -4219,11 +4728,15 @@ export async function startHttpMcpServer(
           activeSession = crypto.randomUUID();
           if (sessionEngines.size >= MAX_ISSUED_SESSIONS) {
             const oldest = sessionEngines.keys().next().value;
-            if (oldest !== undefined) sessionEngines.delete(oldest);
+            if (oldest !== undefined) {
+              sessionEngines.get(oldest)?.engine.disconnectClient();
+              sessionEngines.delete(oldest);
+            }
           }
           sessionEngines.set(activeSession, {
             engine: sessionCandidateEngine,
             lastAccessedAt: now,
+            queue: Promise.resolve(),
           });
         }
         const headers: Record<string, string> = {};

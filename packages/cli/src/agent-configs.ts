@@ -89,20 +89,76 @@ function ensureNoSymlinkSubdirs(rootDir: string, targetPath: string): void {
   }
 }
 
+function readRegularFileNoFollow(filePath: string): Buffer {
+  const st = assertNotSymlink(filePath);
+  if (!st || !st.isFile()) {
+    throw new Error(`Expected regular file at "${filePath}"`);
+  }
+  const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const oNonBlock = typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | oNoFollow | oNonBlock);
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`Refusing to read non-regular file: "${filePath}"`);
+    }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function assertWritableFile0444Guard(filePath: string, st: fs.Stats): void {
+  if (process.platform !== 'win32' && (st.mode & 0o222) === 0) {
+    throw new Error(`READ_ONLY_REFUSED: Target file is read-only (mode ${(st.mode & 0o777).toString(8)}): "${filePath}"`);
+  }
+  fs.accessSync(filePath, fs.constants.W_OK);
+}
+
+function ensurePrivateDir0700(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const st = fs.lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to operate inside symlink or non-directory "${dirPath}"`);
+  }
+}
+
 function atomicWrite(filePath: string, content: string, mode = 0o600): void {
   const existingStat = assertNotSymlink(filePath);
   if (existingStat) {
+    if (!existingStat.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file "${filePath}"`);
+    }
     // Respect read-only permissions (e.g. 0444) instead of silently bypassing via rename.
-    fs.accessSync(filePath, fs.constants.W_OK);
+    assertWritableFile0444Guard(filePath, existingStat);
   }
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const parentDir = path.dirname(filePath);
+  ensurePrivateDir0700(parentDir);
   const rand = crypto.randomBytes(6).toString('hex');
   const tmpPath = `${filePath}.${process.pid}.${rand}.tmp`;
+  const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow;
+  let fd = -1;
   try {
-    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode });
-    fs.chmodSync(tmpPath, mode);
+    fd = fs.openSync(tmpPath, flags, mode);
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, mode);
+    }
+    const buf = Buffer.from(content, 'utf8');
+    fs.writeSync(fd, buf, 0, buf.byteLength, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    assertNotSymlink(filePath);
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
     try {
       fs.rmSync(tmpPath, { force: true });
     } catch {
@@ -115,13 +171,97 @@ function atomicWrite(filePath: string, content: string, mode = 0o600): void {
 function backupIfExists(filePath: string): string | undefined {
   const st = assertNotSymlink(filePath);
   if (!st) return undefined;
-  fs.accessSync(filePath, fs.constants.W_OK);
+  assertWritableFile0444Guard(filePath, st);
   fs.accessSync(path.dirname(filePath), fs.constants.W_OK);
   const rand = crypto.randomBytes(4).toString('hex');
   const bak = `${filePath}.${timestampSlug()}.${rand}.bak`;
-  const data = fs.readFileSync(filePath);
-  fs.writeFileSync(bak, data, { flag: 'wx', mode: 0o600 });
+  const data = readRegularFileNoFollow(filePath);
+  const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow;
+  const fd = fs.openSync(bak, flags, 0o600);
+  try {
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.writeSync(fd, data, 0, data.byteLength, 0);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   return bak;
+}
+
+export function validateSafeWorkspaceRoot(rawRoot: string, homeDir = os.homedir()): string {
+  const trimmed = rawRoot.trim();
+  if (!trimmed) {
+    throw new Error('FORBIDDEN_WORKSPACE_ROOT: Workspace root must not be empty');
+  }
+  const resolved = path.resolve(trimmed);
+  const homeResolved = path.resolve(homeDir);
+  const tmpResolved = path.resolve(os.tmpdir());
+  let realCandidate = resolved;
+  try {
+    if (fs.existsSync(resolved)) {
+      const lst = fs.lstatSync(resolved);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`FORBIDDEN_WORKSPACE_ROOT: Workspace root must not be a symbolic link ("${resolved}")`);
+      }
+      realCandidate = fs.realpathSync(resolved);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('FORBIDDEN_WORKSPACE_ROOT:')) throw err;
+  }
+  let realHome = homeResolved;
+  try {
+    if (fs.existsSync(homeResolved)) realHome = fs.realpathSync(homeResolved);
+  } catch {
+    // ignore
+  }
+  let realTmp = tmpResolved;
+  try {
+    if (fs.existsSync(tmpResolved)) realTmp = fs.realpathSync(tmpResolved);
+  } catch {
+    // ignore
+  }
+
+  for (const cand of [resolved, realCandidate]) {
+    const parsed = path.parse(cand);
+    if (cand === parsed.root) {
+      throw new Error(`FORBIDDEN_WORKSPACE_ROOT: Refusing filesystem root "${cand}" as MCP workspace root`);
+    }
+    if (cand === homeResolved || cand === realHome) {
+      throw new Error(
+        `FORBIDDEN_WORKSPACE_ROOT: Refusing full user home directory "${cand}" as MCP workspace root; use a dedicated subdirectory such as ~/OSI-Vault`,
+      );
+    }
+    if (
+      cand === '/tmp' ||
+      cand === '/private/tmp' ||
+      cand === tmpResolved ||
+      cand === realTmp ||
+      cand === '/etc' ||
+      cand === '/private/etc' ||
+      cand === '/var' ||
+      cand === '/private/var' ||
+      cand === '/usr' ||
+      cand === '/System' ||
+      cand.startsWith('/etc/') ||
+      cand.startsWith('/private/etc/')
+    ) {
+      throw new Error(`FORBIDDEN_WORKSPACE_ROOT: Refusing system/shared root "${cand}" as MCP workspace root`);
+    }
+    for (const sensitiveSub of ['.ssh', '.aws', '.gnupg', '.config', '.kube']) {
+      for (const h of [homeResolved, realHome]) {
+        const subRoot = path.join(h, sensitiveSub);
+        if (cand === subRoot || cand.startsWith(subRoot + path.sep)) {
+          throw new Error(
+            `FORBIDDEN_WORKSPACE_ROOT: Refusing sensitive credential/config directory "${cand}" as MCP workspace root`,
+          );
+        }
+      }
+    }
+  }
+  return resolved;
 }
 
 /**
@@ -133,11 +273,14 @@ function backupIfExists(filePath: string): string | undefined {
 export function resolveMcpLaunchSpec(options: {
   workspaceRoot?: string;
   mcpBin?: string;
+  homeDir?: string;
 } = {}): McpLaunchSpec {
-  const workspaceRoot = path.resolve(
+  const home = options.homeDir ?? os.homedir();
+  const workspaceRoot = validateSafeWorkspaceRoot(
     options.workspaceRoot && options.workspaceRoot.trim().length > 0
       ? options.workspaceRoot
-      : os.homedir(),
+      : path.join(home, 'OSI-Vault'),
+    home,
   );
 
   if (options.mcpBin && options.mcpBin.trim().length > 0) {
@@ -269,7 +412,7 @@ function defaultTargetRootAndPath(
     case 'antigravity':
       return {
         rootDir: home,
-        configPath: path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+        configPath: path.join(home, '.gemini', 'config', 'mcp_config.json'),
       };
     case 'chatgpt':
       return {
@@ -698,6 +841,45 @@ function advanceTomlLineState(line: string, state: TomlLineState): TomlLineState
   return { multiline, bracketDepth };
 }
 
+function parseTomlHeaderSegments(innerHeader: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let esc = false;
+  for (let i = 0; i < innerHeader.length; i++) {
+    const ch = innerHeader[i];
+    if (quote !== null) {
+      if (quote === '"' && esc) {
+        cur += ch;
+        esc = false;
+        continue;
+      }
+      if (quote === '"' && ch === '\\') {
+        esc = true;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '.') {
+      segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  segments.push(cur.trim());
+  return segments;
+}
+
 /** Non-destructively merge `[mcp_servers.flowcyto]` into a TOML config file preserving existing comments & tables. */
 function mergeCodexTomlConfig(existingContent: string | null, launch: McpLaunchSpec): string {
   const argsToml = `[${launch.args.map((a) => JSON.stringify(a)).join(', ')}]`;
@@ -731,12 +913,12 @@ function mergeCodexTomlConfig(existingContent: string | null, launch: McpLaunchS
       if (trimmed.startsWith('[')) {
         const header = stripTomlComment(trimmed);
         if (header.startsWith('[') && !header.startsWith('[[') && header.endsWith(']')) {
-          const sectionName = header
-            .slice(1, -1)
-            .split('.')
-            .map((p) => p.trim().replace(/^["']|["']$/g, ''))
-            .join('.');
-          if (sectionName === 'mcp_servers.flowcyto') {
+          const segs = parseTomlHeaderSegments(header.slice(1, -1));
+          const isExactFlowcyto =
+            segs.length === 2 && segs[0] === 'mcp_servers' && segs[1] === 'flowcyto';
+          const isFlowcytoSubtable =
+            segs.length >= 3 && segs[0] === 'mcp_servers' && segs[1] === 'flowcyto';
+          if (isExactFlowcyto) {
             skippingSection = 'flowcyto';
             if (!insertedBlock) {
               outLines.push(...blockLines);
@@ -745,7 +927,7 @@ function mergeCodexTomlConfig(existingContent: string | null, launch: McpLaunchS
             state = advanceTomlLineState(line, state);
             continue;
           }
-          if (sectionName === 'mcp_servers.flowcyto.env') {
+          if (isFlowcytoSubtable) {
             skippingSection = 'env';
             state = advanceTomlLineState(line, state);
             continue;
@@ -833,10 +1015,10 @@ export function installAgentConfigs(options: {
     }
     const exists = st !== null;
     if (exists && !options.dryRun) {
-      fs.accessSync(configPath, fs.constants.W_OK);
+      assertWritableFile0444Guard(configPath, st!);
       fs.accessSync(path.dirname(configPath), fs.constants.W_OK);
     }
-    const existing = exists ? fs.readFileSync(configPath, 'utf8') : null;
+    const existing = exists ? readRegularFileNoFollow(configPath).toString('utf8') : null;
 
     let format: 'json' | 'toml' | 'markdown';
     let nextContent: string;

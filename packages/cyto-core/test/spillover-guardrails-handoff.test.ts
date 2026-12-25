@@ -754,15 +754,22 @@ describe('Loop 1: osi-handoff-v2 gated-population summary table & SVG panel expo
         svg: '<svg xmlns="http://www.w3.org/2000/svg" onload="evil()"></svg>',
       }),
     ).toThrowError(OsiHandoffError);
+    const valid1x1Png =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
     expect(() =>
       exportOsiSvgPanelHandoffV2({
         svg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA"/></svg>',
+      }),
+    ).toThrowError(OsiHandoffError);
+    expect(() =>
+      exportOsiSvgPanelHandoffV2({
+        svg: `<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,${valid1x1Png}"/></svg>`,
         payloadContract: OSI_PANEL_SVG_V1_CONTRACT,
       }),
     ).toThrow(/osi\.panel\.svg-raster\/1/);
 
     const rasterSvg = exportOsiSvgPanelHandoffV2({
-      svg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA"/></svg>',
+      svg: `<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,${valid1x1Png}"/></svg>`,
     });
     expect(rasterSvg.envelope.payloadContract).toBe(OSI_PANEL_SVG_RASTER_V1_CONTRACT);
   });

@@ -542,6 +542,24 @@ export interface CohortSampleItem {
   dataset: FcsDataset;
   /** Optional PeacoQC / exclusion mask propagated into evaluateGateDag and computePopulationStats. */
   rootMask?: Uint8Array | null;
+  /** Optional independent biological replicate / donor ID to aggregate technical replicates before t-testing. */
+  unitId?: string;
+}
+
+function inferBiologicalUnitId(
+  item: CohortSampleItem,
+  unitIdBySample?: Record<string, string>,
+): { unitId: string; inferredTechRep: boolean } {
+  const explicit = item.unitId ?? unitIdBySample?.[item.id] ?? unitIdBySample?.[item.dataset.sampleName];
+  if (explicit && explicit.trim().length > 0) {
+    return { unitId: explicit.trim(), inferredTechRep: false };
+  }
+  const clean = item.dataset.sampleName.replace(/\.(fcs|lmd)$/i, '').trim();
+  const techRepMatch = /^(.+?)[ _-]+(?:rep|replicate|tech|tube)[ _-]*\d+$/i.exec(clean);
+  if (techRepMatch && techRepMatch[1].trim().length > 0) {
+    return { unitId: techRepMatch[1].trim(), inferredTechRep: true };
+  }
+  return { unitId: item.id, inferredTechRep: false };
 }
 
 /** Compare population frequencies and channel MFIs between baseline and treatment cohorts. */
@@ -561,6 +579,8 @@ export function compareSamples(options: {
   minGoodFraction?: number;
   /** Optional compensation matrix applied safely (never double-compensates already-compensated datasets). */
   comp?: CompensationMatrix;
+  /** Optional sampleId -> biological unit / donor map to prevent technical-replicate pseudoreplication (P1-FC-3). */
+  unitIdBySample?: Record<string, string>;
 }): CohortComparisonResult {
   let baselineItems: CohortSampleItem[] = options.baseline ?? [];
   let treatmentItems: CohortSampleItem[] = options.treatment ?? [];
@@ -663,18 +683,45 @@ export function compareSamples(options: {
   const treatMaps = evalCohort(treatmentItems);
   const populations: CohortShiftRow[] = [];
 
+  const baseUnits = baselineItems.map((it) => inferBiologicalUnitId(it, options.unitIdBySample));
+  const treatUnits = treatmentItems.map((it) => inferBiologicalUnitId(it, options.unitIdBySample));
+  const baseDistinctUnits = new Set(baseUnits.map((u) => u.unitId));
+  const treatDistinctUnits = new Set(treatUnits.map((u) => u.unitId));
+  const collapsedTechReps =
+    baseDistinctUnits.size < baselineItems.length || treatDistinctUnits.size < treatmentItems.length;
+  if (collapsedTechReps) {
+    warnings.push(
+      `Aggregated technical replicates by biological unit before hypothesis testing (baseline ${baselineItems.length} sample(s) -> ${baseDistinctUnits.size} biological unit(s); treatment ${treatmentItems.length} sample(s) -> ${treatDistinctUnits.size} biological unit(s)).`,
+    );
+  }
+
+  const aggregateByUnit = (
+    maps: Array<Map<string, PopulationStats>>,
+    units: Array<{ unitId: string }>,
+    extract: (st: PopulationStats | undefined) => number | null,
+  ): number[] => {
+    const byUnit = new Map<string, number[]>();
+    for (let i = 0; i < maps.length; i++) {
+      const v = extract(maps[i].get(currentGateId));
+      if (v !== null && Number.isFinite(v)) {
+        const u = units[i].unitId;
+        const arr = byUnit.get(u) ?? [];
+        arr.push(v);
+        byUnit.set(u, arr);
+      }
+    }
+    return [...byUnit.values()].map((vs) => vs.reduce((s, x) => s + x, 0) / vs.length);
+  };
+
+  let currentGateId = '';
   for (const gate of compatibleGates) {
-    const basePcts: number[] = [];
-    const treatPcts: number[] = [];
-    for (const m of baseMaps) {
-      const st = m.get(gate.id);
-      // Skip empty-parent samples so 0/0 never biases mean %parent or t-test variance
-      if (st && st.parentCount > 0 && st.pctParent !== null) basePcts.push(st.pctParent);
-    }
-    for (const m of treatMaps) {
-      const st = m.get(gate.id);
-      if (st && st.parentCount > 0 && st.pctParent !== null) treatPcts.push(st.pctParent);
-    }
+    currentGateId = gate.id;
+    const basePcts = aggregateByUnit(baseMaps, baseUnits, (st) =>
+      st && st.parentCount > 0 && st.pctParent !== null ? st.pctParent : null,
+    );
+    const treatPcts = aggregateByUnit(treatMaps, treatUnits, (st) =>
+      st && st.parentCount > 0 && st.pctParent !== null ? st.pctParent : null,
+    );
     if (basePcts.length === 0 || treatPcts.length === 0) continue;
 
     const baselineMeanPct = basePcts.reduce((s, v) => s + v, 0) / basePcts.length;
@@ -684,23 +731,34 @@ export function compareSamples(options: {
       baselineMeanPct > 0.01 && treatmentMeanPct > 0.01
         ? Math.log2(treatmentMeanPct / baselineMeanPct)
         : null;
-    const pValue = welchTTestPValue(basePcts, treatPcts);
+    const pValue = basePcts.length >= 2 && treatPcts.length >= 2 ? welchTTestPValue(basePcts, treatPcts) : null;
 
     const mfiFoldChanges: Record<string, number> = Object.create(null);
-    const refChannels = Object.keys(baseMaps[0].get(gate.id)?.channels ?? {});
-    for (const chName of refChannels) {
-      const baseMeans = baseMaps
-        .map((m) => m.get(gate.id)?.channels[chName]?.mean)
-        .filter((v): v is number => Number.isFinite(v));
-      const treatMeans = treatMaps
-        .map((m) => m.get(gate.id)?.channels[chName]?.mean)
-        .filter((v): v is number => Number.isFinite(v));
-      if (baseMeans.length > 0 && treatMeans.length > 0) {
-        const bMean = baseMeans.reduce((s, v) => s + v, 0) / baseMeans.length;
-        const tMean = treatMeans.reduce((s, v) => s + v, 0) / treatMeans.length;
-        // Require strictly positive means so negative compensated backgrounds never produce nonsensical ratios
-        if (bMean > 1e-6 && tMean > 0) {
-          mfiFoldChanges[chName] = Number((tMean / bMean).toFixed(3));
+    const allMaps = [...baseMaps, ...treatMaps];
+    const firstChs = Object.keys(allMaps[0]?.get(gate.id)?.channels ?? {});
+    const commonChannels = firstChs.filter((ch) =>
+      allMaps.every((m) => {
+        const gSt = m.get(gate.id);
+        return !gSt || gSt.count === 0 || Object.hasOwn(gSt.channels, ch);
+      }),
+    );
+    for (const chName of commonChannels) {
+      const baseMedians = aggregateByUnit(baseMaps, baseUnits, (st) => {
+        const ch = st?.channels[chName];
+        const v = ch?.median ?? ch?.mean;
+        return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      });
+      const treatMedians = aggregateByUnit(treatMaps, treatUnits, (st) => {
+        const ch = st?.channels[chName];
+        const v = ch?.median ?? ch?.mean;
+        return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      });
+      if (baseMedians.length > 0 && treatMedians.length > 0) {
+        const bCenter = baseMedians.reduce((s, v) => s + v, 0) / baseMedians.length;
+        const tCenter = treatMedians.reduce((s, v) => s + v, 0) / treatMedians.length;
+        // Require strictly positive centers so negative compensated backgrounds never produce nonsensical ratios
+        if (bCenter > 1e-6 && tCenter > 0) {
+          mfiFoldChanges[chName] = Number((tCenter / bCenter).toFixed(3));
         }
       }
     }
@@ -724,10 +782,10 @@ export function compareSamples(options: {
     populations[i].qValue = qValues[i];
   }
 
-  const unreplicated = baselineItems.length < 2 || treatmentItems.length < 2;
+  const unreplicated = baseDistinctUnits.size < 2 || treatDistinctUnits.size < 2;
   if (unreplicated) {
     warnings.push(
-      `Unreplicated comparison (baseline n=${baselineItems.length}, treatment n=${treatmentItems.length}): statistical significance (p/q-values) cannot be computed.`,
+      `Unreplicated comparison (baseline biological n=${baseDistinctUnits.size}, treatment biological n=${treatDistinctUnits.size}): statistical significance (p/q-values) cannot be computed.`,
     );
   }
 
@@ -1035,9 +1093,12 @@ export function analyzeStudy(options: {
         }
       }
       const nonEmptyGroups = [...groupBuckets.values()].filter((g) => g.length > 0);
-      if (nonEmptyGroups.length >= 2) {
+      if (nonEmptyGroups.length === 2) {
         baselineCohort = nonEmptyGroups[0];
         treatmentCohort = nonEmptyGroups[1];
+      } else if (nonEmptyGroups.length > 2) {
+        comparisonSkippedReason = `Workspace defines ${nonEmptyGroups.length} non-empty sample groups; skipped pairwise 2-group comparison to avoid silently dropping groups 3..${nonEmptyGroups.length}. Pass explicit baselineIds/treatmentIds or use cohort_stats (multi-group-anova / multi-group-kruskal).`;
+        studyWarnings.push(comparisonSkippedReason);
       } else {
         // Semantic cohort inference from sample ID / filename / $SRC (never arbitrary 50/50!)
         for (const item of prepared) {
@@ -1056,6 +1117,13 @@ export function analyzeStudy(options: {
     }
 
     if (baselineCohort.length > 0 && treatmentCohort.length > 0) {
+      const unitIdBySample: Record<string, string> = {};
+      for (const m of options.workspace.sampleMetadata ?? []) {
+        if (m.donor) {
+          unitIdBySample[m.sampleId] = m.donor;
+          unitIdBySample[m.sampleName] = m.donor;
+        }
+      }
       comparison = compareSamples({
         baseline: baselineCohort,
         treatment: treatmentCohort,
@@ -1063,6 +1131,7 @@ export function analyzeStudy(options: {
         transforms: options.workspace.transforms,
         channels: options.channels,
         excludeQc: false, // rootMask is already explicitly attached per sample above
+        unitIdBySample,
       });
       if (comparison.warnings && comparison.warnings.length > 0) {
         studyWarnings.push(...comparison.warnings);

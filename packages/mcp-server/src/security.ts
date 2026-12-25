@@ -144,22 +144,82 @@ export function generateLaunchToken(): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
-/** Write a secret token file with strict 0600 permissions (owner read/write only). */
+/** Write a secret token file with strict 0600 permissions (owner read/write only) and symlink refusal. */
 export function writeSecretFile0600(filePath: string, secret: string): string {
   const resolved = path.resolve(filePath);
   const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirStat = fs.lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new SecurityError(`Refusing to write secret file inside symlink or non-directory "${dir}"`, 400);
+  }
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // ignore on restricted filesystems
+    }
+  }
+  try {
+    const existing = fs.lstatSync(resolved);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new SecurityError(
+        `SYMLINK_REFUSED: Refusing to overwrite symlink or non-regular secret file "${resolved}"`,
+        400,
+      );
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
   const tmpPath = path.join(
     dir,
-    `.${path.basename(resolved)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+    `.${path.basename(resolved)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
   );
-  fs.writeFileSync(tmpPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    fs.chmodSync(tmpPath, 0o600);
-  }
-  fs.renameSync(tmpPath, resolved);
-  if (process.platform !== 'win32') {
-    fs.chmodSync(resolved, 0o600);
+  const oNoFollow =
+    typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow;
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, 0o600);
+    }
+    const payload = Buffer.from(`${secret}\n`, 'utf8');
+    fs.writeSync(fd, payload, 0, payload.byteLength, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    // Re-check destination for TOCTOU symlink race before atomic rename
+    try {
+      const preRename = fs.lstatSync(resolved);
+      if (preRename.isSymbolicLink() || !preRename.isFile()) {
+        throw new SecurityError(
+          `SYMLINK_REFUSED: Refusing to overwrite symlink or non-regular secret file "${resolved}"`,
+          400,
+        );
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw err;
   }
   return resolved;
 }

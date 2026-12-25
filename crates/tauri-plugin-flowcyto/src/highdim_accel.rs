@@ -15,6 +15,12 @@ use thiserror::Error;
 pub const MIN_SOM_GRID_SIZE: usize = 2;
 /// Maximum allowed SOM grid width/height (`32 * 32 = 1024` nodes).
 pub const MAX_SOM_GRID_SIZE: usize = 32;
+/// Maximum allowed FlowSOM training epochs to prevent IPC CPU starvation (P1-FC2-2).
+pub const MAX_FLOWSOM_EPOCHS: usize = 200;
+/// Maximum allowed kNN degree `k` per event (P1-FC2-2).
+pub const MAX_KNN_K: usize = 256;
+/// Maximum allowed working kNN graph edge budget (`n_events * max(k, 32)`) (P1-FC2-2).
+pub const MAX_KNN_WORK_EDGES: usize = 25_000_000;
 /// Event count threshold at or below which exact Rayon brute-force kNN is used.
 pub const EXACT_KNN_THRESHOLD: usize = 512;
 /// Fixed event chunk size for deterministic parallel FlowSOM reduction.
@@ -547,10 +553,10 @@ pub fn run_flowsom_parallel(
             "meta_clusters ({meta_clusters}) must be within 2..={n_nodes}"
         )));
     }
-    if epochs == 0 {
-        return Err(HighDimError::InvalidParameter(
-            "epochs must be >= 1".to_string(),
-        ));
+    if epochs == 0 || epochs > MAX_FLOWSOM_EPOCHS {
+        return Err(HighDimError::InvalidParameter(format!(
+            "epochs ({epochs}) must be within 1..={MAX_FLOWSOM_EPOCHS}"
+        )));
     }
 
     // 1. Deterministic seeded initialization.
@@ -767,6 +773,15 @@ fn cmp_entry(a: &KnnEntry, b: &KnnEntry) -> Ordering {
     cmp_dist_id(a.dist_sq, a.id, b.dist_sq, b.id)
 }
 
+#[inline]
+fn clamp_finite_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        f32::MAX
+    } else {
+        (v as f32).clamp(-f32::MAX, f32::MAX)
+    }
+}
+
 /// Exact Rayon-parallel brute-force k-NN graph for `n_events <= EXACT_KNN_THRESHOLD`.
 fn build_knn_exact_parallel(
     features: &[f32],
@@ -796,7 +811,7 @@ fn build_knn_exact_parallel(
             let mut dist_row = Vec::with_capacity(k);
             for (d2, id) in candidates {
                 idx_row.push(id);
-                dist_row.push(d2.sqrt() as f32);
+                dist_row.push(clamp_finite_f32(d2.sqrt()));
             }
             (idx_row, dist_row)
         })
@@ -843,12 +858,20 @@ pub fn build_knn_nndescent_parallel(
     let start = Instant::now();
 
     validate_feature_matrix(features, n_events, n_dims)?;
-    if k == 0 {
-        return Err(HighDimError::InvalidParameter("k must be >= 1".to_string()));
+    if k == 0 || k > MAX_KNN_K {
+        return Err(HighDimError::InvalidParameter(format!(
+            "k ({k}) must be within 1..={MAX_KNN_K}"
+        )));
     }
     if n_events < 2 || k >= n_events {
         return Err(HighDimError::InvalidParameter(format!(
             "k ({k}) must be strictly less than n_events ({n_events})"
+        )));
+    }
+    let est_edges = n_events.saturating_mul(k.max(32));
+    if est_edges > MAX_KNN_WORK_EDGES {
+        return Err(HighDimError::InvalidParameter(format!(
+            "kNN graph working edge count ({est_edges}) exceeds safety cap ({MAX_KNN_WORK_EDGES})"
         )));
     }
 
@@ -1073,7 +1096,7 @@ pub fn build_knn_nndescent_parallel(
     for list in neighbors {
         for entry in list.into_iter().take(k) {
             indices.push(entry.id);
-            distances.push(entry.dist_sq.sqrt() as f32);
+            distances.push(clamp_finite_f32(entry.dist_sq.sqrt()));
         }
     }
 

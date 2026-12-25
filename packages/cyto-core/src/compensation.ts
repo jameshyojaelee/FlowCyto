@@ -2380,28 +2380,68 @@ export function unmixSpectral(
 
     const y = new Float64Array(D);
     const x = new Float64Array(F);
+    const Gred = new Float64Array(F * F);
+    const cred = new Float64Array(F);
+    const aug = new Float64Array(F * (F + 1));
+
     for (let e = 0; e < n; e++) {
-      for (let d = 0; d < D; d++) y[d] = detCols[d][e];
-      for (let f = 0; f < F; f++) {
-        let s = 0;
-        const off = f * D;
-        for (let d = 0; d < D; d++) s += P[off + d] * y[d];
-        x[f] = s;
-        unmixedCols[f][e] = s;
-      }
-      let sqErr = 0;
+      let finiteD = 0;
       for (let d = 0; d < D; d++) {
-        let pred = 0;
-        const mOff = d * F;
-        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
-        const diff = y[d] - pred;
-        sqErr += diff * diff;
+        const yd = detCols[d][e];
+        y[d] = yd;
+        if (Number.isFinite(yd)) finiteD++;
       }
-      const rms = Math.sqrt(sqErr) * invSqrtD;
-      rmsResiduals[e] = rms;
-      if (Number.isFinite(rms)) {
-        sumRms += rms;
-        validRmsCount++;
+
+      if (finiteD === D) {
+        for (let f = 0; f < F; f++) {
+          let s = 0;
+          const off = f * D;
+          for (let d = 0; d < D; d++) s += P[off + d] * y[d];
+          x[f] = s;
+          unmixedCols[f][e] = s;
+        }
+        let sqErr = 0;
+        for (let d = 0; d < D; d++) {
+          let pred = 0;
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
+          const diff = y[d] - pred;
+          sqErr += diff * diff;
+        }
+        const rms = Math.sqrt(sqErr) * invSqrtD;
+        rmsResiduals[e] = rms;
+        if (Number.isFinite(rms)) {
+          sumRms += rms;
+          validRmsCount++;
+        }
+      } else if (finiteD >= F) {
+        // P1-FC2-1: Drop non-finite detector rows and solve reduced OLS on finite detectors
+        Gred.fill(0);
+        cred.fill(0);
+        for (let d = 0; d < D; d++) {
+          const yd = y[d];
+          if (!Number.isFinite(yd)) continue;
+          const mOff = d * F;
+          for (let i = 0; i < F; i++) {
+            const mdi = Mflat[mOff + i];
+            cred[i] += mdi * yd;
+            const gRow = i * F;
+            for (let j = i; j < F; j++) {
+              Gred[gRow + j] += mdi * Mflat[mOff + j];
+            }
+          }
+        }
+        for (let i = 0; i < F; i++) {
+          for (let j = i + 1; j < F; j++) {
+            Gred[j * F + i] = Gred[i * F + j];
+          }
+        }
+        solveFlatSystemInPlace(Gred, cred, F, aug, x);
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
+        rmsResiduals[e] = Number.NaN;
+      } else {
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+        rmsResiduals[e] = Number.NaN;
       }
     }
   } else if (method === 'wls') {
@@ -2587,14 +2627,19 @@ export function unmixSpectral(
       for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
 
       let sqErr = 0;
+      let finiteD = 0;
       for (let d = 0; d < D; d++) {
+        if (Number.isFinite(y[d])) finiteD++;
         let pred = 0;
         const mOff = d * F;
         for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
         const diff = y[d] - pred;
         sqErr += diff * diff;
       }
-      const rms = Math.sqrt(sqErr) * invSqrtD;
+      const rms = finiteD === D ? Math.sqrt(sqErr * (1 / D)) : Number.NaN;
+      if (finiteD < F) {
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+      }
       rmsResiduals[e] = rms;
       if (Number.isFinite(rms)) {
         sumRms += rms;
@@ -2602,36 +2647,73 @@ export function unmixSpectral(
       }
     }
   } else {
-    // Fast preallocated Lawson-Hanson NNLS per event (zero allocations inside event loop)
+    // Fast preallocated Lawson-Hanson NNLS per event (zero allocations on finite fast path)
     const y = new Float64Array(D);
     const c = new Float64Array(F);
     const x = new Float64Array(F);
     const scratch = createNnlsScratch(F);
+    const Gred: Float64Array[] = Array.from({ length: F }, () => new Float64Array(F));
 
     for (let e = 0; e < n; e++) {
-      for (let d = 0; d < D; d++) y[d] = detCols[d][e];
-      c.fill(0);
+      let finiteD = 0;
       for (let d = 0; d < D; d++) {
-        const yd = y[d];
-        const mOff = d * F;
-        for (let f = 0; f < F; f++) c[f] += Mflat[mOff + f] * yd;
+        const yd = detCols[d][e];
+        y[d] = yd;
+        if (Number.isFinite(yd)) finiteD++;
       }
-      solveNnlsFromGram(G, c, x, scratch);
-      for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
 
-      let sqErr = 0;
-      for (let d = 0; d < D; d++) {
-        let pred = 0;
-        const mOff = d * F;
-        for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
-        const diff = y[d] - pred;
-        sqErr += diff * diff;
-      }
-      const rms = Math.sqrt(sqErr) * invSqrtD;
-      rmsResiduals[e] = rms;
-      if (Number.isFinite(rms)) {
-        sumRms += rms;
-        validRmsCount++;
+      if (finiteD === D) {
+        c.fill(0);
+        for (let d = 0; d < D; d++) {
+          const yd = y[d];
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) c[f] += Mflat[mOff + f] * yd;
+        }
+        solveNnlsFromGram(G, c, x, scratch);
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
+
+        let sqErr = 0;
+        for (let d = 0; d < D; d++) {
+          let pred = 0;
+          const mOff = d * F;
+          for (let f = 0; f < F; f++) pred += Mflat[mOff + f] * x[f];
+          const diff = y[d] - pred;
+          sqErr += diff * diff;
+        }
+        const rms = Math.sqrt(sqErr) * invSqrtD;
+        rmsResiduals[e] = rms;
+        if (Number.isFinite(rms)) {
+          sumRms += rms;
+          validRmsCount++;
+        }
+      } else if (finiteD >= F) {
+        // P1-FC2-1: Never silently collapse bright events to (0, 0) on a non-finite detector;
+        // solve reduced NNLS over the finite detectors.
+        for (let i = 0; i < F; i++) Gred[i].fill(0);
+        c.fill(0);
+        for (let d = 0; d < D; d++) {
+          const yd = y[d];
+          if (!Number.isFinite(yd)) continue;
+          const mOff = d * F;
+          for (let i = 0; i < F; i++) {
+            const mdi = Mflat[mOff + i];
+            c[i] += mdi * yd;
+            for (let j = i; j < F; j++) {
+              Gred[i][j] += mdi * Mflat[mOff + j];
+            }
+          }
+        }
+        for (let i = 0; i < F; i++) {
+          for (let j = i + 1; j < F; j++) {
+            Gred[j][i] = Gred[i][j];
+          }
+        }
+        solveNnlsFromGram(Gred, c, x, scratch);
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = x[f];
+        rmsResiduals[e] = Number.NaN;
+      } else {
+        for (let f = 0; f < F; f++) unmixedCols[f][e] = Number.NaN;
+        rmsResiduals[e] = Number.NaN;
       }
     }
   }

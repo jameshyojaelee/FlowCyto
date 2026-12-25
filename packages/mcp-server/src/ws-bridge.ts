@@ -316,8 +316,35 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     return this.clients.size;
   }
 
+  private extractNegotiatedSubprotocol(req: http.IncomingMessage): {
+    token?: string;
+    echoProtocol?: string;
+  } {
+    const raw = req.headers['sec-websocket-protocol'];
+    const joined = Array.isArray(raw) ? raw.join(',') : raw ?? '';
+    if (!joined) return {};
+    const parts = joined
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    let token: string | undefined;
+    let echoProtocol: string | undefined;
+    for (const p of parts) {
+      if (p === 'flowcyto-v1') {
+        echoProtocol = 'flowcyto-v1';
+      } else if (p.startsWith('flowcyto-token.')) {
+        token = p.slice('flowcyto-token.'.length);
+      }
+    }
+    return { token, echoProtocol };
+  }
+
   private isAuthorizedUpgrade(req: http.IncomingMessage): boolean {
     if (verifyBearerToken(req.headers.authorization, this.authToken)) {
+      return true;
+    }
+    const sub = this.extractNegotiatedSubprotocol(req);
+    if (sub.token && verifyTokenConstantTime(sub.token, this.authToken)) {
       return true;
     }
     try {
@@ -410,6 +437,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
         .createHash('sha1')
         .update(key + WS_MAGIC_GUID)
         .digest('base64');
+      const sub = this.extractNegotiatedSubprotocol(req);
 
       socket.write(
         [
@@ -417,6 +445,7 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
           'Upgrade: websocket',
           'Connection: Upgrade',
           `Sec-WebSocket-Accept: ${accept}`,
+          ...(sub.echoProtocol ? [`Sec-WebSocket-Protocol: ${sub.echoProtocol}`] : []),
           '\r\n',
         ].join('\r\n'),
       );

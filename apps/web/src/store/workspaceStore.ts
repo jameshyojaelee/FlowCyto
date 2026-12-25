@@ -1288,40 +1288,29 @@ export function useWorkspace() {
       t: number,
       disposed = false;
     let incoming = Promise.resolve();
-    async function resolveWsBridgeUrl(): Promise<string> {
+    async function resolveWsBridgeConnection(): Promise<{ url: string; protocols?: string[] }> {
       const base = 'ws://127.0.0.1:47831';
       try {
         if (typeof window !== 'undefined' && window.__TAURI__) {
           const st = await invoke<{ url?: string; token?: string }>('ws_bridge_status');
           const url = st?.url || base;
-          if (st?.token) {
-            return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(st.token)}`;
+          if (st?.token && /^[A-Za-z0-9_.-]+$/.test(st.token)) {
+            // P1-FC2-4: Authenticate via WebSocket subprotocol in memory; never leak token into URL query params or localStorage
+            return { url, protocols: ['flowcyto-v1', `flowcyto-token.${st.token}`] };
           }
-          return url;
-        }
-        if (typeof window !== 'undefined') {
-          const urlTok = new URLSearchParams(window.location.search).get('wsToken');
-          const storedTok = (() => {
-            try {
-              return window.localStorage.getItem('flowcyto:ws-token');
-            } catch {
-              return null;
-            }
-          })();
-          const tok = urlTok || storedTok;
-          if (tok) return `${base}?token=${encodeURIComponent(tok)}`;
+          return { url };
         }
       } catch {
         /* Fall back to base URL */
       }
-      return base;
+      return { url: base };
     }
     function connect() {
       void (async () => {
         try {
-          const wsUrl = await resolveWsBridgeUrl();
+          const conn = await resolveWsBridgeConnection();
           if (disposed) return;
-          ws = new WebSocket(wsUrl);
+          ws = conn.protocols ? new WebSocket(conn.url, conn.protocols) : new WebSocket(conn.url);
           ws.onopen = () => setConnected(true);
           ws.onmessage = (e) => {
             try {

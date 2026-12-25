@@ -3,7 +3,6 @@ import type { PopulationStats, SampleMetadataRow } from '@flowcyto/cyto-core';
 import {
   buildSigCurveHandoff,
   OSI_HANDOFF_PROTOCOL,
-  SIGCURVE_HANDOFF_PROTOCOL,
 } from '../src/store/sigcurveHandoff';
 import type { OsiHostContext } from '../src/store/desktop';
 
@@ -112,9 +111,9 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
     ],
   };
 
-  it('emits osi-handoff-v2 with full stats, provenance, and tags inferred_from_filename when unconfirmed', () => {
+  it('emits SigCurve-strict osi-handoff-v2 payload with design.v1, UUIDv4 handoffId, and inferred_from_filename when unconfirmed', () => {
     const payload = buildSigCurveHandoff({
-      handoffId: 'fc-test-1',
+      handoffId: '12345678-1234-4234-8234-1234567890ab',
       studyTitle: 'PBMC Study',
       metricChannel: 'FITC-A',
       groupTable,
@@ -124,28 +123,31 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
     });
 
     expect(payload.protocol).toBe(OSI_HANDOFF_PROTOCOL);
-    expect(payload.legacyProtocol).toBe(SIGCURVE_HANDOFF_PROTOCOL);
+    expect(payload.payloadContract).toBe('osi.table/1');
+    expect(Object.hasOwn(payload, 'legacyProtocol')).toBe(false);
+    expect(Object.hasOwn(payload, 'populationSnapshots')).toBe(false);
+    expect(payload.design.schemaVersion).toBe('design.v1');
     expect(payload.design.source).toBe('inferred_from_filename');
-    expect(payload.design.confirmedByUser).toBe(false);
+    expect(Object.hasOwn(payload.design, 'confirmedByUser')).toBe(false);
     expect(payload.design.samples).toHaveLength(2);
     expect(payload.design.samples[0].condition).toBe('Healthy');
+    expect(payload.design.samples[0].role).toBe('test');
     expect(payload.design.samples[1].condition).toBe('Stimulated');
-    expect(payload.populationSnapshots).toHaveLength(2);
-    expect(payload.populationSnapshots![0].populations[0].channels['FITC-A'].gMFI).toBe(4800);
-    expect(payload.populationSnapshots![0].populations[1].pctParent).toBeNull();
-    expect(payload.populationSnapshots![0].populations[1].estimable).toBe(false);
-    expect(payload.provenance.qcFilterApplied).toBe(true);
-    expect(payload.provenance.workspaceId).toBe('ws-123');
-    expect(Array.isArray(payload.visualAssets)).toBe(true);
+    expect(payload.sampleMetadata).toHaveLength(2);
+    expect(payload.sampleMetadata![0].qcPassed).toBe(true);
+    expect(payload.conditionAssignments?.every((ca) => !Object.hasOwn(ca, 'source'))).toBe(true);
+    expect(payload.provenance.runId).toBe('ws-123:qc-filtered');
+    expect(Object.hasOwn(payload.provenance, 'workspaceId')).toBe(false);
+    expect(Object.hasOwn(payload.provenance, 'qcFilterApplied')).toBe(false);
   });
 
-  it('tags design.source as user_confirmed when confirmed workspace sampleMetadata is provided', () => {
+  it('tags design.source as user_confirmed and unitVsCondition as crossed when paired donor sampleMetadata is provided', () => {
     const sampleMetadata: SampleMetadataRow[] = [
       { sampleId: 'Healthy_Donor1.fcs', sampleName: 'Healthy Donor 1', condition: 'Control', donor: 'D1', batch: 'B1' },
       { sampleId: 'Stimulated_Donor1.fcs', sampleName: 'Stimulated Donor 1', condition: 'Treated', donor: 'D1', batch: 'B1' },
     ];
     const payload = buildSigCurveHandoff({
-      handoffId: 'fc-test-2',
+      handoffId: '12345678-1234-4234-8234-1234567890ac',
       studyTitle: 'PBMC Study',
       metricChannel: 'FITC-A',
       groupTable,
@@ -155,8 +157,16 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
     });
 
     expect(payload.design.source).toBe('user_confirmed');
-    expect(payload.design.confirmedByUser).toBe(true);
+    expect(payload.design.experimentalUnit).toBe('donor');
+    expect(payload.design.unitVsCondition).toBe('crossed');
     expect(payload.design.samples[0]).toMatchObject({
+      condition: 'Control',
+      batch: 'B1',
+      unitId: 'D1',
+      role: 'test',
+    });
+    expect(Object.hasOwn(payload.design.samples[0], 'donor')).toBe(false);
+    expect(payload.sampleMetadata![0]).toMatchObject({
       condition: 'Control',
       donor: 'D1',
       batch: 'B1',

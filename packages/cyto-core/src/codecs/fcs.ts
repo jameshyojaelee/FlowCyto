@@ -308,6 +308,21 @@ export function parseFcsTextSegment(
  * When `datasetChannels` is supplied, 1-based numeric channel indices (FCS 3.0 §3.2.25,
  * e.g. Beckman Coulter Navios EX / Gallios `.lmd`) are resolved to actual `$PnN` channel names.
  */
+const STRICT_FINITE_FLOAT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const STRICT_UNSIGNED_INT_RE = /^\d+$/;
+
+function parseStrictUnsignedInt(raw: string | undefined, label: string): number {
+  const trimmed = (raw ?? '').trim();
+  if (!STRICT_UNSIGNED_INT_RE.test(trimmed)) {
+    throw new Error(`Invalid ${label}: "${raw}" (expected unsigned decimal integer)`);
+  }
+  const v = Number(trimmed);
+  if (!Number.isSafeInteger(v) || v < 0) {
+    throw new Error(`Out-of-range ${label}: "${raw}"`);
+  }
+  return v;
+}
+
 export function parseSpilloverKeyword(
   raw: string,
   sourceKeyword: SpilloverMatrixData['sourceKeyword'] = '$SPILLOVER',
@@ -318,9 +333,16 @@ export function parseSpilloverKeyword(
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   if (parts.length < 3) return undefined;
-  const n = Number.parseInt(parts[0], 10);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  if (parts.length < 1 + n + n * n) return undefined;
+  if (!STRICT_UNSIGNED_INT_RE.test(parts[0])) {
+    throw new Error(`Corrupt ${sourceKeyword} keyword: invalid dimension "${parts[0]}"`);
+  }
+  const n = Number(parts[0]);
+  if (!Number.isSafeInteger(n) || n <= 0) return undefined;
+  if (parts.length < 1 + n + n * n) {
+    throw new Error(
+      `Corrupt ${sourceKeyword} keyword: expected ${1 + n + n * n} comma-separated tokens for ${n}x${n} matrix, got ${parts.length}`,
+    );
+  }
 
   let channels = parts.slice(1, 1 + n);
   if (datasetChannels && datasetChannels.length > 0) {
@@ -342,8 +364,19 @@ export function parseSpilloverKeyword(
   for (let r = 0; r < n; r++) {
     const row: number[] = [];
     for (let c = 0; c < n; c++) {
-      const val = Number.parseFloat(parts[idx++]);
-      row.push(Number.isFinite(val) ? val : r === c ? 1 : 0);
+      const cellStr = parts[idx++];
+      if (!STRICT_FINITE_FLOAT_RE.test(cellStr)) {
+        throw new Error(
+          `Corrupt ${sourceKeyword} keyword: non-finite or unparseable entry "${cellStr}" at [${r}, ${c}]`,
+        );
+      }
+      const val = Number(cellStr);
+      if (!Number.isFinite(val)) {
+        throw new Error(
+          `Corrupt ${sourceKeyword} keyword: overflowed entry "${cellStr}" at [${r}, ${c}]`,
+        );
+      }
+      row.push(val);
     }
     matrix.push(row);
   }
@@ -585,17 +618,16 @@ function parseSingleFcsDataset(
     throw new Error(`Unsupported or invalid FCS version header: "${versionStr}"`);
   }
 
-  const readHeaderInt = (relStart: number, relEnd: number): number => {
+  const readHeaderInt = (relStart: number, relEnd: number, label: string): number => {
     const s = decodeAscii(bytes, baseOffset + relStart, baseOffset + relEnd).trim();
     if (!s) return 0;
-    const v = Number.parseInt(s, 10);
-    return Number.isFinite(v) ? v : 0;
+    return parseStrictUnsignedInt(s, `FCS HEADER ${label}`);
   };
 
-  const beginText = readHeaderInt(10, 18);
-  const endText = readHeaderInt(18, 26);
-  const headerBeginData = readHeaderInt(26, 34);
-  const headerEndData = readHeaderInt(34, 42);
+  const beginText = readHeaderInt(10, 18, 'beginText');
+  const endText = readHeaderInt(18, 26, 'endText');
+  const headerBeginData = readHeaderInt(26, 34, 'beginData');
+  const headerEndData = readHeaderInt(34, 42, 'endData');
 
   if (beginText < 58 || endText < beginText || baseOffset + endText >= bytes.length) {
     throw new Error(
@@ -624,8 +656,17 @@ function parseSingleFcsDataset(
   const getKw = (name: string): string | undefined => getKeywordCI(keywords, name, kwMap);
 
   // Merge Supplemental TEXT segment if present ($BEGINSTEXT / $ENDSTEXT)
-  const beginSText = Number.parseInt(getKw('$BEGINSTEXT') ?? '0', 10);
-  const endSText = Number.parseInt(getKw('$ENDSTEXT') ?? '0', 10);
+  const rawBeginSText = getKw('$BEGINSTEXT');
+  const rawEndSText = getKw('$ENDSTEXT');
+  const beginSText =
+    rawBeginSText !== undefined && rawBeginSText.trim().length > 0
+      ? parseStrictUnsignedInt(rawBeginSText, '$BEGINSTEXT')
+      : 0;
+  const endSText =
+    rawEndSText !== undefined && rawEndSText.trim().length > 0
+      ? parseStrictUnsignedInt(rawEndSText, '$ENDSTEXT')
+      : 0;
+  let stextParseWarning: string | undefined;
   if ((Number.isFinite(beginSText) && beginSText > 0) || (Number.isFinite(endSText) && endSText > 0)) {
     if (
       !Number.isSafeInteger(beginSText) ||
@@ -671,11 +712,9 @@ function parseSingleFcsDataset(
               kwUpperToKey.set(upper, sk);
               kwMap.set(upper, sv);
             }
-          } catch {
-            // Ignore non-standard/corrupt supplemental vendor payloads when primary TEXT is valid
-            if (startsWithPrimaryDelim) {
-              // If it started with primary delimiter and failed strictly, still skip cleanly
-            }
+          } catch (stextErr) {
+            stextParseWarning =
+              stextErr instanceof Error ? stextErr.message : String(stextErr);
           }
         }
       }
@@ -689,8 +728,14 @@ function parseSingleFcsDataset(
 
   const parRaw = getKw('$PAR');
   const totRaw = getKw('$TOT');
-  const par = parRaw !== undefined ? Number.parseInt(parRaw, 10) : Number.NaN;
-  const tot = totRaw !== undefined ? Number.parseInt(totRaw, 10) : Number.NaN;
+  const par =
+    parRaw !== undefined && STRICT_UNSIGNED_INT_RE.test(parRaw.trim())
+      ? Number(parRaw.trim())
+      : Number.NaN;
+  const tot =
+    totRaw !== undefined && STRICT_UNSIGNED_INT_RE.test(totRaw.trim())
+      ? Number(totRaw.trim())
+      : Number.NaN;
   if (!Number.isSafeInteger(par) || par <= 0) {
     throw new Error(`Invalid or missing $PAR keyword: "${parRaw}"`);
   }
@@ -700,6 +745,14 @@ function parseSingleFcsDataset(
   if (!Number.isSafeInteger(tot) || tot < 0) {
     throw new Error(`Invalid or missing $TOT keyword: "${totRaw}"`);
   }
+  const rawNextData = getKw('$NEXTDATA');
+  if (rawNextData !== undefined && rawNextData.trim().startsWith('-')) {
+    throw new Error(`Invalid negative $NEXTDATA keyword: "${rawNextData}"`);
+  }
+  const nextDataRel =
+    rawNextData !== undefined && rawNextData.trim().length > 0
+      ? parseStrictUnsignedInt(rawNextData, '$NEXTDATA')
+      : 0;
   if (!options.headerOnly && par * tot > MAX_FCS_VALUES) {
     throw new Error(
       `FCS dataset dimensions ($PAR=${par} x $TOT=${tot}) exceed maximum allowed value count (${MAX_FCS_VALUES})`,
@@ -809,65 +862,98 @@ function parseSingleFcsDataset(
   }
 
   let columns: Float32Array[];
+  let nonFiniteValueCount = 0;
+  let float64OverflowCount = 0;
 
   if (options.headerOnly) {
     columns = [];
   } else {
-    const kwBeginData = Number.parseInt(getKw('$BEGINDATA') ?? '0', 10);
-    const kwEndData = Number.parseInt(getKw('$ENDDATA') ?? '0', 10);
+    const rawKwBeginData = getKw('$BEGINDATA');
+    const rawKwEndData = getKw('$ENDDATA');
+    const kwBeginData =
+      rawKwBeginData !== undefined && rawKwBeginData.trim().length > 0
+        ? parseStrictUnsignedInt(rawKwBeginData, '$BEGINDATA')
+        : 0;
+    const kwEndData =
+      rawKwEndData !== undefined && rawKwEndData.trim().length > 0
+        ? parseStrictUnsignedInt(rawKwEndData, '$ENDDATA')
+        : 0;
 
-    const bytesPerEventI =
-      dataType === 'I' ? paramBitWidths.reduce((acc, b) => acc + b / 8, 0) : 0;
-    const requiredBinaryBytes =
-      tot === 0
-        ? 0
-        : dataType === 'F'
-          ? tot * par * 4
-          : dataType === 'D'
-            ? tot * par * 8
-            : dataType === 'I'
-              ? tot * bytesPerEventI
-              : 0;
+    const bytesPerEvent =
+      dataType === 'F'
+        ? par * 4
+        : dataType === 'D'
+          ? par * 8
+          : dataType === 'I'
+            ? paramBitWidths.reduce((acc, b) => acc + b / 8, 0)
+            : 0;
+    const requiredBinaryBytes = tot === 0 ? 0 : tot * bytesPerEvent;
+
+    const datasetUpperBound =
+      nextDataRel > 0 && baseOffset + nextDataRel <= bytes.length
+        ? baseOffset + nextDataRel
+        : bytes.length;
 
     const calcSpan = (b: number, e: number): number => {
-      if (!Number.isSafeInteger(b) || b < 58 || baseOffset + b >= bytes.length) return -1;
-      let absE = e > 0 ? baseOffset + e + 1 : bytes.length;
-      if (absE === bytes.length + 1) absE = bytes.length;
-      if (e > 0 && (e < b || absE > bytes.length)) return -1;
+      if (!Number.isSafeInteger(b) || b < 58 || baseOffset + b >= datasetUpperBound) return -1;
+      let absE = e > 0 ? baseOffset + e + 1 : datasetUpperBound;
+      if (absE === datasetUpperBound + 1) absE = datasetUpperBound;
+      if (e > 0 && (e < b || absE > datasetUpperBound)) return -1;
       return absE - (baseOffset + b);
     };
 
-    // Per FCS 3.1 §3.2.15, prefer HEADER DATA offsets unless HEADER uses 0/99999999 sentinels,
-    // overlaps TEXT (e.g. data_start_offset_discrepancy_example.fcs), is out-of-bounds, or is
-    // shorter than requiredBytes while TEXT $BEGINDATA/$ENDDATA fits cleanly (fixes 46B shift on
-    // Beckman Coulter CyAn & Millipore easyCyte while preserving >100MB & discrepancy recovery).
     const hdrIsSentinel =
       headerBeginData === 0 ||
       headerEndData === 0 ||
       headerBeginData === 99_999_999 ||
       headerEndData === 99_999_999;
+    const kwIsSentinel =
+      kwBeginData === 99_999_999 || kwEndData === 99_999_999;
     const hdrOverlapsText = headerBeginData > 0 && headerBeginData < endText;
     const hdrSpan = !hdrIsSentinel ? calcSpan(headerBeginData, headerEndData) : -1;
-    const kwSpan = kwBeginData > 0 ? calcSpan(kwBeginData, kwEndData) : -1;
+    const kwSpan = kwBeginData > 0 && !kwIsSentinel ? calcSpan(kwBeginData, kwEndData) : -1;
     const hdrInsufficient =
       hdrSpan < 0 || (requiredBinaryBytes > 0 && hdrSpan < requiredBinaryBytes);
     const kwValid =
       kwSpan >= 0 && (requiredBinaryBytes === 0 || kwSpan >= requiredBinaryBytes);
 
+    // P1-FC-1: Detect dual-view HEADER vs TEXT $BEGINDATA/$ENDDATA tampering when both are valid
+    // non-sentinel segments and neither is the documented Beckman Coulter CyAn +46B footer shift.
+    if (!hdrIsSentinel && !hdrOverlapsText && !hdrInsufficient && kwBeginData > 0 && !kwIsSentinel) {
+      const beginDiff = kwBeginData !== headerBeginData;
+      const endDiff =
+        kwEndData > 0 &&
+        headerEndData > 0 &&
+        Math.abs(kwEndData - headerEndData) > 1;
+      if (beginDiff || endDiff) {
+        const isBeckmanCyanPlus46Quirk =
+          headerBeginData === endText + 1 &&
+          hdrSpan === requiredBinaryBytes &&
+          kwBeginData === headerBeginData + 46;
+        if (!isBeckmanCyanPlus46Quirk) {
+          throw new Error(
+            `FCS_HEADER_CONFLICT: Conflicting FCS HEADER DATA offsets [${headerBeginData}, ${headerEndData}] vs TEXT $BEGINDATA/$ENDDATA [${kwBeginData}, ${kwEndData}]`,
+          );
+        }
+      }
+    }
+
     const preferKwDataOffsets =
       hdrIsSentinel || ((hdrOverlapsText || hdrInsufficient) && kwValid);
-    const beginData =
-      preferKwDataOffsets && kwBeginData > 0
+    const beginData = preferKwDataOffsets
+      ? kwBeginData > 0
         ? kwBeginData
-        : headerBeginData > 0
-          ? headerBeginData
-          : kwBeginData;
-    const endData =
-      preferKwDataOffsets && kwEndData > 0
+        : headerBeginData
+      : headerBeginData > 0
+        ? headerBeginData
+        : kwBeginData;
+    const endData = preferKwDataOffsets
+      ? kwEndData > 0
         ? kwEndData
-        : headerEndData > 0
-          ? headerEndData
-          : kwEndData;
+        : headerEndData
+      : headerEndData > 0
+        ? headerEndData
+        : kwEndData;
 
     // Validate DATA segment bounds and required byte count BEFORE allocating columnar Float32Array buffers
     let absBeginData = 0;
@@ -882,45 +968,45 @@ function parseSingleFcsDataset(
         throw new Error(`Invalid FCS DATA start offset ${beginData}: overlaps FCS header`);
       }
       absBeginData = baseOffset + beginData;
-      if (absBeginData >= bytes.length) {
-        throw new Error(`Invalid FCS DATA start offset ${absBeginData} (file length ${bytes.length})`);
+      if (absBeginData >= datasetUpperBound) {
+        throw new Error(
+          `Invalid FCS DATA start offset ${absBeginData} (dataset bound ${datasetUpperBound})`,
+        );
       }
       if (endData > 0) {
         if (endData < beginData) {
           throw new Error(`Invalid FCS DATA offsets [${beginData}, ${endData}]`);
         }
         absEndData = baseOffset + endData + 1;
-        // Tolerate cytometers that write exclusive $ENDDATA === fileLength (off-by-1)
-        if (absEndData === bytes.length + 1) {
-          absEndData = bytes.length;
+        // Tolerate cytometers that write exclusive $ENDDATA === datasetUpperBound (off-by-1)
+        if (absEndData === datasetUpperBound + 1) {
+          absEndData = datasetUpperBound;
         }
-        if (absEndData > bytes.length) {
+        if (absEndData > datasetUpperBound) {
           throw new Error(
-            `Truncated FCS DATA segment: end offset ${absEndData} exceeds file length ${bytes.length}`,
+            `Truncated FCS DATA segment: end offset ${absEndData} exceeds dataset bound ${datasetUpperBound}`,
           );
         }
       } else {
-        absEndData = bytes.length;
+        absEndData = datasetUpperBound;
       }
 
       availBytes = absEndData - absBeginData;
 
-      if (dataType === 'F') {
+      if (dataType === 'F' || dataType === 'D' || dataType === 'I') {
         if (availBytes < requiredBinaryBytes) {
           throw new Error(
-            `Truncated FCS DATA segment (type F): expected ${requiredBinaryBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
+            `Truncated FCS DATA segment (type ${dataType}): expected ${requiredBinaryBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
           );
         }
-      } else if (dataType === 'D') {
-        if (availBytes < requiredBinaryBytes) {
+        // P1-FC-1: Refuse downward $TOT tampering when explicit $ENDDATA/HEADER endData declares >= 1 extra whole event
+        if (
+          endData > 0 &&
+          bytesPerEvent > 0 &&
+          availBytes - requiredBinaryBytes >= bytesPerEvent
+        ) {
           throw new Error(
-            `Truncated FCS DATA segment (type D): expected ${requiredBinaryBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
-          );
-        }
-      } else if (dataType === 'I') {
-        if (availBytes < requiredBinaryBytes) {
-          throw new Error(
-            `Truncated FCS DATA segment (type I): expected ${requiredBinaryBytes} bytes for ${tot} events, got ${availBytes}`,
+            `FCS_DATA_SIZE_MISMATCH: Declared DATA segment [${beginData}, ${endData}] spans ${availBytes} bytes, exceeding $TOT=${tot} x ${bytesPerEvent} = ${requiredBinaryBytes} bytes by >= 1 event`,
           );
         }
       } else if (dataType === 'A') {
@@ -942,7 +1028,9 @@ function parseSingleFcsDataset(
         let off = 0;
         for (let e = 0; e < tot; e++) {
           for (let c = 0; c < par; c++) {
-            columns[c][e] = view.getFloat32(off, isLittleEndian);
+            const v = view.getFloat32(off, isLittleEndian);
+            if (!Number.isFinite(v)) nonFiniteValueCount++;
+            columns[c][e] = v;
             off += 4;
           }
         }
@@ -952,8 +1040,19 @@ function parseSingleFcsDataset(
         let off = 0;
         for (let e = 0; e < tot; e++) {
           for (let c = 0; c < par; c++) {
-            columns[c][e] = view.getFloat64(off, isLittleEndian);
+            const v64 = view.getFloat64(off, isLittleEndian);
             off += 8;
+            if (!Number.isFinite(v64)) {
+              nonFiniteValueCount++;
+              columns[c][e] = v64;
+            } else {
+              const v32 = Math.fround(v64);
+              if (!Number.isFinite(v32)) {
+                float64OverflowCount++;
+                nonFiniteValueCount++;
+              }
+              columns[c][e] = v32;
+            }
           }
         }
       } else if (dataType === 'I') {
@@ -1115,6 +1214,31 @@ function parseSingleFcsDataset(
 
   const modality = detectModality(keywords, channels);
 
+  if (stextParseWarning) {
+    Object.defineProperty(keywords, 'FLOWCYTO_STEXT_WARNING', {
+      value: stextParseWarning,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (nonFiniteValueCount > 0) {
+    Object.defineProperty(keywords, 'FLOWCYTO_NONFINITE_VALUES', {
+      value: String(nonFiniteValueCount),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (float64OverflowCount > 0) {
+    Object.defineProperty(keywords, 'FLOWCYTO_FLOAT64_OVERFLOW_VALUES', {
+      value: String(float64OverflowCount),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
   const dataset: FcsDataset = {
     version: versionStr,
     keywords,
@@ -1130,8 +1254,7 @@ function parseSingleFcsDataset(
     sampleName,
   };
 
-  const nextDataRel = Number.parseInt(getKw('$NEXTDATA') ?? '0', 10);
-  return { dataset, nextDataRel: Number.isSafeInteger(nextDataRel) ? nextDataRel : 0 };
+  return { dataset, nextDataRel };
 }
 
 function parseFcsInternal(

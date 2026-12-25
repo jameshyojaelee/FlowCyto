@@ -1039,6 +1039,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
       workspaceRoot: tmp,
       notionFetch: mockDbFetch,
       preloadStarterFixture: true,
+      privacyTier: 'open_local_default',
     });
     const prevTok = process.env.NOTION_TOKEN;
     process.env.NOTION_TOKEN = 'ntn_db_schema_test';

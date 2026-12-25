@@ -2492,8 +2492,8 @@ export async function runCli(argv: string[]): Promise<number> {
         const anyUnmix = !rawFlag && perSample.some((s) => s.unmixed);
         const bundle = exportOsiPopulationHandoffV2({
           samples: perSample.map((s) => ({
-            sampleId: s.key,
-            sampleName: s.sampleName,
+            sampleId: path.basename(s.key),
+            sampleName: path.basename(s.sampleName),
             dataset: s.dataset,
             rawDataset: s.rawDataset,
             rawSha256: s.rawSha256,
@@ -2502,7 +2502,11 @@ export async function runCli(argv: string[]): Promise<number> {
           })),
           gates: ws.gates,
           transforms: ws.transforms,
-          sampleMetadata: ws.sampleMetadata,
+          sampleMetadata: ws.sampleMetadata?.map((m) => ({
+            ...m,
+            sampleId: path.basename(m.sampleId),
+            sampleName: path.basename(m.sampleName),
+          })),
           studyTitle: ws.name,
           qcFilterApplied: excludeQc,
           compensation: anyComp ? activeCompMatrix : undefined,
@@ -2511,7 +2515,7 @@ export async function runCli(argv: string[]): Promise<number> {
         });
         const payload = {
           format: 'osi-handoff-v2',
-          outputFile: outPath ?? null,
+          outputFile: outPath ? path.basename(outPath) : null,
           envelope: bundle.envelope,
           envelopeCanonicalJson: bundle.envelopeCanonicalJson,
           envelopeSha256: bundle.envelopeSha256,

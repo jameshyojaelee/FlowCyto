@@ -35,7 +35,8 @@ export const OKABE_ITO_PALETTE = [
   '#000000',
 ] as const;
 
-const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const CSV_FORMULA_PREFIX_RE = /^[\s\u0000-\x1f]*[=+\-@]|^[\t\r]/;
+const CSV_PLAIN_SIGNED_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const XML_ILLEGAL_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
 
 function escapeXmlSafe(s: string): string {
@@ -44,13 +45,18 @@ function escapeXmlSafe(s: string): string {
 
 function formatCsvCell(v: string | number, sep: string): string {
   if (typeof v === 'number') {
-    return String(v);
+    return Number.isFinite(v) ? String(v) : '';
   }
   let s = String(v);
-  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+  if (CSV_FORMULA_PREFIX_RE.test(s) && !CSV_PLAIN_SIGNED_NUMBER_RE.test(s.trim())) {
     s = `'${s}`;
   }
-  if (s.includes(sep) || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+  if (
+    s.includes(sep) ||
+    s.includes('"') ||
+    s.includes('\n') ||
+    s.includes('\r')
+  ) {
     return `"${s.replaceAll('"', '""')}"`;
   }
   return s;
@@ -333,7 +339,8 @@ export function exportEventsCsv(
     if (mask && mask[e] === 0) continue;
     const row = new Array<string>(par);
     for (let c = 0; c < par; c++) {
-      row[c] = String(Number(dataset.columns[c][e].toPrecision(6)));
+      const v = dataset.columns[c][e];
+      row[c] = Number.isFinite(v) ? String(Number(v.toPrecision(6))) : '';
     }
     lines.push(row.join(','));
     written++;
@@ -1258,7 +1265,7 @@ function renderGateSvg(
     const labelY = clampLabelY(pyRaw(cy) - 4);
     if (!allFinite(labelX, labelY)) return { shape: '', label: '' };
     return {
-      shape: `<polygon points="${pts}" clip-path="url(#${clipId})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
+      shape: `<polygon points="${pts}" clip-path="url(#${escapeXmlSafe(clipId)})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
       label: renderPillLabel(labelX, labelY, gate.name, pctStr, 'middle'),
     };
   }
@@ -1283,7 +1290,7 @@ function renderGateSvg(
     const desiredY = ry <= padT + 16 ? ry + 14 : ry - 4;
     const labelY = clampLabelY(desiredY);
     return {
-      shape: `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" clip-path="url(#${clipId})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
+      shape: `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
       label: renderPillLabel(labelX, labelY, gate.name, pctStr, 'middle'),
     };
   }
@@ -1316,7 +1323,7 @@ function renderGateSvg(
     const labelY = clampLabelY(rawTopY - 4);
     if (!allFinite(cx, labelY)) return { shape: '', label: '' };
     return {
-      shape: `<polygon points="${pts}" clip-path="url(#${clipId})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
+      shape: `<polygon points="${pts}" clip-path="url(#${escapeXmlSafe(clipId)})" fill="${safeStroke}" fill-opacity="${fillOpacity}" stroke="${safeStroke}" stroke-width="${strokeWidth}"${strokeOpacityAttr}/>`,
       label: renderPillLabel(cx, labelY, gate.name, pctStr, 'middle'),
     };
   }
@@ -1337,15 +1344,15 @@ function renderGateSvg(
       const qy = top ? py(1) : cy;
       const qh = top ? cy - py(1) : py(0) - cy;
       shapeParts.push(
-        `<rect x="${qx.toFixed(1)}" y="${qy.toFixed(1)}" width="${Math.max(0, qw).toFixed(1)}" height="${Math.max(0, qh).toFixed(1)}" clip-path="url(#${clipId})" fill="${safeStroke}" fill-opacity="0.08" stroke="none"/>`,
+        `<rect x="${qx.toFixed(1)}" y="${qy.toFixed(1)}" width="${Math.max(0, qw).toFixed(1)}" height="${Math.max(0, qh).toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" fill="${safeStroke}" fill-opacity="0.08" stroke="none"/>`,
       );
     }
     const crossKey = `${cx.toFixed(1)}|${cy.toFixed(1)}`;
     if (!drawnCrosshairs.has(crossKey)) {
       drawnCrosshairs.add(crossKey);
       shapeParts.push(
-        `<line x1="${px(0).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${px(1).toFixed(1)}" y2="${cy.toFixed(1)}" clip-path="url(#${clipId})" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`,
-        `<line x1="${cx.toFixed(1)}" y1="${py(0).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${py(1).toFixed(1)}" clip-path="url(#${clipId})" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`,
+        `<line x1="${px(0).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${px(1).toFixed(1)}" y2="${cy.toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`,
+        `<line x1="${cx.toFixed(1)}" y1="${py(0).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${py(1).toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" stroke="${safeStroke}" stroke-width="1.2" stroke-dasharray="4 3"/>`,
       );
     }
     const region = gate.region ?? 'Q2';
@@ -1370,9 +1377,9 @@ function renderGateSvg(
     const labelX = clampLabelX((x1 + x2) / 2, halfW);
     const labelY = clampLabelY(midY - 10);
     return {
-      shape: `<line x1="${x1.toFixed(1)}" y1="${midY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${midY.toFixed(1)}" clip-path="url(#${clipId})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>
-      <line x1="${x1.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" clip-path="url(#${clipId})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>
-      <line x1="${x2.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" clip-path="url(#${clipId})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>`,
+      shape: `<line x1="${x1.toFixed(1)}" y1="${midY.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${midY.toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>
+      <line x1="${x1.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>
+      <line x1="${x2.toFixed(1)}" y1="${(midY - 8).toFixed(1)}" x2="${x2.toFixed(1)}" y2="${(midY + 8).toFixed(1)}" clip-path="url(#${escapeXmlSafe(clipId)})" stroke="${safeStroke}" stroke-width="2"${strokeOpacityAttr}/>`,
       label: renderPillLabel(labelX, labelY, gate.name, pctStr, 'middle'),
     };
   }
@@ -1395,7 +1402,7 @@ function buildPlotSvgParts(dataset: FcsDataset, options: PlotExportOptions): Bui
   const theme = options.theme ?? 'light';
   const colormap: ColormapName = options.colormap ?? 'viridis';
   const plotType = options.plotType ?? (options.yChannel ? 'density' : 'histogram');
-  const clipId = options.clipId ?? 'plot-clip';
+  const clipId = (options.clipId ?? 'plot-clip').replace(/[^A-Za-z0-9_.:-]/g, '_') || 'plot-clip';
   const axisLabelMode = options.axisLabelMode ?? 'both';
   const hasComparator = Boolean(options.comparator);
 

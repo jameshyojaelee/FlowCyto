@@ -454,21 +454,26 @@ const SampleMetadataInputSchema = z
   .strict();
 
 export const TOOL_SCHEMAS = {
-  inspect: z.object({
-    sampleId: z.string().optional(),
-    includeKeywords: z.boolean().optional(),
-    asciiPlot: z
-      .object({ xChannel: z.string(), yChannel: z.string().optional() })
-      .optional(),
-  }),
-  qc: z.object({
-    sampleId: z.string().optional(),
-    minGoodFraction: z.number().min(0).max(1).optional(),
-    flowRateZThreshold: z.number().positive().optional(),
-    signalDriftZThreshold: z.number().positive().optional(),
-    numBins: z.number().int().min(5).max(200).optional(),
-    checkMargins: z.boolean().optional(),
-  }),
+  inspect: z
+    .object({
+      sampleId: z.string().optional(),
+      includeKeywords: z.boolean().optional(),
+      asciiPlot: z
+        .object({ xChannel: z.string(), yChannel: z.string().optional() })
+        .strict()
+        .optional(),
+    })
+    .strict(),
+  qc: z
+    .object({
+      sampleId: z.string().optional(),
+      minGoodFraction: z.number().min(0).max(1).optional(),
+      flowRateZThreshold: z.number().positive().optional(),
+      signalDriftZThreshold: z.number().positive().optional(),
+      numBins: z.number().int().min(5).max(200).optional(),
+      checkMargins: z.boolean().optional(),
+    })
+    .strict(),
   compensate: z
     .object({
       sampleId: z.string().optional(),
@@ -478,32 +483,40 @@ export const TOOL_SCHEMAS = {
       outputSampleId: z.string().optional(),
     })
     .strict(),
-  unmix: z.object({
-    sampleId: z.string().optional(),
-    unstainedId: z.string().optional(),
-    singleStainMap: z.record(z.string(), z.string()),
-    detectors: z.array(z.string()).optional(),
-    method: z.enum(['ols', 'wls', 'nnls']).optional(),
-    includeAutofluorescence: z.boolean().optional(),
-    outputSampleId: z.string().optional(),
-  }),
-  gate: z.object({
-    sampleId: z.string().optional(),
-    action: z.enum(['add', 'update', 'remove', 'evaluate', 'check_fmo']),
-    gate: GateNodeSchema.optional(),
-    gateId: z.string().optional(),
-    fmoSampleId: z.string().optional(),
-    maxFmoLeakagePct: z.number().positive().optional(),
-  }),
-  propose_gates: z.object({
-    sampleId: z.string().optional(),
-    applyToWorkspace: z.boolean().optional(),
-  }),
-  apply_template: z.object({
-    sampleId: z.string().optional(),
-    templateId: z.string().min(1),
-    applyToWorkspace: z.boolean().optional(),
-  }),
+  unmix: z
+    .object({
+      sampleId: z.string().optional(),
+      unstainedId: z.string().optional(),
+      singleStainMap: z.record(z.string(), z.string()),
+      detectors: z.array(z.string()).optional(),
+      method: z.enum(['ols', 'wls', 'nnls']).optional(),
+      includeAutofluorescence: z.boolean().optional(),
+      outputSampleId: z.string().optional(),
+    })
+    .strict(),
+  gate: z
+    .object({
+      sampleId: z.string().optional(),
+      action: z.enum(['add', 'update', 'remove', 'evaluate', 'check_fmo']),
+      gate: GateNodeSchema.optional(),
+      gateId: z.string().optional(),
+      fmoSampleId: z.string().optional(),
+      maxFmoLeakagePct: z.number().positive().optional(),
+    })
+    .strict(),
+  propose_gates: z
+    .object({
+      sampleId: z.string().optional(),
+      applyToWorkspace: z.boolean().optional(),
+    })
+    .strict(),
+  apply_template: z
+    .object({
+      sampleId: z.string().optional(),
+      templateId: z.string().min(1),
+      applyToWorkspace: z.boolean().optional(),
+    })
+    .strict(),
   stats: z
     .object({
       sampleId: z.string().optional(),
@@ -519,55 +532,67 @@ export const TOOL_SCHEMAS = {
       excludeQc: z.boolean().optional(),
     })
     .strict(),
-  dimred: z.object({
-    sampleId: z.string().optional(),
-    method: z.enum(['pca', 'umap', 'flowsom', 'leiden']),
-    channels: z.array(z.string()).optional(),
-    maxEvents: z.number().int().min(20).max(20000).optional(),
-    gateId: z.string().optional(),
-    seed: z.number().int().optional(),
-    metaClusters: z.number().int().min(2).max(50).optional(),
-  }),
-  cell_cycle: z.object({
-    sampleId: z.string().optional(),
-    dnaChannel: z.string().optional(),
-    gateId: z.string().optional(),
-  }),
-  proliferation: z.object({
-    sampleId: z.string().optional(),
-    dyeChannel: z.string().optional(),
-    maxGenerations: z.number().int().min(2).max(12).optional(),
-    undividedPeak: z.number().positive().optional(),
-    gateId: z.string().optional(),
-  }),
-  bead_assay: z.object({
-    sampleId: z.string().optional(),
-    apcChannel: z.string().optional(),
-    peChannel: z.string().optional(),
-    analyteCount: z.number().int().min(2).max(30).optional(),
-    analyteNames: z.array(z.string()).optional(),
-  }),
-  plot: z.object({
-    sampleId: z.string().optional(),
-    xChannel: z.string().min(1),
-    yChannel: z.string().optional(),
-    format: z.enum(['svg', 'pdf', 'ascii']).optional(),
-    plotType: z.enum(['density', 'contour', 'histogram']).optional(),
-    theme: z.enum(['light', 'dark']).optional(),
-    colormap: z.enum(['viridis', 'turbo', 'plasma', 'magma', 'jet']).optional(),
-    xTransform: TransformSpecSchema.optional(),
-    yTransform: TransformSpecSchema.optional(),
-    gateId: z.string().optional(),
-    excludeQc: z.boolean().optional(),
-  }),
-  convert: z.object({
-    sampleId: z.string().optional(),
-    to: z.enum(['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs']),
-    gateId: z.string().optional(),
-    excludeQc: z.boolean().optional(),
-    raw: z.boolean().optional(),
-    maxEvents: z.number().int().positive().optional(),
-  }),
+  dimred: z
+    .object({
+      sampleId: z.string().optional(),
+      method: z.enum(['pca', 'umap', 'flowsom', 'leiden']),
+      channels: z.array(z.string()).optional(),
+      maxEvents: z.number().int().min(20).max(20000).optional(),
+      gateId: z.string().optional(),
+      seed: z.number().int().optional(),
+      metaClusters: z.number().int().min(2).max(50).optional(),
+    })
+    .strict(),
+  cell_cycle: z
+    .object({
+      sampleId: z.string().optional(),
+      dnaChannel: z.string().optional(),
+      gateId: z.string().optional(),
+    })
+    .strict(),
+  proliferation: z
+    .object({
+      sampleId: z.string().optional(),
+      dyeChannel: z.string().optional(),
+      maxGenerations: z.number().int().min(2).max(12).optional(),
+      undividedPeak: z.number().positive().optional(),
+      gateId: z.string().optional(),
+    })
+    .strict(),
+  bead_assay: z
+    .object({
+      sampleId: z.string().optional(),
+      apcChannel: z.string().optional(),
+      peChannel: z.string().optional(),
+      analyteCount: z.number().int().min(2).max(30).optional(),
+      analyteNames: z.array(z.string()).optional(),
+    })
+    .strict(),
+  plot: z
+    .object({
+      sampleId: z.string().optional(),
+      xChannel: z.string().min(1),
+      yChannel: z.string().optional(),
+      format: z.enum(['svg', 'pdf', 'ascii']).optional(),
+      plotType: z.enum(['density', 'contour', 'histogram']).optional(),
+      theme: z.enum(['light', 'dark']).optional(),
+      colormap: z.enum(['viridis', 'turbo', 'plasma', 'magma', 'jet']).optional(),
+      xTransform: TransformSpecSchema.optional(),
+      yTransform: TransformSpecSchema.optional(),
+      gateId: z.string().optional(),
+      excludeQc: z.boolean().optional(),
+    })
+    .strict(),
+  convert: z
+    .object({
+      sampleId: z.string().optional(),
+      to: z.enum(['fcs31', 'csv', 'anndata', 'r-script', 'wsp', 'gatingml', 'acs']),
+      gateId: z.string().optional(),
+      excludeQc: z.boolean().optional(),
+      raw: z.boolean().optional(),
+      maxEvents: z.number().int().positive().optional(),
+    })
+    .strict(),
   migrate: z
     .object({
       sourceType: z
@@ -581,6 +606,7 @@ export const TOOL_SCHEMAS = {
       contentBase64: z.string().optional(),
       applyToWorkspace: z.boolean().optional(),
     })
+    .strict()
     .refine(
       (v) =>
         Boolean(
@@ -590,50 +616,69 @@ export const TOOL_SCHEMAS = {
         ),
       { message: 'migrate requires content, contentBytes, or contentBase64' },
     ),
-  diff: z.object({
-    kind: z.enum(['fcs', 'workspace']),
-    leftId: z.string().min(1),
-    rightId: z.string().min(1),
-    leftWorkspace: z.unknown().optional(),
-    rightWorkspace: z.unknown().optional(),
-  }),
-  analyze_study: z.object({
-    sampleIds: z.array(z.string()).optional(),
-    templateId: z.string().optional(),
-    minGoodFraction: z.number().min(0).max(1).optional(),
-    applyToWorkspace: z.boolean().optional(),
-    runComparison: z.boolean().optional(),
-    channels: z.array(z.string()).optional(),
-  }),
-  compare_samples: z.object({
-    baselineIds: z.array(z.string()).min(1),
-    treatmentIds: z.array(z.string()).min(1),
-    channels: z.array(z.string()).optional(),
-    minAbsDeltaPct: z.number().min(0).optional(),
-  }),
-  diagnose_panel: z.object({
-    sampleId: z.string().optional(),
-    fmoChannels: z.array(z.string()).optional(),
-    marginWarnFraction: z.number().min(0).max(1).optional(),
-    ssmWarnThreshold: z.number().positive().optional(),
-  }),
-  notion_export: z.object({
-    sampleId: z.string().optional(),
-    title: z.string().optional(),
-    format: z.enum(['markdown', 'notion_json', 'both']).optional(),
-    parentPageId: z.string().optional(),
-    databaseId: z.string().optional(),
-    embedUrl: z.string().optional(),
-    includeDiagnostics: z.boolean().optional(),
-    includeComparison: z.boolean().optional(),
-    channels: z.array(z.string()).optional(),
-    notes: z.string().optional(),
-  }),
-  verify_reproducibility: z.object({
-    sampleId: z.string().optional(),
-    repeats: z.number().int().min(2).max(10).optional(),
-    excludeQc: z.boolean().optional(),
-  }),
+  diff: z
+    .object({
+      kind: z.enum(['fcs', 'workspace']),
+      leftId: z.string().min(1),
+      rightId: z.string().min(1),
+      leftWorkspace: z.unknown().optional(),
+      rightWorkspace: z.unknown().optional(),
+    })
+    .strict(),
+  analyze_study: z
+    .object({
+      sampleIds: z.array(z.string()).optional(),
+      templateId: z.string().optional(),
+      minGoodFraction: z.number().min(0).max(1).optional(),
+      applyToWorkspace: z.boolean().optional(),
+      runComparison: z.boolean().optional(),
+      channels: z.array(z.string()).optional(),
+      baselineIds: z.array(z.string().min(1)).optional(),
+      treatmentIds: z.array(z.string().min(1)).optional(),
+      baselinePattern: z.string().optional(),
+      treatmentPattern: z.string().optional(),
+      excludeQc: z.boolean().optional(),
+    })
+    .strict(),
+  compare_samples: z
+    .object({
+      baselineIds: z.array(z.string()).min(1),
+      treatmentIds: z.array(z.string()).min(1),
+      channels: z.array(z.string()).optional(),
+      minAbsDeltaPct: z.number().min(0).optional(),
+    })
+    .strict(),
+  diagnose_panel: z
+    .object({
+      sampleId: z.string().optional(),
+      fmoChannels: z.array(z.string()).optional(),
+      marginWarnFraction: z.number().min(0).max(1).optional(),
+      ssmWarnThreshold: z.number().positive().optional(),
+    })
+    .strict(),
+  notion_export: z
+    .object({
+      sampleId: z.string().optional(),
+      title: z.string().optional(),
+      format: z.enum(['markdown', 'notion_json', 'both']).optional(),
+      parentPageId: z.string().optional(),
+      databaseId: z.string().optional(),
+      embedUrl: z.string().optional(),
+      includeDiagnostics: z.boolean().optional(),
+      includeComparison: z.boolean().optional(),
+      baselineIds: z.array(z.string().min(1)).optional(),
+      treatmentIds: z.array(z.string().min(1)).optional(),
+      channels: z.array(z.string()).optional(),
+      notes: z.string().optional(),
+    })
+    .strict(),
+  verify_reproducibility: z
+    .object({
+      sampleId: z.string().optional(),
+      repeats: z.number().int().min(2).max(10).optional(),
+      excludeQc: z.boolean().optional(),
+    })
+    .strict(),
   cohort_highdim: z
     .object({
       sampleIds: z.array(z.string().min(1)).min(1).optional(),
@@ -691,6 +736,7 @@ export const TOOL_SCHEMAS = {
       nonParametric: z.boolean().optional(),
       postHoc: z.enum(['tukey', 'dunnett']).optional(),
       alpha: z.number().gt(0).lt(1).optional(),
+      aggregateByDonor: z.boolean().optional(),
       designSource: z.enum(['user_confirmed', 'inferred_from_filename']).optional(),
     })
     .strict(),
@@ -1713,21 +1759,77 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       const allKeys = Array.from(ctx.datasets.keys());
       let comparison: NotionReportInput['comparison'];
       if (input.includeComparison !== false && allKeys.length >= 2 && gates.length > 0) {
-        const bio = allKeys
-          .map((id) => ({ id, dataset: ctx.datasets.get(id)! }))
-          .filter((x) => !/(unstained|comp_|spectral_ref_|^fmo)/i.test(x.dataset.sampleName));
-        if (bio.length >= 2) {
-          const mid = Math.ceil(bio.length / 2);
+        let baseArm: Array<{ id: string; dataset: FcsDataset }> = [];
+        let treatArm: Array<{ id: string; dataset: FcsDataset }> = [];
+
+        if (input.baselineIds?.length && input.treatmentIds?.length) {
+          baseArm = (input.baselineIds as string[])
+            .filter((id: string) => ctx.datasets.has(id))
+            .map((id: string) => ({ id, dataset: ctx.datasets.get(id)! }));
+          treatArm = (input.treatmentIds as string[])
+            .filter((id: string) => ctx.datasets.has(id))
+            .map((id: string) => ({ id, dataset: ctx.datasets.get(id)! }));
+        } else {
+          // Check explicit workspace groups (exactly 2 non-empty groups) or unambiguous semantic labels; NEVER split 50/50 (P0-FC-3)
+          const bio = allKeys
+            .map((id) => ({ id, dataset: ctx.datasets.get(id)! }))
+            .filter((x) => !/(unstained|comp_|spectral_ref_|^fmo)/i.test(x.dataset.sampleName));
+
+          if (ctx.workspace.groups && ctx.workspace.groups.length >= 2) {
+            const sampleGroupMap = new Map(
+              ctx.workspace.samples
+                .filter((ws) => ws.groupId)
+                .map((ws) => [ws.id, ws.groupId]),
+            );
+            const buckets = new Map<string, Array<{ id: string; dataset: FcsDataset }>>();
+            for (const item of bio) {
+              const gid = sampleGroupMap.get(item.id);
+              if (gid) {
+                const list = buckets.get(gid) ?? [];
+                list.push(item);
+                buckets.set(gid, list);
+              }
+            }
+            const nonEmpty = [...buckets.values()].filter((g) => g.length > 0);
+            if (nonEmpty.length === 2) {
+              baseArm = nonEmpty[0];
+              treatArm = nonEmpty[1];
+            }
+          }
+
+          if (baseArm.length === 0 || treatArm.length === 0) {
+            const baseRe =
+              /(?:^|[^a-z])(healthy|control|ctrl|baseline|unstim|unstimulated|vehicle|dmso|wt|wildtype|mock|naive)(?:$|[^a-z])/i;
+            const treatRe =
+              /(?:^|[^a-z])(stim|stimulated|treated|treatment|drug|disease|patient|ko|knockout|activated|perturbed)(?:$|[^a-z])/i;
+            const matchedBase = bio.filter(
+              (x) =>
+                (baseRe.test(x.id) || baseRe.test(x.dataset.sampleName)) &&
+                !(treatRe.test(x.id) || treatRe.test(x.dataset.sampleName)),
+            );
+            const matchedTreat = bio.filter(
+              (x) =>
+                (treatRe.test(x.id) || treatRe.test(x.dataset.sampleName)) &&
+                !(baseRe.test(x.id) || baseRe.test(x.dataset.sampleName)),
+            );
+            if (matchedBase.length > 0 && matchedTreat.length > 0) {
+              baseArm = matchedBase;
+              treatArm = matchedTreat;
+            }
+          }
+        }
+
+        if (baseArm.length > 0 && treatArm.length > 0) {
           const cmp = compareSamples({
-            baseline: bio.slice(0, mid),
-            treatment: bio.slice(mid),
+            baseline: baseArm,
+            treatment: treatArm,
             gates,
             transforms: ctx.workspace.transforms,
             channels: input.channels,
           });
           comparison = {
-            baselineNames: bio.slice(0, mid).map((b) => b.dataset.sampleName),
-            treatmentNames: bio.slice(mid).map((t) => t.dataset.sampleName),
+            baselineNames: baseArm.map((b) => b.dataset.sampleName),
+            treatmentNames: treatArm.map((t) => t.dataset.sampleName),
             topShifts: cmp.topShifts.slice(0, 10),
             findings: cmp.findings,
           };

@@ -38,39 +38,37 @@ pub struct WsBridgeStatus {
 }
 
 /// Generate a 256-bit (64-hex-char) per-launch random secret token for authenticating
-/// local WebSocket clients against `:47831`.
+/// local WebSocket clients against `:47831` strictly from the OS CSPRNG (P1-FC2-4).
 pub fn generate_ws_token() -> String {
     let mut buf = [0u8; 32];
-    let mut filled = false;
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                filled = true;
-            }
-        }
-    }
-    if !filled {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        for chunk in buf.chunks_exact_mut(8) {
-            let mut h = RandomState::new().build_hasher();
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            h.write_u128(nanos);
-            h.write_u32(std::process::id());
-            chunk.copy_from_slice(&h.finish().to_le_bytes());
-        }
-    }
+    fill_os_csprng(&mut buf);
     let mut out = String::with_capacity(64);
     for b in buf {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+fn fill_os_csprng(buf: &mut [u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("OS CSPRNG /dev/urandom must be available for WS bridge token generation");
+        f.read_exact(buf)
+            .expect("failed reading 32 random bytes from /dev/urandom");
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            // RtlGenRandom exported by advapi32 (linked by std on Windows).
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        let len = u32::try_from(buf.len()).expect("CSPRNG buffer length fits in u32");
+        // SAFETY: `buf` points to `len` valid writable bytes.
+        let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), len) };
+        assert!(ok != 0, "Windows OS CSPRNG (RtlGenRandom) failed");
+    }
 }
 
 /// Constant-time byte comparison to prevent timing side-channels on bearer/query token checks.
@@ -97,6 +95,26 @@ fn extract_query_token(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Optio
     None
 }
 
+fn extract_subprotocol_auth(req: &Request) -> (Option<&str>, bool) {
+    let mut token: Option<&str> = None;
+    let mut has_v1 = false;
+    for hdr in req.headers().get_all("sec-websocket-protocol") {
+        if let Ok(raw) = hdr.to_str() {
+            for part in raw.split(',') {
+                let item = part.trim();
+                if item == "flowcyto-v1" {
+                    has_v1 = true;
+                } else if let Some(rest) = item.strip_prefix("flowcyto-token.") {
+                    if !rest.is_empty() && token.is_none() {
+                        token = Some(rest);
+                    }
+                }
+            }
+        }
+    }
+    (token, has_v1)
+}
+
 fn is_authorized_ws_request(req: &Request, expected_token: &str) -> bool {
     if expected_token.is_empty() {
         return false;
@@ -110,6 +128,12 @@ fn is_authorized_ws_request(req: &Request, expected_token: &str) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    let (sub_tok, _) = extract_subprotocol_auth(req);
+    if let Some(candidate) = sub_tok {
+        if constant_time_eq(candidate.as_bytes(), expected_token.as_bytes()) {
+            return true;
         }
     }
     if let Some(q_tok) = extract_query_token(req.uri()) {
@@ -430,7 +454,7 @@ async fn handle_connection(
 
     let handshake_fut = accept_hdr_async_with_config(
         stream,
-        move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        move |req: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
             // 1. Validate Host header (exactly one loopback host matching expected_port).
             let mut host_iter = req.headers().get_all("host").iter();
             let first_host = host_iter.next();
@@ -495,13 +519,21 @@ async fn handle_connection(
                 return Err(resp);
             }
 
-            // 3. Validate mandatory per-launch Bearer or ?token= shared secret (P0-FC-3).
+            // 3. Validate mandatory per-launch Bearer, Sec-WebSocket-Protocol, or ?token= shared secret.
             if !is_authorized_ws_request(req, expected_token.as_str()) {
                 let resp = Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
                     .body(Some("Unauthorized: missing or invalid WS bridge token".to_string()))
                     .unwrap();
                 return Err(resp);
+            }
+
+            let (_, has_v1) = extract_subprotocol_auth(req);
+            if has_v1 {
+                response.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("flowcyto-v1"),
+                );
             }
 
             Ok(response)
@@ -932,5 +964,52 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), c3.next()).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(bridge.status().connected_clients, 0);
+    }
+
+    #[tokio::test]
+    async fn loop7_subprotocol_token_handshake_succeeds_without_url_query_leakage() {
+        let t1 = generate_ws_token();
+        let t2 = generate_ws_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+
+        let mut bridge = WsBridgeHandle::start(0).await.unwrap();
+        let url = bridge.status().url;
+        let tok = bridge.token().to_string();
+
+        // Wrong subprotocol token must be rejected with 401
+        let mut bad_req = url.as_str().into_client_request().unwrap();
+        bad_req.headers_mut().insert(
+            "Origin",
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        bad_req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("flowcyto-v1, flowcyto-token.wrong"),
+        );
+        assert!(connect_async(bad_req).await.is_err());
+
+        // Valid subprotocol token (no ?token= in URL, no Authorization header) connects and echoes ONLY flowcyto-v1
+        let mut ok_req = url.as_str().into_client_request().unwrap();
+        ok_req.headers_mut().insert(
+            "Origin",
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        ok_req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_str(&format!("flowcyto-v1, flowcyto-token.{tok}")).unwrap(),
+        );
+        let (mut ws, resp) = connect_async(ok_req).await.unwrap();
+        let echoed = resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(echoed, "flowcyto-v1");
+        assert!(!echoed.contains(&tok));
+
+        let _ = ws.close(None).await;
+        bridge.shutdown();
     }
 }

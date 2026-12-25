@@ -7,6 +7,70 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0o200000 | 0o4000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    ))
+))]
+pub(crate) const UNIX_O_NOFOLLOW_NONBLOCK: i32 = 0;
+
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<File, VaultError> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(VaultError::OutsideVault(format!(
+            "refusing to open symlink: {}",
+            path.display()
+        )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+pub(crate) fn create_dir_all_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FCS_PAR: usize = 4096;
@@ -92,7 +156,7 @@ impl FcsStreamReader {
     /// metadata, header/TEXT/STEXT bounds, `$MODE=L`, `$DATATYPE=F`, `$PnB=32`, `$BYTEORD`, and
     /// strict non-zero `$BEGINDATA` resolution.
     pub(crate) fn open_file(path: &Path) -> Result<Self, VaultError> {
-        let file = File::open(path)?;
+        let file = open_regular_file_nofollow(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(VaultError::InvalidPath(format!(
@@ -185,10 +249,14 @@ impl FcsStreamReader {
             )));
         }
 
-        let par: usize = keywords
+        let par_raw = keywords
             .get("$PAR")
             .ok_or_else(|| VaultError::FcsFormat("missing $PAR keyword".to_string()))?
-            .trim()
+            .trim();
+        if par_raw.is_empty() || !par_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(VaultError::FcsFormat(format!("invalid $PAR: '{par_raw}'")));
+        }
+        let par: usize = par_raw
             .parse()
             .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
         if par == 0 || par > MAX_FCS_PAR {
@@ -197,10 +265,14 @@ impl FcsStreamReader {
             )));
         }
 
-        let tot: usize = keywords
+        let tot_raw = keywords
             .get("$TOT")
             .ok_or_else(|| VaultError::FcsFormat("missing $TOT keyword".to_string()))?
-            .trim()
+            .trim();
+        if tot_raw.is_empty() || !tot_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(VaultError::FcsFormat(format!("invalid $TOT: '{tot_raw}'")));
+        }
+        let tot: usize = tot_raw
             .parse()
             .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
 
@@ -462,7 +534,7 @@ impl WorkspaceVault {
             .parent()
             .ok_or_else(|| VaultError::InvalidPath("target path has no parent".to_string()))?;
 
-        fs::create_dir_all(parent)?;
+        create_dir_all_0700(parent)?;
         let canon_parent = fs::canonicalize(parent)?;
         if !canon_parent.starts_with(&self.root) {
             return Err(VaultError::OutsideVault(
@@ -475,6 +547,22 @@ impl WorkspaceVault {
             .and_then(|s| s.to_str())
             .ok_or_else(|| VaultError::InvalidPath("invalid target file name".to_string()))?;
 
+        let final_target = canon_parent.join(file_name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&final_target) {
+            if existing_meta.file_type().is_symlink() {
+                return Err(VaultError::OutsideVault(format!(
+                    "refusing to overwrite symlink inside vault: {}",
+                    final_target.display()
+                )));
+            }
+            if existing_meta.file_type().is_dir() {
+                return Err(VaultError::InvalidPath(format!(
+                    "cannot overwrite directory with file: {}",
+                    final_target.display()
+                )));
+            }
+        }
+
         let pid = std::process::id();
         let (tmp_path, mut file) = loop {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -484,8 +572,21 @@ impl WorkspaceVault {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(VaultError::Io(e)),
             }
-            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-                Ok(f) => break (candidate, f),
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+                if UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+                    opts.custom_flags(UNIX_O_NOFOLLOW_NONBLOCK);
+                }
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    #[cfg(unix)]
+                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600));
+                    break (candidate, f);
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(VaultError::Io(e)),
             }
@@ -504,7 +605,15 @@ impl WorkspaceVault {
             return Err(err);
         }
 
-        let final_target = canon_parent.join(file_name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&final_target) {
+            if existing_meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(VaultError::OutsideVault(format!(
+                    "refusing to overwrite symlink inside vault: {}",
+                    final_target.display()
+                )));
+            }
+        }
         if let Err(err) = fs::rename(&tmp_path, &final_target) {
             let _ = fs::remove_file(&tmp_path);
             return Err(VaultError::Io(err));
@@ -665,7 +774,7 @@ impl WorkspaceVault {
 }
 
 pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, VaultError> {
-    let file = File::open(path)?;
+    let file = open_regular_file_nofollow(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(VaultError::InvalidPath(format!(
@@ -802,41 +911,73 @@ pub(crate) fn resolve_fcs_data_bounds(
     par: usize,
     file_len: u64,
 ) -> Result<(u64, u64, u64), VaultError> {
-    let kw_data_start = keywords
-        .get("$BEGINDATA")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let kw_data_end = keywords
-        .get("$ENDDATA")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let parse_kw_offset = |key: &str| -> Result<u64, VaultError> {
+        let Some(raw) = keywords.get(key) else {
+            return Ok(0);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(VaultError::FcsFormat(format!(
+                "invalid non-integer {key} offset: '{trimmed}'"
+            )));
+        }
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| VaultError::FcsFormat(format!("invalid numeric {key} offset: '{trimmed}'")))
+    };
 
-    // FCS 3.1 §3.2.15: when header offsets are 0 or 99999999 sentinel (or $ENDDATA exceeds header),
-    // resolve DATA bounds from $BEGINDATA / $ENDDATA keywords.
-    let prefer_kw = header_data_start == 0
+    let kw_data_start = parse_kw_offset("$BEGINDATA")?;
+    let kw_data_end = parse_kw_offset("$ENDDATA")?;
+
+    let hdr_is_sentinel = header_data_start == 0
         || header_data_end == 0
         || header_data_start == 99_999_999
-        || header_data_end == 99_999_999
-        || (kw_data_end > 0 && kw_data_end > header_data_end);
+        || header_data_end == 99_999_999;
+    let hdr_is_cyan_quirk = kw_data_start > 0
+        && header_data_start == kw_data_start.saturating_add(46)
+        && (kw_data_end == 0
+            || header_data_end == kw_data_end.saturating_add(46)
+            || header_data_end == kw_data_end);
+    let hdr_overlaps_text = header_data_start > 0
+        && header_data_start <= text_end
+        && kw_data_start > text_end;
 
-    let data_start = if prefer_kw && kw_data_start > 0 {
-        kw_data_start
+    if !hdr_is_sentinel && !hdr_is_cyan_quirk && !hdr_overlaps_text {
+        if kw_data_start > 0 && kw_data_start != header_data_start {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS_HEADER_CONFLICT: HEADER DATA start ({header_data_start}) disagrees with TEXT $BEGINDATA ({kw_data_start})"
+            )));
+        }
+        if kw_data_end > 0 && kw_data_end != header_data_end {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS_HEADER_CONFLICT: HEADER DATA end ({header_data_end}) disagrees with TEXT $ENDDATA ({kw_data_end})"
+            )));
+        }
+    }
+
+    let (data_start, data_end) = if (hdr_is_sentinel || hdr_is_cyan_quirk || hdr_overlaps_text)
+        && kw_data_start > 0
+    {
+        (kw_data_start, kw_data_end)
     } else if header_data_start > 0 && header_data_start != 99_999_999 {
-        header_data_start
+        let end = if header_data_end > 0 && header_data_end != 99_999_999 {
+            header_data_end
+        } else {
+            kw_data_end
+        };
+        (header_data_start, end)
     } else {
-        kw_data_start
-    };
-    let data_end = if prefer_kw && kw_data_end > 0 {
-        kw_data_end
-    } else if header_data_end > 0 && header_data_end != 99_999_999 {
-        header_data_end
-    } else {
-        kw_data_end
+        (kw_data_start, kw_data_end)
     };
 
+    let stride = (par as u64)
+        .checked_mul(4)
+        .ok_or_else(|| VaultError::FcsFormat("DATA stride overflow".to_string()))?;
     let expected_bytes = (tot as u64)
-        .checked_mul(par as u64)
-        .and_then(|n| n.checked_mul(4))
+        .checked_mul(stride)
         .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
 
     if tot == 0 {
@@ -900,7 +1041,6 @@ pub(crate) fn resolve_fcs_data_bounds(
         let effective_end_excl = if declared_end_excl == file_len.saturating_add(1)
             && file_len.saturating_sub(data_start) >= expected_bytes
         {
-            // Tolerate off-by-1 exclusive $ENDDATA == file_len emitted by some cytometers.
             file_len
         } else if declared_end_excl > file_len {
             return Err(VaultError::FcsFormat(format!(
@@ -909,10 +1049,29 @@ pub(crate) fn resolve_fcs_data_bounds(
         } else {
             declared_end_excl
         };
-        if effective_end_excl.saturating_sub(data_start) < expected_bytes {
+        let avail_bytes = effective_end_excl.saturating_sub(data_start);
+        if avail_bytes < expected_bytes {
             return Err(VaultError::FcsFormat(format!(
-                "FCS DATA segment truncated: declared byte span {} < required {expected_bytes}",
-                effective_end_excl.saturating_sub(data_start)
+                "FCS DATA segment truncated: declared byte span {avail_bytes} < required {expected_bytes}"
+            )));
+        }
+        if stride > 0 && avail_bytes - expected_bytes >= stride {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS_DATA_SIZE_MISMATCH: declared DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * $PAR ({par}) * 4 ({expected_bytes} bytes) by at least one event ({stride} bytes)"
+            )));
+        }
+    } else {
+        let next_seg = ["$BEGINANALYSIS", "$NEXTDATA"]
+            .into_iter()
+            .filter_map(|k| keywords.get(k))
+            .filter_map(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > data_start && v <= file_len)
+            .min()
+            .unwrap_or(file_len);
+        let avail_bytes = next_seg.saturating_sub(data_start);
+        if stride > 0 && avail_bytes > expected_bytes && avail_bytes - expected_bytes >= stride {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS_DATA_SIZE_MISMATCH: unsegmented DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * $PAR ({par}) * 4 ({expected_bytes} bytes) by at least one event ({stride} bytes)"
             )));
         }
     }

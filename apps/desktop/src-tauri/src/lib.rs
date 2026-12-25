@@ -12,17 +12,25 @@ use agent_installer::{
     inspect_agent_statuses, install_targets_with_context, AgentStatus, AgentTarget, InstallReport,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri_plugin_dialog::DialogExt;
-use vault::{read_bounded_regular_file, VaultFileEntry, WorkspaceVault};
+use vault::{
+    create_dir_all_0700, open_regular_file_nofollow, read_bounded_regular_file, VaultFileEntry,
+    WorkspaceVault, UNIX_O_NOFOLLOW_NONBLOCK,
+};
 use ws_bridge::{
     allowed_origin_patterns, WsBridgeHandle, WsBridgeStatus, DEFAULT_WS_HOST, DEFAULT_WS_PORT,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_OPENED_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_SAVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -196,12 +204,27 @@ pub fn write_sigcurve_inbox_file(
     handoff_id: &str,
     payload_json: &str,
 ) -> Result<PathBuf, String> {
+    if let Ok(meta) = fs::symlink_metadata(sigcurve_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write SigCurve inbox under symlinked directory: {}",
+                sigcurve_dir.display()
+            ));
+        }
+    }
     let inbox = sigcurve_dir.join("inbox");
-    fs::create_dir_all(&inbox)
+    if let Ok(meta) = fs::symlink_metadata(&inbox) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write SigCurve inbox under symlinked inbox path: {}",
+                inbox.display()
+            ));
+        }
+    }
+    create_dir_all_0700(&inbox)
         .map_err(|e| format!("failed to create SigCurve inbox directory: {e}"))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700));
     }
     let safe_id = sanitize_handoff_id(handoff_id);
@@ -210,10 +233,31 @@ pub fn write_sigcurve_inbox_file(
     let path = PathBuf::from(saved.path);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
     Ok(path)
+}
+
+pub(crate) fn read_trusted_sigcurve_runtime(runtime_path: &Path) -> Option<SigCurveRuntimeInfo> {
+    let meta = fs::symlink_metadata(runtime_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 65_536 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid()` is a thread-safe POSIX syscall taking no arguments.
+        let euid = unsafe { geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+            return None;
+        }
+    }
+    let bytes = read_bounded_regular_file(runtime_path, 65_536).ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
+    serde_json::from_str::<SigCurveRuntimeInfo>(&raw).ok()
 }
 
 fn find_installed_sigcurve_app() -> Option<PathBuf> {
@@ -396,7 +440,7 @@ fn candidate_home_roots_lower() -> Vec<String> {
 /// Checks whether a normalized path string refers to filesystem root, `$HOME`, broad shared roots
 /// (`/Users`, `/tmp`, `/var`), sensitive dotfiles (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`),
 /// or a protected OS directory.
-fn is_forbidden_vault_root_str(raw: &str) -> bool {
+pub(crate) fn is_forbidden_vault_root_str(raw: &str) -> bool {
     let lower = match normalize_policy_path(raw) {
         Some(s) => s,
         // Empty, NUL, or bare Unix root "/"
@@ -622,7 +666,8 @@ pub fn sanitize_default_save_name(raw: &str) -> String {
     }
 }
 
-/// Atomically writes bounded bytes to `target` using a sibling temp file + rename.
+/// Atomically writes bounded bytes to `target` using a sibling `0600` temp file + rename,
+/// refusing symlinks on `target` and `parent` (P1-FC2-3).
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<SavedFileResult, String> {
     if (bytes.len() as u64) > MAX_SAVE_FILE_BYTES {
         return Err(format!(
@@ -630,15 +675,34 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<SavedFileResult
             bytes.len()
         ));
     }
-    if target.is_dir() {
-        return Err(format!(
-            "cannot save file over a directory: {}",
-            target.display()
-        ));
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to save file over a symlink: {}",
+                target.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "cannot save file over a directory: {}",
+                target.display()
+            ));
+        }
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("invalid save destination without parent directory: {}", target.display()))?;
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "invalid save destination without parent directory: {}",
+            target.display()
+        )
+    })?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to save inside symlinked parent directory: {}",
+                parent.display()
+            ));
+        }
+    }
     let canon_parent = fs::canonicalize(parent).map_err(|e| {
         format!(
             "save destination directory does not exist or is inaccessible ({}): {e}",
@@ -657,28 +721,83 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<SavedFileResult
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .ok_or_else(|| format!("invalid save filename: {}", target.display()))?;
     let final_path = canon_parent.join(file_name);
+    if let Ok(fmeta) = fs::symlink_metadata(&final_path) {
+        if fmeta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to save file over a symlink: {}",
+                final_path.display()
+            ));
+        }
+        if fmeta.file_type().is_dir() {
+            return Err(format!(
+                "cannot save file over a directory: {}",
+                final_path.display()
+            ));
+        }
+    }
+
+    let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = canon_parent.join(format!(
-        ".flowcyto-save-{}-{nanos}.tmp",
-        std::process::id()
-    ));
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = canon_parent.join(format!(".flowcyto-save-{pid}-{nanos}-{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect temporary save file {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+            if UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW_NONBLOCK);
+            }
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600));
+                break (candidate, f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temporary save file: {e}")),
+        }
+    };
 
     let write_res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("failed to create temporary save file: {e}"))?;
-        f.write_all(bytes)
+        tmp_file
+            .write_all(bytes)
             .map_err(|e| format!("failed to write file bytes: {e}"))?;
-        f.sync_all()
+        tmp_file
+            .sync_all()
             .map_err(|e| format!("failed to flush saved file: {e}"))?;
         Ok(())
     })();
+    drop(tmp_file);
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+
+    if let Ok(fmeta) = fs::symlink_metadata(&final_path) {
+        if fmeta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "refusing to save file over a symlink: {}",
+                final_path.display()
+            ));
+        }
     }
 
     if let Err(err) = fs::rename(&tmp_path, &final_path) {
@@ -856,10 +975,7 @@ impl DesktopState {
     }
 
     pub fn parse_fcs_summary(&self, relative_path: &str) -> Result<FcsSummary, String> {
-        let vault = self.open_pinned_vault(false)?;
-        let contained = vault
-            .resolve_contained(relative_path)
-            .map_err(|e| e.to_string())?;
+        let contained = self.resolve_vault_cytometry_file(relative_path)?;
         summarize_fcs31_file(&contained).map_err(|e| e.to_string())
     }
 
@@ -1063,7 +1179,8 @@ impl DesktopState {
 }
 
 fn read_allowlisted_regular_file(canon: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let file = File::open(canon).map_err(|e| format!("failed to open allowlisted file: {e}"))?;
+    let file = open_regular_file_nofollow(canon)
+        .map_err(|e| format!("failed to open allowlisted file: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("failed to inspect allowlisted file: {e}"))?;
@@ -1104,7 +1221,8 @@ fn load_persisted_vault_root(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
     let cfg_dir = app.path().app_config_dir().ok()?;
     let settings_path = cfg_dir.join("settings.json");
-    let raw = fs::read_to_string(settings_path).ok()?;
+    let bytes = read_bounded_regular_file(&settings_path, 256 * 1024).ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
     let settings: DesktopSettings = serde_json::from_str(&raw).ok()?;
     let candidate = settings.vault_root?;
     validate_vault_root(candidate).ok()
@@ -1115,14 +1233,15 @@ fn save_persisted_vault_root(app: &tauri::AppHandle, root: &str) {
     let Ok(cfg_dir) = app.path().app_config_dir() else {
         return;
     };
-    if fs::create_dir_all(&cfg_dir).is_err() {
+    if create_dir_all_0700(&cfg_dir).is_err() {
         return;
     }
     let settings = DesktopSettings {
         vault_root: Some(root.to_string()),
     };
     if let Ok(serialized) = serde_json::to_string_pretty(&settings) {
-        let _ = fs::write(cfg_dir.join("settings.json"), format!("{serialized}\n"));
+        let payload = format!("{serialized}\n");
+        let _ = write_bytes_atomic(&cfg_dir.join("settings.json"), payload.as_bytes());
     }
 }
 
@@ -1165,7 +1284,103 @@ pub struct LocalCliPromptResult {
 
 const MAX_LOCAL_CLI_PROMPT_BYTES: usize = 128 * 1024;
 const MAX_LOCAL_CLI_MODEL_LEN: usize = 128;
+pub const MAX_LOCAL_CLI_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const LOCAL_CLI_TIMEOUT_SECS: u64 = 90;
+
+fn is_token_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+/// Redacts common API / bearer credentials (`Bearer ...`, `sk-...`, `sk-ant-...`, `AIza...`,
+/// `ntn_...`, `secret_...`, `ghp_...`, `github_pat_...`) from local CLI stdout/stderr (P1-FC-2).
+pub fn redact_cli_output_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 1. Case-insensitive "Bearer <token>"
+        if i + 7 < bytes.len()
+            && raw[i..].len() >= 8
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+            && (i == 0 || !is_token_body_byte(bytes[i - 1]))
+        {
+            let mut ws_end = i + 6;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            let mut tok_end = ws_end;
+            while tok_end < bytes.len()
+                && (is_token_body_byte(bytes[tok_end]) || matches!(bytes[tok_end], b'+' | b'/' | b'='))
+            {
+                tok_end += 1;
+            }
+            if tok_end.saturating_sub(ws_end) >= 8 {
+                out.push_str(&raw[i..ws_end]);
+                out.push_str("[REDACTED]");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        // 2. Known credential prefixes on token boundaries
+        const SECRET_PREFIXES: &[(&[u8], usize)] = &[
+            (b"sk-ant-", 16),
+            (b"sk-proj-", 16),
+            (b"sk-", 16),
+            (b"AIza", 20),
+            (b"ntn_", 16),
+            (b"secret_", 16),
+            (b"ghp_", 20),
+            (b"github_pat_", 20),
+        ];
+        let mut matched_secret = false;
+        if i == 0 || !is_token_body_byte(bytes[i - 1]) {
+            for &(prefix, min_total_len) in SECRET_PREFIXES {
+                if bytes[i..].starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_token_body_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - i >= min_total_len {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched_secret = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_secret {
+            continue;
+        }
+
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn read_bounded_cli_pipe<R: Read>(mut reader: R, max_bytes: u64) -> String {
+    let mut buf = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf);
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+        // Drain remaining pipe output to sink so child never blocks on a full pipe.
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    }
+    let mut text = String::from_utf8_lossy(&buf).to_string();
+    if truncated {
+        text.push_str("\n...[output truncated at 2 MiB]");
+    }
+    redact_cli_output_secrets(&text)
+}
 
 pub fn validate_local_cli_model(raw: Option<&str>) -> Result<Option<String>, String> {
     let Some(val) = raw else {
@@ -1358,21 +1573,15 @@ pub async fn execute_local_cli_prompt(
             let _ = stdin.flush();
         }
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let stdout_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stdout_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_thread = std::thread::spawn(move || match stdout_pipe {
+            Some(r) => read_bounded_cli_pipe(r, MAX_LOCAL_CLI_OUTPUT_BYTES),
+            None => String::new(),
         });
-        let stderr_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stderr_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
+        let stderr_thread = std::thread::spawn(move || match stderr_pipe {
+            Some(r) => read_bounded_cli_pipe(r, MAX_LOCAL_CLI_OUTPUT_BYTES),
+            None => String::new(),
         });
 
         let start = Instant::now();
@@ -1518,10 +1727,7 @@ pub mod commands {
         relative_path: String,
     ) -> Result<FcsSummary, String> {
         require_main_window(&window)?;
-        let vault = state.open_pinned_vault(false)?;
-        let contained = vault
-            .resolve_contained(&relative_path)
-            .map_err(|e| e.to_string())?;
+        let contained = state.resolve_vault_cytometry_file(&relative_path)?;
         tauri::async_runtime::spawn_blocking(move || {
             summarize_fcs31_file(&contained).map_err(|e| e.to_string())
         })
@@ -2040,8 +2246,17 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn open_download_page(window: tauri::WebviewWindow) -> Result<(), String> {
+    pub fn open_download_page(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<(), String> {
         require_main_window(&window)?;
+        if state.is_strict_offline() {
+            return Err(
+                "Blocked by Strict Offline Mode: opening external download pages is disabled."
+                    .to_string(),
+            );
+        }
         const DOWNLOAD_URL: &str = "https://jameshyojaelee.github.io/FlowCyto/download/";
         #[cfg(target_os = "macos")]
         let status = std::process::Command::new("open").arg(DOWNLOAD_URL).spawn();
@@ -2179,23 +2394,21 @@ pub mod commands {
             let runtime_path = sigcurve_dir.join("desktop-runtime.json");
 
             // 1. Live push to running SigCurve Desktop over authenticated loopback WebSocket
-            if let Ok(raw_runtime) = fs::read_to_string(&runtime_path) {
-                if let Ok(runtime) = serde_json::from_str::<SigCurveRuntimeInfo>(&raw_runtime) {
-                    if !runtime.handoff_token.trim().is_empty() {
-                        if let Ok(true) = push_sigcurve_handoff_ws(
-                            &runtime.ws_url,
-                            &runtime.handoff_token,
-                            &parsed_payload,
-                            &handoff_id,
-                        )
-                        .await
-                        {
-                            return Ok(SigCurveSendResult {
-                                delivered: true,
-                                transport: "desktop-ws".to_string(),
-                                handoff_id,
-                            });
-                        }
+            if let Some(runtime) = read_trusted_sigcurve_runtime(&runtime_path) {
+                if !runtime.handoff_token.trim().is_empty() {
+                    if let Ok(true) = push_sigcurve_handoff_ws(
+                        &runtime.ws_url,
+                        &runtime.handoff_token,
+                        &parsed_payload,
+                        &handoff_id,
+                    )
+                    .await
+                    {
+                        return Ok(SigCurveSendResult {
+                            delivered: true,
+                            transport: "desktop-ws".to_string(),
+                            handoff_id,
+                        });
                     }
                 }
             }
@@ -2234,9 +2447,16 @@ pub mod commands {
     #[tauri::command]
     pub fn open_sigcurve_web(
         window: tauri::WebviewWindow,
+        state: tauri::State<'_, DesktopState>,
         hash_fragment: String,
     ) -> Result<(), String> {
         require_main_window(&window)?;
+        if state.is_strict_offline() {
+            return Err(
+                "Blocked by Strict Offline Mode: launching SigCurve Web Studio is disabled."
+                    .to_string(),
+            );
+        }
         let safe_hash = validate_sigcurve_hash_fragment(&hash_fragment)?;
         let url = format!("https://jameshyojaelee.github.io/SigCurve/#handoff={safe_hash}");
         #[cfg(target_os = "macos")]
@@ -3194,6 +3414,61 @@ mod tests {
                 validate_local_cli_model(Some(invalid)).is_err(),
                 "expected invalid model to be rejected: {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn loop7_cli_pipe_cap_secret_redaction_atomic_symlink_guard_and_runtime_trust() {
+        // 1. Secret redaction & 2 MiB pipe cap
+        let raw_secret = "Header Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload and key=sk-ant-api03-1234567890abcdef and ntn_1234567890abcdef and AIzaSyA1234567890123456789";
+        let redacted = redact_cli_output_secrets(raw_secret);
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("sk-ant-api03"));
+        assert!(!redacted.contains("ntn_1234567890abcdef"));
+        assert!(!redacted.contains("AIzaSyA1234567890123456789"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let oversized = vec![b'x'; 256];
+        let capped = read_bounded_cli_pipe(std::io::Cursor::new(oversized), 64);
+        assert!(capped.starts_with(&"x".repeat(64)));
+        assert!(capped.contains("truncated"));
+
+        // 2. parse_fcs_summary rejects non-cytometry vault files
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopState::with_vault_root(dir.path().to_path_buf()).unwrap();
+        let vault = WorkspaceVault::open(dir.path()).unwrap();
+        vault.write_bytes_atomic("notes.txt", b"not an fcs").unwrap();
+        assert!(state.parse_fcs_summary("notes.txt").is_err());
+
+        // 3. write_bytes_atomic refuses symlink targets and sets 0600; read_trusted_sigcurve_runtime rejects 0666/symlinks
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, b"SAFE").unwrap();
+            let link = dir.path().join("evil_link.flowcyto.json");
+            symlink(&victim, &link).unwrap();
+            assert!(write_bytes_atomic(&link, b"PWNED").is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"SAFE");
+
+            let saved_file = dir.path().join("private.flowcyto.json");
+            write_bytes_atomic(&saved_file, b"{}").unwrap();
+            let mode = fs::metadata(&saved_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let rt_file = dir.path().join("desktop-runtime.json");
+            fs::write(
+                &rt_file,
+                r#"{"wsUrl":"ws://127.0.0.1:47841","handoffToken":"tok123"}"#,
+            )
+            .unwrap();
+            fs::set_permissions(&rt_file, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                read_trusted_sigcurve_runtime(&rt_file).is_none(),
+                "world-writable desktop-runtime.json must not be trusted"
+            );
+            fs::set_permissions(&rt_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_trusted_sigcurve_runtime(&rt_file).is_some());
         }
     }
 }

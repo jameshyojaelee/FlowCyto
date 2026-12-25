@@ -3,6 +3,7 @@ import {
   APP_VERSION,
   bytesToBase64,
   getOsiHost,
+  isStrictOfflineDesktop,
   openSigCurveWebDesktop,
   osiCreateHandoff,
   sendToSigCurveDesktop,
@@ -17,61 +18,74 @@ export const DEFAULT_SIGCURVE_WEB_URL = 'https://jameshyojaelee.github.io/SigCur
 const MAX_HASH_LENGTH = 60_000;
 
 export type OsiDesignSource = 'user_confirmed' | 'inferred_from_filename';
+export type OsiStudySampleRole =
+  | 'test'
+  | 'control_baseline'
+  | 'control_treatment'
+  | 'fmo'
+  | 'unstained'
+  | 'qc_anchor'
+  | 'excluded';
 
 export interface OsiDesignSample {
   sampleId: string;
-  sampleName: string;
   unitId: string;
   condition: string;
-  donor?: string;
   batch?: string;
+  cage?: string;
   timepoint?: string;
-  well?: string;
-  role: string;
-  qcPassed?: boolean;
+  technicalRepOf?: string;
+  role?: OsiStudySampleRole;
+  exclusionReason?: string;
 }
 
 export interface OsiDesignEnvelope {
+  schemaVersion?: 'design.v1';
+  experimentalUnit: string;
+  unitVsCondition: 'nested' | 'crossed';
   source: OsiDesignSource;
-  confirmedByUser: boolean;
   samples: OsiDesignSample[];
 }
 
-export interface OsiPopulationSnapshot {
+export interface OsiHandoffSampleMetadata {
   sampleId: string;
-  sampleName: string;
-  populations: Array<{
-    gateId: string;
-    gateName: string;
-    parentId: string | null;
-    count: number;
-    parentCount: number;
-    totalCount: number;
-    pctParent: number | null;
-    pctTotal: number | null;
-    estimable: boolean;
-    maskDigest?: string;
-    channels: Record<string, { mean: number; gMFI: number; median: number; rSD: number }>;
-  }>;
+  unitId?: string;
+  biologicalReplicateId?: string;
+  donor?: string;
+  condition: string;
+  batch?: string;
+  cage?: string;
+  timepoint?: string;
+  technicalRepOf?: string;
+  qcPassed?: boolean;
+  role?: OsiStudySampleRole;
 }
 
-export interface OsiVisualAssetV1 {
-  schema: 'osi.panel.svg-raster/1';
-  id: string;
-  title: string;
-  mimeType: 'image/svg+xml' | 'image/png';
-  widthMm: number;
-  heightMm: number;
-  content?: string;
+export interface OsiVisualAssetV2 {
+  artifactId?: string;
+  payloadContract: 'osi.panel.svg/1' | 'osi.panel.svg-raster/1' | 'osi.panel.png/1';
+  label: string;
+  vaultUri?: string;
+  fileName?: string;
+  mimeType: string;
+  rawSha256: string;
+  cleanSha256?: string;
+  widthMm?: number;
+  heightMm?: number;
 }
 
 export interface OsiHandoffProvenance {
-  workspaceId?: string;
-  workspaceUri?: string;
+  sha256?: string;
+  sourceSha256?: string;
+  sourceUri?: string;
+  sourceRev?: string;
+  appVersion?: string;
   recipeSha256?: string;
-  rawInputSha256s?: Record<string, string>;
-  qcFilterApplied: boolean;
-  appVersion: string;
+  rawInputSha256s?: string[];
+  attachedFiles?: string[];
+  reproScriptSha256?: string;
+  runId?: string;
+  designRef?: string;
 }
 
 export interface SigCurveHandoffTable {
@@ -92,28 +106,30 @@ export interface SigCurveConditionAssignment {
   sampleName: string;
   condition: string;
   donor?: string;
-  source?: OsiDesignSource;
+  biologicalReplicateId?: string;
+  unitId?: string;
+  batch?: string;
+  timepoint?: string;
 }
 
+/**
+ * Strict wire-compatible payload matching SigCurve's `.strict()` `SuiteHandoffPayloadSchema` (P0-XS-5).
+ */
 export interface SigCurveSuiteHandoffV1 {
   protocol: 'osi-handoff-v2';
-  legacyProtocol: 'sigcurve-handoff-v1';
   sourceApp: 'FlowCyto';
   sourceVersion: string;
   handoffId: string;
   sentAt: string;
   studyTitle: string;
   metricChannel?: string;
+  payloadContract?: 'osi.table/1';
   tables: SigCurveHandoffTable[];
   conditionAssignments?: SigCurveConditionAssignment[];
-  /** Explicit OSI v2 experimental design with user_confirmed vs inferred_from_filename provenance. */
+  sampleMetadata?: OsiHandoffSampleMetadata[];
   design: OsiDesignEnvelope;
-  /** Full per-sample population stats (% parent, % total, counts, parent counts, multi-channel MFI/gMFI/rSD, hierarchy). */
-  populationSnapshots?: OsiPopulationSnapshot[];
-  /** Reproducibility & QC provenance envelope. */
   provenance: OsiHandoffProvenance;
-  /** Publication figure assets ready for OSI Figure / SigCurve layout. */
-  visualAssets: OsiVisualAssetV1[];
+  visualAssets?: OsiVisualAssetV2[];
   pzfxXml?: string;
 }
 
@@ -126,18 +142,46 @@ function stableSlug(raw: string): string {
     .slice(0, 48);
 }
 
-/** Deterministic handoffId per study/workspace so re-sending updates SigCurve tables in-place. */
-export function stableHandoffId(workspaceId: string | undefined, fixture: string, sampleNames: string[]): string {
-  if (workspaceId && workspaceId.trim().length > 0 && fixture === 'local') {
-    return `fc-${stableSlug(workspaceId) || 'local'}`;
-  }
-  const seed = `${fixture}:${sampleNames.join('|')}`;
-  let h = 2166136261;
+/** Deterministic RFC-4122 UUIDv4-formatted handoffId per study/workspace so re-sending updates SigCurve tables in-place. */
+export function stableHandoffId(
+  workspaceId: string | undefined,
+  fixture: string,
+  sampleNames: string[],
+): string {
+  const seed = `${workspaceId?.trim() || 'workspace'}:${fixture}:${sampleNames.join('|')}`;
+  const words = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
   for (let i = 0; i < seed.length; i++) {
-    h ^= seed.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+    const ch = seed.charCodeAt(i);
+    const lane = i & 3;
+    words[lane] = Math.imul(words[lane] ^ ch, 0x01000193) >>> 0;
+    words[(lane + 1) & 3] = (words[(lane + 1) & 3] + words[lane] + i) >>> 0;
   }
-  return `fc-${stableSlug(fixture) || 'study'}-${(h >>> 0).toString(36)}`;
+  const bytes = new Uint8Array(16);
+  const dv = new DataView(bytes.buffer);
+  for (let w = 0; w < 4; w++) dv.setUint32(w * 4, words[w], false);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // UUIDv4 version nibble
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function normalizeStudySampleRole(rawRole?: string): OsiStudySampleRole {
+  switch (rawRole) {
+    case 'test':
+    case 'control_baseline':
+    case 'control_treatment':
+    case 'fmo':
+    case 'unstained':
+    case 'qc_anchor':
+    case 'excluded':
+      return rawRole;
+    case 'control':
+      return 'control_baseline';
+    case 'single_stain':
+      return 'qc_anchor';
+    default:
+      return 'test';
+  }
 }
 
 /**
@@ -171,7 +215,7 @@ export function inferConditionAssignments(sampleNames: string[]): SigCurveCondit
     parsed.push({ sampleName, condition, ...(donor ? { donor } : {}) });
   }
 
-  if (conditions.size < 2 || conditions.size === sampleNames.length && !parsed.some((p) => p.donor)) {
+  if (conditions.size < 2 || (conditions.size === sampleNames.length && !parsed.some((p) => p.donor))) {
     return undefined;
   }
   return parsed;
@@ -196,9 +240,9 @@ export function buildSigCurveHandoff(args: {
   workspaceId?: string;
   workspaceUri?: string;
   recipeSha256?: string;
-  rawInputSha256s?: Record<string, string>;
+  rawInputSha256s?: Record<string, string> | string[];
   qcFilterApplied?: boolean;
-  visualAssets?: OsiVisualAssetV1[];
+  visualAssets?: OsiVisualAssetV2[];
 }): SigCurveSuiteHandoffV1 {
   const { handoffId, studyTitle, metricChannel, groupTable, pzfxXml } = args;
   const rowTitles = groupTable.rows.map((r) => String(r[0] ?? 'Sample'));
@@ -258,7 +302,7 @@ export function buildSigCurveHandoff(args: {
     throw new Error('No population statistics available to send to SigCurve. Draw or load at least one gate first.');
   }
 
-  // P0-FC-8: Explicit user_confirmed vs inferred_from_filename design provenance
+  // P0-FC-8 & P0-XS-5: Explicit user_confirmed vs inferred_from_filename design provenance strictly matching SigCurve
   const metaByKey = new Map<string, SampleMetadataRow>();
   for (const m of args.sampleMetadata ?? []) {
     if (m.sampleId) metaByKey.set(m.sampleId, m);
@@ -273,86 +317,102 @@ export function buildSigCurveHandoff(args: {
     ? 'user_confirmed'
     : 'inferred_from_filename';
 
-  const designSamples: OsiDesignSample[] = rowTitles.map((sampleName, idx) => {
+  const designSamples: OsiDesignSample[] = [];
+  const sampleMetadataOut: OsiHandoffSampleMetadata[] = [];
+  const conditionsPerUnit = new Map<string, Set<string>>();
+
+  rowTitles.forEach((sampleName, idx) => {
     const sampleStat = args.sampleStats?.[idx];
     const meta = metaByKey.get(sampleStat?.sampleId ?? sampleName) ?? metaByKey.get(sampleName);
     const inf = inferred?.[idx];
     const condition = hasConfirmedMetadata
       ? (meta?.condition?.trim() || 'Unassigned')
       : (inf?.condition ?? 'Unassigned');
-    const donor = hasConfirmedMetadata ? meta?.donor : inf?.donor;
-    return {
-      sampleId: sampleStat?.sampleId ?? sampleName,
-      sampleName,
-      unitId: donor || sampleStat?.sampleId || sampleName,
-      condition,
-      ...(donor ? { donor } : {}),
-      ...(meta?.batch ? { batch: meta.batch } : {}),
-      ...(meta?.timepoint ? { timepoint: meta.timepoint } : {}),
-      ...(meta?.well ? { well: meta.well } : {}),
-      role: sampleStat?.role ?? 'sample',
+    const donor = hasConfirmedMetadata ? meta?.donor?.trim() : inf?.donor?.trim();
+    const rawId = (sampleStat?.sampleId ?? sampleName).slice(0, 128);
+    const unitId = (donor || rawId).slice(0, 128);
+    const role = normalizeStudySampleRole(sampleStat?.role);
+
+    const condSet = conditionsPerUnit.get(unitId) ?? new Set<string>();
+    condSet.add(condition);
+    conditionsPerUnit.set(unitId, condSet);
+
+    designSamples.push({
+      sampleId: rawId,
+      unitId,
+      condition: condition.slice(0, 128),
+      ...(meta?.batch ? { batch: meta.batch.slice(0, 128) } : {}),
+      ...(meta?.timepoint ? { timepoint: meta.timepoint.slice(0, 128) } : {}),
+      role,
+    });
+
+    sampleMetadataOut.push({
+      sampleId: sampleName.slice(0, 200),
+      unitId,
+      ...(donor ? { donor: donor.slice(0, 128), biologicalReplicateId: donor.slice(0, 128) } : {}),
+      condition: condition.slice(0, 128),
+      ...(meta?.batch ? { batch: meta.batch.slice(0, 128) } : {}),
+      ...(meta?.timepoint ? { timepoint: meta.timepoint.slice(0, 128) } : {}),
       ...(sampleStat?.qcPassed !== undefined ? { qcPassed: sampleStat.qcPassed } : {}),
-    };
+      role,
+    });
   });
 
+  const isCrossed = [...conditionsPerUnit.values()].some((s) => s.size > 1);
   const conditionAssignments: SigCurveConditionAssignment[] | undefined = hasConfirmedMetadata
-    ? designSamples.map((s) => ({
-        sampleName: s.sampleName,
+    ? sampleMetadataOut.map((s) => ({
+        sampleName: s.sampleId,
         condition: s.condition,
-        ...(s.donor ? { donor: s.donor } : {}),
-        source: 'user_confirmed' as const,
+        ...(s.donor ? { donor: s.donor, biologicalReplicateId: s.donor } : {}),
+        ...(s.unitId ? { unitId: s.unitId } : {}),
+        ...(s.batch ? { batch: s.batch } : {}),
+        ...(s.timepoint ? { timepoint: s.timepoint } : {}),
       }))
-    : inferred?.map((row) => ({ ...row, source: 'inferred_from_filename' as const }));
+    : inferred?.map((row) => ({
+        sampleName: row.sampleName,
+        condition: row.condition,
+        ...(row.donor ? { donor: row.donor } : {}),
+      }));
 
-  const populationSnapshots: OsiPopulationSnapshot[] | undefined = args.sampleStats?.map((entry) => ({
-    sampleId: entry.sampleId,
-    sampleName: entry.sampleName,
-    populations: entry.stats.map((st) => ({
-      gateId: st.gateId,
-      gateName: st.gateName,
-      parentId: st.parentId,
-      count: st.count,
-      parentCount: st.parentCount,
-      totalCount: st.totalCount,
-      pctParent: st.pctParent,
-      pctTotal: st.pctTotal,
-      estimable: st.estimable,
-      ...(st.maskDigest ? { maskDigest: st.maskDigest } : {}),
-      channels: Object.fromEntries(
-        Object.entries(st.channels).map(([chName, cs]) => [
-          chName,
-          { mean: cs.mean, gMFI: cs.gMFI, median: cs.median, rSD: cs.rSD },
-        ]),
-      ),
-    })),
-  }));
+  const rawDigests: string[] = Array.isArray(args.rawInputSha256s)
+    ? args.rawInputSha256s.filter((h) => /^[0-9a-f]{64}$/i.test(h)).map((h) => h.toLowerCase())
+    : args.rawInputSha256s
+      ? Object.values(args.rawInputSha256s)
+          .filter((h) => /^[0-9a-f]{64}$/i.test(h))
+          .map((h) => h.toLowerCase())
+      : [];
+
+  const provenance: OsiHandoffProvenance = {
+    appVersion: APP_VERSION,
+    ...(args.workspaceId ? { runId: `${args.workspaceId}${args.qcFilterApplied ? ':qc-filtered' : ''}`.slice(0, 128) } : {}),
+    ...(args.workspaceUri ? { sourceUri: args.workspaceUri.slice(0, 512) } : {}),
+    ...(args.recipeSha256 && /^[0-9a-f]{64}$/i.test(args.recipeSha256)
+      ? { recipeSha256: args.recipeSha256.toLowerCase() }
+      : {}),
+    ...(rawDigests.length > 0 ? { rawInputSha256s: rawDigests } : {}),
+  };
 
   return {
     protocol: OSI_HANDOFF_PROTOCOL,
-    legacyProtocol: SIGCURVE_HANDOFF_PROTOCOL,
     sourceApp: 'FlowCyto',
     sourceVersion: APP_VERSION,
     handoffId,
     sentAt: new Date().toISOString(),
     studyTitle,
     metricChannel,
+    payloadContract: 'osi.table/1',
     tables,
     ...(conditionAssignments ? { conditionAssignments } : {}),
+    sampleMetadata: sampleMetadataOut,
     design: {
+      schemaVersion: 'design.v1',
+      experimentalUnit: sampleMetadataOut.some((s) => Boolean(s.donor)) ? 'donor' : 'sample',
+      unitVsCondition: isCrossed ? 'crossed' : 'nested',
       source: designSource,
-      confirmedByUser: designSource === 'user_confirmed',
       samples: designSamples,
     },
-    ...(populationSnapshots && populationSnapshots.length > 0 ? { populationSnapshots } : {}),
-    provenance: {
-      ...(args.workspaceId ? { workspaceId: args.workspaceId } : {}),
-      ...(args.workspaceUri ? { workspaceUri: args.workspaceUri } : {}),
-      ...(args.recipeSha256 ? { recipeSha256: args.recipeSha256 } : {}),
-      ...(args.rawInputSha256s ? { rawInputSha256s: args.rawInputSha256s } : {}),
-      qcFilterApplied: Boolean(args.qcFilterApplied),
-      appVersion: APP_VERSION,
-    },
-    visualAssets: args.visualAssets ?? [],
+    provenance,
+    ...(args.visualAssets && args.visualAssets.length > 0 ? { visualAssets: args.visualAssets } : {}),
     ...(pzfxXml ? { pzfxXml } : {}),
   };
 }
@@ -398,10 +458,25 @@ export async function encodeSigCurveHandoffHash(payload: SigCurveSuiteHandoffV1)
   return encoded;
 }
 
-function resolveSigCurveWebBaseUrl(): string {
+export function isHttpsOrLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSigCurveWebBaseUrl(): string {
   try {
     const custom = localStorage.getItem('flowcyto.sigcurveUrl')?.trim();
-    if (custom && /^https?:\/\//i.test(custom)) {
+    if (custom && isHttpsOrLoopbackHttpUrl(custom)) {
       return custom.endsWith('/') ? custom : `${custom}/`;
     }
   } catch {
@@ -439,38 +514,44 @@ async function tryBroadcastHandoff(payload: SigCurveSuiteHandoffV1, timeoutMs = 
 }
 
 export async function sendHandoffToSigCurve(payload: SigCurveSuiteHandoffV1): Promise<SigCurveSendResult> {
-  // 0. OpenScienceInfra-iOS native cross-studio handoff (1-tap FlowCyto -> SigCurve)
+  // 0. OpenScienceInfra-iOS native cross-studio handoff (always preserve full osi-handoff-v2 JSON envelope — P1-XS-1)
   const osiHost = getOsiHost();
   if (osiHost) {
-    const hasPzfx = typeof payload.pzfxXml === 'string' && payload.pzfxXml.length > 0;
-    const rawStr = hasPzfx ? payload.pzfxXml! : JSON.stringify(payload);
+    const rawStr = JSON.stringify(payload);
     const bytesBase64 = bytesToBase64(new TextEncoder().encode(rawStr));
     const created = await osiCreateHandoff({
       fromStudio: 'flowcyto',
       toStudio: 'sigcurve',
-      mimeType: hasPzfx ? 'application/x-prism-pzfx' : 'application/vnd.sigcurve.handoff+json',
+      mimeType: 'application/vnd.sigcurve.handoff+json',
       label: payload.studyTitle || 'FlowCyto Population Stats',
-      fileName: `${payload.handoffId}.${hasPzfx ? 'pzfx' : 'sigcurve.json'}`,
+      fileName: `${payload.handoffId}.sigcurve.json`,
       bytesBase64,
       metadata: {
         handoffId: payload.handoffId,
         protocol: payload.protocol,
+        payloadContract: payload.payloadContract ?? 'osi.table/1',
         metricChannel: payload.metricChannel ?? null,
         tableCount: payload.tables.length,
+        designSource: payload.design.source,
       },
     });
     // Also persist plugin-local handoff copy when available
-    void sendToSigCurveDesktop(JSON.stringify(payload)).catch(() => {});
+    void sendToSigCurveDesktop(rawStr).catch(() => {});
     triggerHaptic('success');
     await osiHost.openStudio('sigcurve', { handoffId: created.handoffId });
     return { delivered: true, transport: 'osi-handoff', handoffId: created.handoffId };
   }
 
-  // 1. Desktop-to-Desktop transport (Rust loopback WS -> installed Desktop launch -> Web fallback)
+  // 1. Desktop-to-Desktop transport (Rust loopback WS -> installed Desktop launch -> Web fallback if not strict_offline)
   if (typeof window !== 'undefined' && window.__TAURI__) {
     const res = await sendToSigCurveDesktop(JSON.stringify(payload));
     if (res && res.delivered) {
       return res;
+    }
+    if (await isStrictOfflineDesktop()) {
+      throw new Error(
+        'Blocked by Strict Offline Mode: SigCurve Desktop is not running locally and external SigCurve Web handoff is disabled.',
+      );
     }
     const hash = await encodeSigCurveHandoffHash(payload);
     await openSigCurveWebDesktop(hash);

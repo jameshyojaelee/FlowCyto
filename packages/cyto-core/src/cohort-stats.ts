@@ -811,6 +811,8 @@ export interface CohortStatisticsOptions {
   postHoc?: 'tukey' | 'dunnett';
   /** Threshold for `significant` (q-value for features, adjusted p for comparisons); default 0.05 */
   alpha?: number;
+  /** Collapse repeated samples per (condition, donor) into their donor mean on unpaired/multi-group tests */
+  aggregateByDonor?: boolean;
 }
 
 export interface CohortComparisonRow {
@@ -956,8 +958,9 @@ export function runCohortStatisticalSuite(
   }
   if (repeated.size > 0) {
     const who = [...repeated].join(', ');
+    const collapseUnpaired = !paired && options.aggregateByDonor === true;
     warnings.push(
-      paired
+      paired || collapseUnpaired
         ? `Averaged repeated samples within donor and condition for donor(s): ${who}`
         : `Donor(s) with several samples in one condition are treated as independent observations, which can understate p-values: ${who}`,
     );
@@ -1069,6 +1072,24 @@ export function runCohortStatisticalSuite(
         [conditions[0], base],
         [conditions[1], treat],
       ];
+    } else if (options.aggregateByDonor === true) {
+      groups = conditions.map((c) => {
+        const condSamples = samples.filter((s) => s.condition === c);
+        const byDonor = new Map<string, number[]>();
+        const ungrouped: number[] = [];
+        for (const s of condSamples) {
+          const vals = valuesOf([s.sampleId]);
+          if (vals.length === 0) continue;
+          if (s.donor) {
+            const list = byDonor.get(s.donor) ?? [];
+            list.push(...vals);
+            byDonor.set(s.donor, list);
+          } else {
+            ungrouped.push(...vals);
+          }
+        }
+        return [c, [...[...byDonor.values()].map((vs) => mean(vs)), ...ungrouped]];
+      });
     } else {
       groups = conditions.map((c) => [
         c,

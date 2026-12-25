@@ -17,7 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use tauri::{Manager, Runtime};
-use vault::{read_bounded_regular_file, VaultFileEntry, WorkspaceVault};
+use vault::{
+    create_dir_all_0700, read_bounded_regular_file, VaultFileEntry, WorkspaceVault,
+    UNIX_O_NOFOLLOW_NONBLOCK,
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// Maximum Rayon worker threads on mobile devices to stay within iOS thermal & RAM budgets.
 pub const MOBILE_MAX_RAYON_THREADS: usize = 4;
@@ -111,27 +117,262 @@ pub fn sanitize_handoff_id(raw: &str) -> String {
     }
 }
 
+fn strip_verbatim_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix("//?/unc/"))
+    {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn normalize_policy_path_lower(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let unprefixed = strip_verbatim_prefix(trimmed);
+    let normalized = unprefixed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+pub fn is_forbidden_plugin_vault_root_str(raw: &str) -> bool {
+    let Some(lower) = normalize_policy_path_lower(raw) else {
+        return true;
+    };
+    if lower.len() == 2
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+    {
+        return true;
+    }
+    const FORBIDDEN_EXACT_ROOTS: &[&str] = &[
+        "~",
+        "/users",
+        "/home",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/private",
+        "/opt",
+    ];
+    if FORBIDDEN_EXACT_ROOTS.contains(&lower.as_str()) {
+        return true;
+    }
+    const FORBIDDEN_SENSITIVE_SUBDIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".config"];
+    for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+        let tilde_prefix = format!("~/{sub}");
+        if lower == tilde_prefix || lower.starts_with(&format!("{tilde_prefix}/")) {
+            return true;
+        }
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(&val);
+            let mut homes = Vec::new();
+            if let Some(n) = normalize_policy_path_lower(&p.to_string_lossy()) {
+                homes.push(n);
+            }
+            if let Ok(c) = fs::canonicalize(&p) {
+                if let Some(n) = normalize_policy_path_lower(&c.to_string_lossy()) {
+                    if !homes.contains(&n) {
+                        homes.push(n);
+                    }
+                }
+            }
+            for home in homes {
+                if lower == home {
+                    return true;
+                }
+                for sub in FORBIDDEN_SENSITIVE_SUBDIRS {
+                    let sensitive = format!("{home}/{sub}");
+                    if lower == sensitive || lower.starts_with(&format!("{sensitive}/")) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    const FORBIDDEN_UNIX_PREFIXES: &[&str] = &[
+        "/system",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/run",
+        "/srv",
+        "/snap",
+        "/sys",
+        "/root",
+        "/library",
+        "/applications",
+        "/windows",
+        "/var/log",
+        "/var/db",
+        "/var/run",
+        "/var/root",
+        "/var/spool",
+        "/var/lib",
+        "/var/mail",
+        "/var/backups",
+        "/private/var/log",
+        "/private/var/db",
+        "/private/var/run",
+        "/private/var/root",
+        "/private/var/spool",
+        "/private/var/lib",
+        "/private/var/mail",
+        "/private/var/backups",
+    ];
+    for prefix in FORBIDDEN_UNIX_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+    if lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[2] == b'/'
+    {
+        let drive_rel = &lower[2..];
+        if drive_rel == "/users" {
+            return true;
+        }
+        for prefix in [
+            "/windows",
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+            "/system volume information",
+        ] {
+            if drive_rel == prefix || drive_rel.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn validate_and_prepare_plugin_vault_root(raw: &Path) -> Result<PathBuf, String> {
+    if !raw.is_absolute() {
+        return Err("vault root must be an absolute path".to_string());
+    }
+    let raw_str = raw.to_string_lossy();
+    if is_forbidden_plugin_vault_root_str(&raw_str) {
+        return Err(format!(
+            "refusing unsafe or system directory as vault root: {raw_str}"
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(raw) {
+        if meta.file_type().is_symlink() {
+            let resolved = fs::canonicalize(raw)
+                .map_err(|e| format!("failed to canonicalize symlinked vault root: {e}"))?;
+            if resolved.parent().is_none()
+                || is_forbidden_plugin_vault_root_str(&resolved.to_string_lossy())
+            {
+                return Err(format!(
+                    "refusing symlink to unsafe or system directory as vault root: {}",
+                    resolved.display()
+                ));
+            }
+        }
+    }
+    create_dir_all_0700(raw).map_err(|e| format!("failed to create vault root: {e}"))?;
+    let canon =
+        fs::canonicalize(raw).map_err(|e| format!("failed to canonicalize vault: {e}"))?;
+    if !canon.is_dir() {
+        return Err(format!("vault root is not a directory: {}", canon.display()));
+    }
+    if canon.parent().is_none() || is_forbidden_plugin_vault_root_str(&canon.to_string_lossy()) {
+        return Err(format!(
+            "refusing unsafe or system directory as vault root: {}",
+            canon.display()
+        ));
+    }
+    Ok(canon)
+}
+
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink: {}", target.display()));
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!("cannot overwrite directory: {}", target.display()));
+        }
+    }
     let parent = target
         .parent()
         .ok_or_else(|| "target path has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("failed to create directory: {e}"))?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".flowcyto-tmp-{}-{seq}.part",
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("failed to open temp file: {e}"))?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write inside symlinked parent directory: {}",
+                parent.display()
+            ));
+        }
+    }
+    create_dir_all_0700(parent).map_err(|e| format!("failed to create directory: {e}"))?;
+    let pid = std::process::id();
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".flowcyto-tmp-{pid}-{seq}.part"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to inspect temp file path: {e}")),
+        }
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+            if UNIX_O_NOFOLLOW_NONBLOCK != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW_NONBLOCK);
+            }
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600));
+                break (candidate, f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to open temp file: {e}")),
+        }
+    };
     if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed to write temp file: {e}"));
     }
     drop(file);
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("refusing to overwrite symlink: {}", target.display()));
+        }
+    }
     if let Err(e) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed to rename temp file: {e}"));
@@ -150,8 +391,7 @@ pub struct FlowCytoPluginState {
 
 impl FlowCytoPluginState {
     pub fn with_vault_root(root: PathBuf, is_ipad: bool) -> Result<Self, String> {
-        fs::create_dir_all(&root).map_err(|e| format!("failed to create cytometry vault: {e}"))?;
-        let canon = fs::canonicalize(&root).unwrap_or(root);
+        let canon = validate_and_prepare_plugin_vault_root(&root)?;
         Ok(Self {
             vault_root: Mutex::new(canon),
             strict_offline: AtomicBool::new(false),
@@ -189,12 +429,7 @@ impl FlowCytoPluginState {
     }
 
     pub fn set_vault_root(&self, path: impl AsRef<Path>) -> Result<String, String> {
-        let raw = path.as_ref();
-        if !raw.is_absolute() {
-            return Err("vault root must be an absolute path".to_string());
-        }
-        fs::create_dir_all(raw).map_err(|e| format!("failed to create vault root: {e}"))?;
-        let canon = fs::canonicalize(raw).map_err(|e| format!("failed to canonicalize vault: {e}"))?;
+        let canon = validate_and_prepare_plugin_vault_root(path.as_ref())?;
         let mut guard = self
             .vault_root
             .lock()
@@ -209,7 +444,22 @@ impl FlowCytoPluginState {
             .lock()
             .map_err(|_| "failed to lock vault_root".to_string())?
             .clone();
-        WorkspaceVault::open_or_create(&root).map_err(|e| e.to_string())
+        if is_forbidden_plugin_vault_root_str(&root.to_string_lossy()) {
+            return Err(format!(
+                "refusing unsafe or system directory as vault root: {}",
+                root.display()
+            ));
+        }
+        let vault = WorkspaceVault::open_or_create(&root).map_err(|e| e.to_string())?;
+        if vault.root().parent().is_none()
+            || is_forbidden_plugin_vault_root_str(&vault.root().to_string_lossy())
+        {
+            return Err(format!(
+                "pinned vault root resolves to a forbidden directory: {}",
+                vault.root().display()
+            ));
+        }
+        Ok(vault)
     }
 
     pub fn read_workspace(&self, relative_path: &str) -> Result<serde_json::Value, String> {
@@ -644,5 +894,50 @@ mod tests {
         let res = bin_2d_parallel_with_options(&x, &y, None, 16, Some((0.0, 1.0)), Some((0.0, 1.0)), true).unwrap();
         assert_eq!(res.total_binned, 4);
         assert_eq!(res.max_count, 2);
+    }
+
+    #[test]
+    fn loop7_plugin_vault_rejects_forbidden_roots_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let valid_vault = dir.path().join("OSI-Vault").join("Cytometry");
+        let state = FlowCytoPluginState::with_vault_root(valid_vault, false).unwrap();
+
+        for bad in ["/", "/tmp", "/etc", "/System", "/usr", "relative/vault"] {
+            assert!(
+                state.set_vault_root(bad).is_err(),
+                "plugin set_vault_root MUST reject '{bad}'"
+            );
+            assert!(
+                FlowCytoPluginState::with_vault_root(PathBuf::from(bad), false).is_err(),
+                "plugin with_vault_root MUST reject '{bad}'"
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_pb = PathBuf::from(home);
+            for sub in [
+                home_pb.clone(),
+                home_pb.join(".ssh"),
+                home_pb.join(".aws"),
+                home_pb.join(".gnupg"),
+                home_pb.join(".config"),
+            ] {
+                assert!(state.set_vault_root(&sub).is_err());
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let etc_link = dir.path().join("etc_symlink");
+            symlink("/etc", &etc_link).unwrap();
+            assert!(state.set_vault_root(&etc_link).is_err());
+
+            let victim = dir.path().join("victim.json");
+            fs::write(&victim, b"KEEP").unwrap();
+            let link_target = dir.path().join("link_handoff.json");
+            symlink(&victim, &link_target).unwrap();
+            assert!(write_file_atomic(&link_target, b"OVERWRITE").is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+        }
     }
 }

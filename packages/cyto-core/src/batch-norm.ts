@@ -209,14 +209,15 @@ function buildMonotoneSpline(
   const m: number[] = [secant[0]];
   for (let i = 1; i < n - 1; i++) m.push((secant[i - 1] + secant[i]) / 2);
   m.push(secant[n - 2]);
-  // Fritsch & Carlson (1980) limiter, as in R splinefun(method = "monoH.FC").
+  // Fritsch & Carlson (1980) §4 downward-closed radius-3 circle limiter, matching R splinefun(method = "monoH.FC").
+  // Enforcing alpha^2 + beta^2 <= 9 guarantees alpha, beta <= 3 so subsequent shrinkage of m[i+1] on
+  // interval i+1 strictly preserves monotonicity on interval i (P0-FC2-3).
   for (let i = 0; i < n - 1; i++) {
     const alpha = m[i] / secant[i];
     const beta = m[i + 1] / secant[i];
-    const a2b3 = 2 * alpha + beta - 3;
-    const ab23 = alpha + 2 * beta - 3;
-    if (a2b3 > 0 && ab23 > 0 && alpha * (a2b3 + ab23) < a2b3 * a2b3) {
-      const tau = (3 * secant[i]) / Math.sqrt(alpha * alpha + beta * beta);
+    const r2 = alpha * alpha + beta * beta;
+    if (r2 > 9) {
+      const tau = (3 * secant[i]) / Math.sqrt(r2);
       m[i] = tau * alpha;
       m[i + 1] = tau * beta;
     }
@@ -615,6 +616,96 @@ export function fitCytoNormModel(options: FitCytoNormOptions): CytoNormModel {
   };
 }
 
+function assertValidSpline(s: unknown, label: string): asserts s is CytoNormSpline {
+  if (!s || typeof s !== 'object') {
+    throw new Error(`Invalid CytoNorm spline (${label}): expected object`);
+  }
+  const sp = s as CytoNormSpline;
+  if (
+    !Array.isArray(sp.x) ||
+    !Array.isArray(sp.y) ||
+    !Array.isArray(sp.m) ||
+    sp.x.length === 0 ||
+    sp.x.length !== sp.y.length ||
+    sp.x.length !== sp.m.length
+  ) {
+    throw new Error(
+      `Invalid CytoNorm spline (${label}): x, y, and m must be equal-length non-empty arrays`,
+    );
+  }
+  if (typeof sp.tailSlope !== 'number' || !Number.isFinite(sp.tailSlope) || sp.tailSlope <= 0) {
+    throw new Error(`Invalid CytoNorm spline (${label}): tailSlope must be a positive finite number`);
+  }
+  for (let i = 0; i < sp.x.length; i++) {
+    if (!Number.isFinite(sp.x[i]) || !Number.isFinite(sp.y[i]) || !Number.isFinite(sp.m[i])) {
+      throw new Error(`Invalid CytoNorm spline (${label}): knot ${i} contains non-finite value`);
+    }
+    if (i > 0 && !(sp.x[i] > sp.x[i - 1])) {
+      throw new Error(`Invalid CytoNorm spline (${label}): knot x values must be strictly increasing`);
+    }
+  }
+}
+
+export function assertValidCytoNormModel(model: unknown): asserts model is CytoNormModel {
+  if (!model || typeof model !== 'object') {
+    throw new Error('Invalid CytoNorm model: expected object');
+  }
+  const m = model as CytoNormModel;
+  if (m.schemaVersion !== '1.0.0') {
+    throw new Error(`Unsupported CytoNorm model schemaVersion "${String(m.schemaVersion)}"`);
+  }
+  if (!Array.isArray(m.channels) || m.channels.length === 0 || m.channels.some((c) => typeof c !== 'string' || !c)) {
+    throw new Error('Invalid CytoNorm model: channels must be a non-empty string array');
+  }
+  const d = m.channels.length;
+  if (!m.transforms || typeof m.transforms !== 'object') {
+    throw new Error('Invalid CytoNorm model: transforms map is missing');
+  }
+  for (const ch of m.channels) {
+    if (!Object.hasOwn(m.transforms, ch) || !m.transforms[ch] || typeof m.transforms[ch] !== 'object') {
+      throw new Error(`Invalid CytoNorm model: missing transform spec for channel "${ch}"`);
+    }
+  }
+  if (!Array.isArray(m.centroids) || m.centroids.length === 0) {
+    throw new Error('Invalid CytoNorm model: centroids must be a non-empty 2D array');
+  }
+  const k = m.centroids.length;
+  for (let c = 0; c < k; c++) {
+    const row = m.centroids[c];
+    if (!Array.isArray(row) || row.length !== d || row.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+      throw new Error(`Invalid CytoNorm model: centroid[${c}] must have ${d} finite numbers`);
+    }
+  }
+  if (!Array.isArray(m.batches) || m.batches.length === 0) {
+    throw new Error('Invalid CytoNorm model: batches must be a non-empty array');
+  }
+  for (const b of m.batches) {
+    if (!b || typeof b !== 'object' || typeof b.batchId !== 'string' || !b.batchId) {
+      throw new Error('Invalid CytoNorm model: each batch requires a non-empty batchId');
+    }
+    if (!Array.isArray(b.globalSplines) || b.globalSplines.length !== d) {
+      throw new Error(`Invalid CytoNorm model: batch "${b.batchId}" globalSplines length must equal ${d}`);
+    }
+    b.globalSplines.forEach((sp, j) => assertValidSpline(sp, `${b.batchId}.globalSplines[${j}]`));
+    if (!Array.isArray(b.clusters) || b.clusters.length !== k) {
+      throw new Error(`Invalid CytoNorm model: batch "${b.batchId}" clusters length must equal ${k}`);
+    }
+    b.clusters.forEach((cl, ci) => {
+      if (!cl || typeof cl !== 'object') {
+        throw new Error(`Invalid CytoNorm model: batch "${b.batchId}" cluster[${ci}] must be an object`);
+      }
+      if (cl.splines !== null) {
+        if (!Array.isArray(cl.splines) || cl.splines.length !== d) {
+          throw new Error(
+            `Invalid CytoNorm model: batch "${b.batchId}" cluster[${ci}].splines must be null or length ${d}`,
+          );
+        }
+        cl.splines.forEach((sp, j) => assertValidSpline(sp, `${b.batchId}.clusters[${ci}].splines[${j}]`));
+      }
+    });
+  }
+}
+
 /**
  * Normalize one sample with its batch's splines. The input is not modified: normalized channels get
  * new buffers in raw units, and all other columns and channel metadata are carried over by reference.
@@ -625,6 +716,7 @@ export function applyCytoNorm(
   batchId: string,
   model: CytoNormModel,
 ): ApplyCytoNormResult {
+  assertValidCytoNormModel(model);
   const batch = model.batches.find((b) => b.batchId === batchId);
   if (!batch) {
     throw new Error(

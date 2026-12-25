@@ -28,39 +28,47 @@ const finiteConditionNumber = z.preprocess(
 );
 
 export const TransformSpecSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('linear'),
-    min: finiteNumber.optional(),
-    max: finiteNumber.optional(),
-    gain: finiteNumber.positive().optional(),
-    boundMin: finiteNumber.optional(),
-    boundMax: finiteNumber.optional(),
-  }),
-  z.object({
-    type: z.literal('log10'),
-    minDecade: finiteNumber.optional(),
-    maxDecade: finiteNumber.optional(),
-    floor: finiteNumber.optional(),
-    boundMin: finiteNumber.optional(),
-    boundMax: finiteNumber.optional(),
-  }),
-  z.object({
-    type: z.literal('arcsinh'),
-    cofactor: finiteNumber.positive(),
-    min: finiteNumber.optional(),
-    max: finiteNumber.optional(),
-    boundMin: finiteNumber.optional(),
-    boundMax: finiteNumber.optional(),
-  }),
-  z.object({
-    type: z.literal('logicle'),
-    T: finiteNumber.positive(),
-    W: finiteNumber.min(0),
-    M: finiteNumber.positive(),
-    A: finiteNumber,
-    boundMin: finiteNumber.optional(),
-    boundMax: finiteNumber.optional(),
-  }),
+  z
+    .object({
+      type: z.literal('linear'),
+      min: finiteNumber.optional(),
+      max: finiteNumber.optional(),
+      gain: finiteNumber.positive().optional(),
+      boundMin: finiteNumber.optional(),
+      boundMax: finiteNumber.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('log10'),
+      minDecade: finiteNumber.optional(),
+      maxDecade: finiteNumber.optional(),
+      floor: finiteNumber.optional(),
+      boundMin: finiteNumber.optional(),
+      boundMax: finiteNumber.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('arcsinh'),
+      cofactor: finiteNumber.positive(),
+      min: finiteNumber.optional(),
+      max: finiteNumber.optional(),
+      boundMin: finiteNumber.optional(),
+      boundMax: finiteNumber.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('logicle'),
+      T: finiteNumber.positive(),
+      W: finiteNumber.min(0),
+      M: finiteNumber.positive(),
+      A: finiteNumber,
+      boundMin: finiteNumber.optional(),
+      boundMax: finiteNumber.optional(),
+    })
+    .strict(),
 ]);
 
 const BaseGateSchema = z.object({
@@ -76,14 +84,16 @@ const BaseGateSchema = z.object({
   compensationRef: z.string().optional(),
   extraDimensions: z
     .array(
-      z.object({
-        channel: z.string().min(1),
-        min: lowerBoundNumber.optional(),
-        max: upperBoundNumber.optional(),
-        transform: TransformSpecSchema.optional(),
-        boundMin: finiteNumber.optional(),
-        boundMax: finiteNumber.optional(),
-      }),
+      z
+        .object({
+          channel: z.string().min(1),
+          min: lowerBoundNumber.optional(),
+          max: upperBoundNumber.optional(),
+          transform: TransformSpecSchema.optional(),
+          boundMin: finiteNumber.optional(),
+          boundMax: finiteNumber.optional(),
+        })
+        .strict(),
     )
     .optional(),
   ndEllipsoid: z
@@ -94,6 +104,7 @@ const BaseGateSchema = z.object({
       distanceSquare: finiteNumber.positive(),
       transforms: z.array(TransformSpecSchema.optional()).optional(),
     })
+    .strict()
     .optional(),
   metadata: z
     .object({
@@ -102,6 +113,7 @@ const BaseGateSchema = z.object({
       proposedBy: z.enum(['user', 'ai', 'template', 'wsp', 'gatingml', 'xit']).optional(),
       fmoChecked: z.boolean().optional(),
     })
+    .strict()
     .optional(),
 });
 
@@ -113,7 +125,7 @@ export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.disc
       xChannel: z.string().min(1),
       yChannel: z.string().min(1),
       vertices: z.array(z.tuple([finiteNumber, finiteNumber])).min(3),
-    }),
+    }).strict(),
     BaseGateSchema.extend({
       type: z.literal('rectangle'),
       xChannel: z.string().min(1),
@@ -122,7 +134,7 @@ export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.disc
       xMax: upperBoundNumber,
       yMin: lowerBoundNumber,
       yMax: upperBoundNumber,
-    }),
+    }).strict(),
     BaseGateSchema.extend({
       type: z.literal('ellipse'),
       xChannel: z.string().min(1),
@@ -132,7 +144,7 @@ export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.disc
       rx: finiteNumber.positive(),
       ry: finiteNumber.positive(),
       angleRad: finiteNumber,
-    }),
+    }).strict(),
     BaseGateSchema.extend({
       type: z.literal('quadrant'),
       xChannel: z.string().min(1),
@@ -140,20 +152,135 @@ export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.disc
       cx: finiteNumber,
       cy: finiteNumber,
       region: z.enum(['Q1', 'Q2', 'Q3', 'Q4']),
-    }),
+    }).strict(),
     BaseGateSchema.extend({
       type: z.literal('range'),
       xChannel: z.string().min(1),
       min: lowerBoundNumber,
       max: upperBoundNumber,
-    }),
+    }).strict(),
     BaseGateSchema.extend({
       type: z.literal('boolean'),
       op: z.enum(['AND', 'OR', 'NOT']),
       refs: z.array(z.string().min(1)).min(1),
-    }),
+    }).strict(),
   ],
 );
+
+const CytoNormSplineSchema = z
+  .object({
+    x: z.array(finiteNumber).min(1),
+    y: z.array(finiteNumber).min(1),
+    m: z.array(finiteNumber).min(1),
+    tailSlope: finiteNumber.positive(),
+  })
+  .strict()
+  .superRefine((sp, ctx) => {
+    if (sp.x.length !== sp.y.length || sp.x.length !== sp.m.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'CytoNorm spline x, y, and m arrays must have identical length',
+      });
+      return;
+    }
+    for (let i = 1; i < sp.x.length; i++) {
+      if (!(sp.x[i] > sp.x[i - 1])) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'CytoNorm spline x knots must be strictly increasing',
+        });
+        return;
+      }
+    }
+  });
+
+export const CytoNormModelSchema = z
+  .object({
+    schemaVersion: z.literal('1.0.0'),
+    method: z.literal('cytonorm-quantile-pchip'),
+    channels: z.array(z.string().min(1)).min(1),
+    transforms: z.record(z.string(), TransformSpecSchema),
+    quantiles: z.array(finiteNumber).min(1),
+    numClusters: z.number().int().positive(),
+    seed: z.number().int(),
+    centroids: z.array(z.array(finiteNumber)).min(1),
+    goalQuantiles: z.array(z.array(z.array(finiteNumber)).nullable()),
+    batches: z
+      .array(
+        z
+          .object({
+            batchId: z.string().min(1),
+            anchorEvents: z.number().int().nonnegative(),
+            globalSplines: z.array(CytoNormSplineSchema).min(1),
+            clusters: z.array(
+              z
+                .object({
+                  source: z.enum(['cluster', 'global']),
+                  anchorEvents: z.number().int().nonnegative(),
+                  quantiles: z.array(z.array(finiteNumber)).nullable(),
+                  splines: z.array(CytoNormSplineSchema).nullable(),
+                })
+                .strict(),
+            ),
+          })
+          .strict(),
+      )
+      .min(1),
+    clusterAbundanceCv: z.array(finiteNumber),
+    alignment: z.record(
+      z.string(),
+      z
+        .object({
+          emdBefore: finiteNumber,
+          emdAfter: finiteNumber,
+          emdReduction: finiteNumber.nullable(),
+          byBatch: z.array(
+            z
+              .object({
+                batchId: z.string().min(1),
+                emdBefore: finiteNumber,
+                emdAfter: finiteNumber,
+                emdReduction: finiteNumber.nullable(),
+              })
+              .strict(),
+          ),
+        })
+        .strict(),
+    ),
+  })
+  .strict()
+  .superRefine((m, ctx) => {
+    const d = m.channels.length;
+    const k = m.centroids.length;
+    for (const ch of m.channels) {
+      if (!Object.hasOwn(m.transforms, ch)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `CytoNorm model missing transform for channel "${ch}"`,
+        });
+      }
+    }
+    if (m.centroids.some((row) => row.length !== d)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'CytoNorm centroid dimension must match channels.length',
+      });
+    }
+    for (const b of m.batches) {
+      if (b.globalSplines.length !== d || b.clusters.length !== k) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `CytoNorm batch "${b.batchId}" globalSplines/clusters count mismatch`,
+        });
+      }
+      if (b.clusters.some((c) => c.splines !== null && c.splines.length !== d)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `CytoNorm batch "${b.batchId}" cluster spline count must match channels.length`,
+        });
+      }
+    }
+  });
 
 export const FlowCytoWorkspaceSchema = z.object({
   schemaVersion: z.literal('1.0.0'),
@@ -266,7 +393,7 @@ export const FlowCytoWorkspaceSchema = z.object({
       z.object({
         id: z.string().min(1),
         name: z.string().min(1),
-        model: z.record(z.string(), z.unknown()),
+        model: CytoNormModelSchema,
       }),
     )
     .optional(),

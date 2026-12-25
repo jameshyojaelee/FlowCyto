@@ -109,6 +109,7 @@ export interface NotionPublishOptions {
   propertyMap?: NotionDatabasePropertyMap;
   plots?: readonly NotionPlotAttachment[];
   apiBaseUrl?: string;
+  allowCustomOriginForTesting?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -127,8 +128,17 @@ const MAX_RICH_TEXT_CHARS = 1950;
 const MAX_TABLE_ROWS = 95;
 
 function redactToken(text: string, token: string): string {
-  if (!token || token.length < 4) return text;
-  return text.split(token).join('[REDACTED]');
+  let out = text;
+  if (token && token.length >= 4) {
+    out = out.split(token).join('[REDACTED]');
+    const encTok = encodeURIComponent(token);
+    if (encTok.length >= 4 && encTok !== token) {
+      out = out.split(encTok).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/Bearer\s+[^\s"'`,;)}\]]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/(?:ntn_|secret_|sk-ant-|sk-|AIza)[A-Za-z0-9_-]{8,}/g, '[REDACTED]');
+  return out;
 }
 
 function chunkText(input: string, maxLen = MAX_RICH_TEXT_CHARS): string[] {
@@ -736,10 +746,13 @@ export function buildNotionPagePayload(
   };
 }
 
-function assertSafeNotionApiBase(apiBaseUrl?: string, hasInjectedFetch?: boolean): string {
+function assertSafeNotionApiBase(
+  apiBaseUrl?: string,
+  allowCustomOriginForTesting?: boolean,
+): string {
   const base = (apiBaseUrl ?? 'https://api.notion.com').replace(/\/+$/, '');
   const parsed = new URL(base);
-  if (!hasInjectedFetch && parsed.origin !== 'https://api.notion.com') {
+  if (!allowCustomOriginForTesting && parsed.origin !== 'https://api.notion.com') {
     throw new Error(`Refusing untrusted Notion API origin "${parsed.origin}"`);
   }
   return base;
@@ -751,6 +764,7 @@ export async function uploadPngToNotion(options: {
   filename: string;
   pngBytes: Uint8Array;
   apiBaseUrl?: string;
+  allowCustomOriginForTesting?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<{ fileUploadId: string }> {
   const token = options.token.trim();
@@ -759,7 +773,7 @@ export async function uploadPngToNotion(options: {
   if (typeof fetchFn !== 'function') {
     throw new Error('Global fetch() is unavailable in this runtime');
   }
-  const base = assertSafeNotionApiBase(options.apiBaseUrl, Boolean(options.fetchImpl));
+  const base = assertSafeNotionApiBase(options.apiBaseUrl, options.allowCustomOriginForTesting);
   const safeName = options.filename.replace(/[^a-zA-Z0-9._-]/g, '_') || 'flowcyto-plot.png';
 
   const createRes = await fetchFn(`${base}/v1/file_uploads`, {
@@ -818,7 +832,7 @@ export async function publishReportToNotion(
   if (typeof fetchFn !== 'function') {
     throw new Error('Global fetch() is unavailable in this runtime');
   }
-  const base = assertSafeNotionApiBase(options.apiBaseUrl, Boolean(options.fetchImpl));
+  const base = assertSafeNotionApiBase(options.apiBaseUrl, options.allowCustomOriginForTesting);
 
   const targets = [options.parentPageId, options.databaseId, options.appendToPageId].filter(
     (v): v is string => typeof v === 'string' && v.trim().length > 0,
