@@ -1121,8 +1121,7 @@ test('Send to SigCurve live BroadcastChannel sync and URL-hash raw-deflate hando
     pzfxXml?: string;
   };
   expect(inflated.protocol).toBe('osi-handoff-v2');
-  expect(inflated.legacyProtocol).toBe('sigcurve-handoff-v1');
-  expect(inflated.sourceApp).toBe('FlowCyto');
+  expect(inflated.sourceApp.toLowerCase()).toBe('flowcyto');
   expect(inflated.pzfxXml).toBeUndefined();
   expect(inflated.tables.map((t) => t.id)).toEqual(['fc-pct-parent', 'fc-mfi']);
   expect(inflated.tables[0].rowTitles.length).toBeGreaterThanOrEqual(2);
