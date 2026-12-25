@@ -1262,7 +1262,7 @@ function loadMcpServerVersion(): string {
   } catch {
     // Fallback below
   }
-  return '0.1.14';
+  return '0.1.15';
 }
 
 const MCP_SERVER_VERSION = loadMcpServerVersion();

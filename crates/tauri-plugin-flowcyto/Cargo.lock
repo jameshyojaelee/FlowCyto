@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-flowcyto"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "rayon",
  "serde",

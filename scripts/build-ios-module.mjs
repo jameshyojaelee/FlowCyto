@@ -51,7 +51,7 @@ const manifest = {
   schemaVersion: 1,
   slug: 'flowcyto',
   name: 'FlowCyto',
-  version: webPkg.version || '0.1.14',
+  version: webPkg.version || '0.1.15',
   discipline: 'biology',
   tagline: 'Flow, spectral & mass cytometry analysis, gating & unmixing',
   replaces: 'FlowJo & FCS Express',
