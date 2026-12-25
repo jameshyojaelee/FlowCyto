@@ -8,7 +8,7 @@ import {
   writeFcs,
   type FcsDataset,
 } from '@flowcyto/cyto-core';
-import { generatePbmcStarterBundle } from '@flowcyto/cyto-data';
+import { generateCytofFixture, generatePbmcStarterBundle } from '@flowcyto/cyto-data';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FlowCytoMcpEngine } from '../src/index.js';
 
@@ -247,5 +247,51 @@ describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats
     expect(sc.table.biologicalUnitCount).toBe(1);
     expect(sc.table.rows.length).toBeGreaterThanOrEqual(4);
     expect(parseFcs(healthyBytes).eventCount).toBe(500);
+
+    // Uncompensated CyTOF sample loaded into a workspace that already holds a fluorescence compensation matrix
+    // MUST report compensationQc.applied === false (never falsely inheriting the incompatible fluorescence matrix!)
+    const cytof = generateCytofFixture(200);
+    const cytofName = Object.keys(cytof.files)[0]!;
+    fs.writeFileSync(path.join(tmp, 'CyTOF_Sample.fcs'), cytof.files[cytofName]);
+    engine.context.workspace.compensationMatrices.push({
+      id: 'unused_fl_comp',
+      name: 'Unused Fluorescence Matrix',
+      channels: ['FITC-A', 'PE-A'],
+      spillover: [
+        [1, 0.15],
+        [0.05, 1],
+      ],
+      inverse: [
+        [1.0076, -0.1511],
+        [-0.0504, 1.0076],
+      ],
+      conditionNumber: 1.25,
+      qcStatus: 'pass',
+    });
+    engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'propose_gates',
+        arguments: { filePath: 'CyTOF_Sample.fcs', applyToWorkspace: true },
+      },
+    });
+    const cytofHandoff: any = engine.handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'stats',
+        arguments: { sampleId: 'CyTOF_Sample.fcs', format: 'osi-handoff-v2' },
+      },
+    });
+    expect(cytofHandoff.result.isError).toBe(false);
+    expect(cytofHandoff.result.structuredContent.table.compensationQc).toEqual({
+      applied: false,
+      conditionNumber: null,
+      qcStatus: null,
+      warnings: [],
+    });
   });
 });

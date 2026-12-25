@@ -707,5 +707,35 @@ describe('@flowcyto/cli E2E', () => {
       expect(parsed.keywords.FLOWCYTO_COMPENSATED).toBe('true');
       expect(parsed.keywords.FLOWCYTO_GATE_ID).toBe(firstGate.gateId);
     }
+
+    // CLI stats --format osi-handoff-v2 reports compensationQc.applied=true when compensated, and false under --raw
+    const cliHandoffComp = runFlowCyto([
+      'stats',
+      healthyPath,
+      '--workspace',
+      wsPath,
+      '--format',
+      'osi-handoff-v2',
+      '--json',
+    ]);
+    expect(cliHandoffComp.status).toBe(0);
+    const cliHandoffCompJson = JSON.parse(cliHandoffComp.stdout);
+    expect(cliHandoffCompJson.envelope.schemaVersion).toBe('osi-handoff-v2');
+    expect(cliHandoffCompJson.table.compensationQc.applied).toBe(true);
+
+    const cliHandoffRaw = runFlowCyto([
+      'stats',
+      healthyPath,
+      '--workspace',
+      wsPath,
+      '--raw',
+      '--format',
+      'osi-handoff-v2',
+      '--json',
+    ]);
+    expect(cliHandoffRaw.status).toBe(0);
+    const cliHandoffRawJson = JSON.parse(cliHandoffRaw.stdout);
+    expect(cliHandoffRawJson.table.compensationQc.applied).toBe(false);
+    expect(cliHandoffRawJson.table.compensationQc.conditionNumber).toBeNull();
   });
 });

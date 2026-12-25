@@ -3208,11 +3208,19 @@ export class FlowCytoMcpEngine {
                     : [parsedStats.sampleId];
                 const handoffSamples: OsiPopulationSampleInput[] = [];
                 let activeComp: CompensationMatrix | undefined;
+                let activeUnmix: SpectralUnmixingModel | undefined;
+                let anySampleCompensated = false;
                 for (const ref of targetRefs) {
                   const { key: sKey, dataset: rawDs } = this.resolveDatasetEntry(ref);
                   const evalInfo = this.getEvaluatedDataset(rawDs, sKey);
-                  if (evalInfo.compensated && evalInfo.compMatrix && !activeComp) {
-                    activeComp = evalInfo.compMatrix;
+                  if (evalInfo.compensated) {
+                    anySampleCompensated = true;
+                    if (evalInfo.compMatrix && !activeComp) {
+                      activeComp = evalInfo.compMatrix;
+                    }
+                  }
+                  if (evalInfo.unmixed && evalInfo.unmixingModel && !activeUnmix) {
+                    activeUnmix = evalInfo.unmixingModel;
                   }
                   const qcRes = parsedStats.excludeQc ? runTimeSeriesQc(rawDs) : undefined;
                   const sampleStats = computePopulationStats(
@@ -3254,8 +3262,9 @@ export class FlowCytoMcpEngine {
                   sampleMetadata: this.context.workspace.sampleMetadata,
                   studyTitle: parsedStats.studyTitle ?? this.context.workspace.name,
                   qcFilterApplied: Boolean(parsedStats.excludeQc),
-                  compensation: activeComp ?? this.context.workspace.compensationMatrices.at(-1),
-                  unmixing: this.context.workspace.unmixingModels.at(-1),
+                  compensation: activeComp,
+                  compensationApplied: anySampleCompensated,
+                  unmixing: activeUnmix,
                   toApp: parsedStats.toApp ?? 'sigcurve',
                   payloadFormat: parsedStats.payloadFormat ?? 'json',
                   rawInputSha256s: parsedStats.rawInputSha256s,

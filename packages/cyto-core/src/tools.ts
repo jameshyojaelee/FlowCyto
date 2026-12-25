@@ -1041,6 +1041,25 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             ...(qcRes ? { qcPassed: qcRes.passed } : {}),
           };
         });
+        const anyCompensated = samples.some(
+          (s) => s.dataset?.keywords.FLOWCYTO_COMPENSATED?.trim().toLowerCase() === 'true',
+        );
+        const anyUnmixed = samples.some(
+          (s) => s.dataset?.keywords.FLOWCYTO_UNMIXED?.trim().toLowerCase() === 'true',
+        );
+        const matchedComp = anyCompensated
+          ? [...ctx.workspace.compensationMatrices]
+              .reverse()
+              .find((m) =>
+                samples.some(
+                  (s) =>
+                    s.dataset &&
+                    m.channels.length > 0 &&
+                    m.channels.every((ch) => resolveChannelIndex(s.dataset!, ch) >= 0),
+                ),
+              )
+          : undefined;
+        const matchedUnmix = anyUnmixed ? ctx.workspace.unmixingModels.at(-1) : undefined;
         const bundle = exportOsiPopulationHandoffV2({
           samples,
           gates: ctx.workspace.gates,
@@ -1048,8 +1067,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           sampleMetadata: ctx.workspace.sampleMetadata,
           studyTitle: input.studyTitle ?? ctx.workspace.name,
           qcFilterApplied: Boolean(input.excludeQc),
-          compensation: ctx.workspace.compensationMatrices.at(-1),
-          unmixing: ctx.workspace.unmixingModels.at(-1),
+          compensation: matchedComp,
+          compensationApplied: anyCompensated,
+          unmixing: matchedUnmix,
           toApp: input.toApp ?? 'sigcurve',
           payloadFormat: input.payloadFormat ?? 'json',
           rawInputSha256s: input.rawInputSha256s,

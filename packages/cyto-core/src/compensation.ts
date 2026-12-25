@@ -17,9 +17,6 @@ export const SPILLOVER_CONDITION_WARN_THRESHOLD = 1_000;
 /** Default 2-norm condition number above which spillover matrices are refused as critically ill-conditioned. */
 export const SPILLOVER_CONDITION_MAX_THRESHOLD = 1e12;
 
-/** Minimum geometric-mean Hadamard-scaled determinant below which a matrix is refused as singular. */
-export const SPILLOVER_MIN_SCALED_DET = 1e-12;
-
 const FLOAT32_MAX_FINITE = 3.4028234663852886e38;
 
 export type SpilloverErrorCode =
@@ -77,7 +74,23 @@ export interface SpilloverValidationReport {
   error?: string;
 }
 
-function matrixInfinityNorm(M: readonly (readonly number[])[]): number {
+function matrixMaxAbs(M: readonly (readonly number[])[]): number {
+  let maxAbs = 0;
+  for (let i = 0; i < M.length; i++) {
+    const row = M[i];
+    if (!row) return Infinity;
+    for (let j = 0; j < row.length; j++) {
+      const v = row[j];
+      if (typeof v !== 'number' || !Number.isFinite(v)) return Infinity;
+      const av = Math.abs(v);
+      if (av > maxAbs) maxAbs = av;
+    }
+  }
+  return maxAbs;
+}
+
+function scaledMatrixInfinityNorm(M: readonly (readonly number[])[], scale: number): number {
+  if (!(scale > 0) || !Number.isFinite(scale)) return Infinity;
   let maxRowSum = 0;
   for (let i = 0; i < M.length; i++) {
     const row = M[i];
@@ -85,12 +98,48 @@ function matrixInfinityNorm(M: readonly (readonly number[])[]): number {
     let sum = 0;
     for (let j = 0; j < row.length; j++) {
       const v = row[j];
-      if (!Number.isFinite(v)) return Infinity;
-      sum += Math.abs(v);
+      if (typeof v !== 'number' || !Number.isFinite(v)) return Infinity;
+      sum += Math.abs(v / scale);
     }
     if (sum > maxRowSum) maxRowSum = sum;
   }
   return maxRowSum;
+}
+
+function resolveValidationThresholds(options?: SpilloverValidationOptions): {
+  warnThreshold: number;
+  maxThreshold: number;
+} {
+  let maxThreshold = SPILLOVER_CONDITION_MAX_THRESHOLD;
+  if (options?.maxConditionNumber !== undefined) {
+    if (
+      typeof options.maxConditionNumber !== 'number' ||
+      !Number.isFinite(options.maxConditionNumber) ||
+      options.maxConditionNumber < 1
+    ) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_ILL_CONDITIONED',
+        `Invalid maxConditionNumber option (${String(options.maxConditionNumber)}); expected a finite number >= 1`,
+      );
+    }
+    maxThreshold = options.maxConditionNumber;
+  }
+
+  let warnThreshold = Math.min(SPILLOVER_CONDITION_WARN_THRESHOLD, maxThreshold);
+  if (options?.warnConditionNumber !== undefined) {
+    if (
+      typeof options.warnConditionNumber !== 'number' ||
+      !Number.isFinite(options.warnConditionNumber) ||
+      options.warnConditionNumber < 1
+    ) {
+      throw new SpilloverMatrixError(
+        'SPILLOVER_ILL_CONDITIONED',
+        `Invalid warnConditionNumber option (${String(options.warnConditionNumber)}); expected a finite number >= 1`,
+      );
+    }
+    warnThreshold = options.warnConditionNumber;
+  }
+  return { warnThreshold, maxThreshold };
 }
 
 function invertMatrixInternal(matrix: readonly (readonly number[])[]): {
@@ -115,7 +164,7 @@ function invertMatrixInternal(matrix: readonly (readonly number[])[]): {
       );
     }
     const row = new Float64Array(2 * n);
-    let rowNormSq = 0;
+    let rowMax = 0;
     for (let j = 0; j < n; j++) {
       const val = srcRow[j];
       if (typeof val !== 'number' || !Number.isFinite(val)) {
@@ -126,11 +175,16 @@ function invertMatrixInternal(matrix: readonly (readonly number[])[]): {
       }
       const absV = Math.abs(val);
       if (absV > maxEntry) maxEntry = absV;
-      rowNormSq += val * val;
+      if (absV > rowMax) rowMax = absV;
       row[j] = val;
     }
-    if (rowNormSq > 0) {
-      sumLogRowNorm += 0.5 * Math.log(rowNormSq);
+    if (rowMax > 0) {
+      let scaledNormSq = 0;
+      for (let j = 0; j < n; j++) {
+        const u = srcRow[j] / rowMax;
+        scaledNormSq += u * u;
+      }
+      sumLogRowNorm += Math.log(rowMax) + 0.5 * Math.log(scaledNormSq);
     } else {
       zeroRowFound = true;
     }
@@ -292,23 +346,31 @@ export function matrixConditionNumber(M: readonly (readonly number[])[]): number
   const cols = Array.isArray(M[0]) ? M[0].length : 0;
   if (cols === 0 || rows < cols) return Infinity; // Empty or underdetermined matrix cannot have full column rank
 
-  // Copy columns of M into V[0..cols-1] and validate shape & finiteness
-  const V: Float64Array[] = Array.from({ length: cols }, () => new Float64Array(rows));
+  // Pre-scan shape, finiteness, and global maxAbs so scaling V by 1/maxAbs prevents x*x overflow/underflow
+  // across the entire IEEE-754 Float64 range (e.g. 1e-300 to 1e300).
+  let maxAbs = 0;
   for (let r = 0; r < rows; r++) {
     const row = M[r];
     if (!Array.isArray(row) || row.length !== cols) return Infinity;
     for (let c = 0; c < cols; c++) {
       const val = row[c];
       if (typeof val !== 'number' || !Number.isFinite(val)) return Infinity;
-      V[c][r] = val;
+      const av = Math.abs(val);
+      if (av > maxAbs) maxAbs = av;
+    }
+  }
+  if (!(maxAbs > 0)) return Infinity;
+
+  const V: Float64Array[] = Array.from({ length: cols }, () => new Float64Array(rows));
+  for (let r = 0; r < rows; r++) {
+    const row = M[r];
+    for (let c = 0; c < cols; c++) {
+      V[c][r] = row[c] / maxAbs;
     }
   }
 
   if (cols === 1) {
-    let normSq = 0;
-    const v0 = V[0];
-    for (let r = 0; r < rows; r++) normSq += v0[r] * v0[r];
-    return normSq > 0 ? 1 : Infinity;
+    return 1;
   }
 
   // One-sided Hestenes Jacobi orthogonalization of columns
@@ -556,8 +618,7 @@ function evaluateValidatedSpillover(
   warnings: string[];
   regularized: boolean;
 } {
-  const warnThreshold = options?.warnConditionNumber ?? SPILLOVER_CONDITION_WARN_THRESHOLD;
-  const maxThreshold = options?.maxConditionNumber ?? SPILLOVER_CONDITION_MAX_THRESHOLD;
+  const { warnThreshold, maxThreshold } = resolveValidationThresholds(options);
   const { dimension: n, channels } = validateSpilloverStructureAndEntries(spill);
   const warnings: string[] = [];
 
@@ -602,9 +663,14 @@ function evaluateValidatedSpillover(
     }
 
     const invRes = invertMatrixInternal(spill.matrix);
-    const normInfS = matrixInfinityNorm(spill.matrix);
-    const normInfInv = matrixInfinityNorm(invRes.inverse);
-    const infLowerBound = (normInfS * normInfInv) / n;
+    const maxS = matrixMaxAbs(spill.matrix);
+    const maxInv = matrixMaxAbs(invRes.inverse);
+    const scaledNormS = scaledMatrixInfinityNorm(spill.matrix, maxS);
+    const scaledNormInv = scaledMatrixInfinityNorm(invRes.inverse, maxInv);
+    const scaleProd = maxS * maxInv;
+    const infLowerBound = Number.isFinite(scaleProd)
+      ? (scaledNormS * scaledNormInv * scaleProd) / n
+      : Infinity;
     const conditionNumber = Math.max(svdConditionNumber, infLowerBound);
 
     if (!Number.isFinite(conditionNumber) || !isConsistentInverse(spill.matrix, invRes.inverse)) {
@@ -743,7 +809,7 @@ export function buildCompensationMatrix(
     spillover: spill.matrix.map((r) => [...r]),
     inverse: evaluated.inverse,
     conditionNumber: evaluated.conditionNumber,
-    determinant: evaluated.determinant,
+    ...(Number.isFinite(evaluated.determinant) ? { determinant: evaluated.determinant } : {}),
     scaledDeterminant: evaluated.scaledDeterminant,
     qcStatus: evaluated.qcStatus,
     ...(evaluated.warnings.length > 0 ? { qcWarnings: evaluated.warnings } : {}),
@@ -1194,29 +1260,30 @@ function isConsistentInverse(
 ): boolean {
   const k = S.length;
   if (inv.length !== k) return false;
-  let normS = 0;
-  let normInv = 0;
+  const maxS = matrixMaxAbs(S);
+  const maxInv = matrixMaxAbs(inv);
+  if (!(maxS > 0) || !(maxInv > 0) || !Number.isFinite(maxS) || !Number.isFinite(maxInv)) {
+    return false;
+  }
   for (let i = 0; i < k; i++) {
     if (!S[i] || S[i].length !== k || !inv[i] || inv[i].length !== k) return false;
-    let rS = 0;
-    let rI = 0;
-    for (let j = 0; j < k; j++) {
-      const sv = S[i][j];
-      const iv = inv[i][j];
-      if (!Number.isFinite(sv) || !Number.isFinite(iv)) return false;
-      rS += Math.abs(sv);
-      rI += Math.abs(iv);
-    }
-    if (rS > normS) normS = rS;
-    if (rI > normInv) normInv = rI;
   }
-  const tol = 1e-9 * Math.max(1, normS * normInv);
+  const scaledNormS = scaledMatrixInfinityNorm(S, maxS);
+  const scaledNormInv = scaledMatrixInfinityNorm(inv, maxInv);
+  const condInf = scaledNormS * scaledNormInv * (maxS * maxInv);
+  if (!Number.isFinite(condInf)) return false;
+  const tol = 1e-9 * Math.max(1, condInf);
+  if (!Number.isFinite(tol)) return false;
   for (let i = 0; i < k; i++) {
     for (let j = 0; j < k; j++) {
       let sum = 0;
-      for (let m = 0; m < k; m++) sum += S[i][m] * inv[m][j];
+      for (let m = 0; m < k; m++) {
+        // Group scale factors (S[i][m] / maxS) * (inv[m][j] / maxInv) * (maxS * maxInv) when extreme
+        sum += (S[i][m] / maxS) * (inv[m][j] / maxInv);
+      }
+      sum *= maxS * maxInv;
       const target = i === j ? 1 : 0;
-      if (Math.abs(sum - target) > tol) return false;
+      if (!Number.isFinite(sum) || Math.abs(sum - target) > tol) return false;
     }
   }
   return true;

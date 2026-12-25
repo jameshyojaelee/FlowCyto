@@ -2449,6 +2449,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       let activeCompMatrix: cytoCore.CompensationMatrix | undefined;
+      let activeUnmixModel: cytoCore.SpectralUnmixingModel | undefined;
       const perSample = loadedEntries.map(({ key, rawDs, fileBytes }) => {
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag,
@@ -2457,6 +2458,9 @@ export async function runCli(argv: string[]): Promise<number> {
         });
         if (!rawFlag && prep.compensated && prep.compMatrix && !activeCompMatrix) {
           activeCompMatrix = prep.compMatrix;
+        }
+        if (!rawFlag && prep.unmixed && prep.unmixingModel && !activeUnmixModel) {
+          activeUnmixModel = prep.unmixingModel;
         }
         const ds = prep.dataset;
         const qcRes = excludeQc ? runTimeSeriesQc(rawDs) : undefined;
@@ -2477,12 +2481,15 @@ export async function runCli(argv: string[]): Promise<number> {
           rawSha256: sha256Hex(fileBytes),
           qcPassed: qcRes?.passed,
           compensated: !rawFlag && ds !== rawDs && prep.compensated,
+          isCompensatedData: !rawFlag && prep.compensated,
           unmixed: !rawFlag && prep.unmixed,
           stats,
         };
       });
 
       if (format === 'osi-handoff-v2') {
+        const anyComp = !rawFlag && perSample.some((s) => s.isCompensatedData);
+        const anyUnmix = !rawFlag && perSample.some((s) => s.unmixed);
         const bundle = exportOsiPopulationHandoffV2({
           samples: perSample.map((s) => ({
             sampleId: s.key,
@@ -2498,8 +2505,9 @@ export async function runCli(argv: string[]): Promise<number> {
           sampleMetadata: ws.sampleMetadata,
           studyTitle: ws.name,
           qcFilterApplied: excludeQc,
-          compensation: activeCompMatrix ?? ws.compensationMatrices.at(-1),
-          unmixing: ws.unmixingModels.at(-1),
+          compensation: anyComp ? activeCompMatrix : undefined,
+          compensationApplied: anyComp,
+          unmixing: anyUnmix ? activeUnmixModel : undefined,
         });
         const payload = {
           format: 'osi-handoff-v2',
