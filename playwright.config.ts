@@ -4,6 +4,7 @@ const baseURL = 'http://127.0.0.1:4173';
 
 export default defineConfig({
   testDir: './e2e',
+  workers: process.env.CI ? 1 : 2,
   use: {
     baseURL,
     browserName: 'chromium',
