@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use FlowCyto in your research, please cite it using the metadata below."
+type: software
+title: "FlowCyto"
+abstract: "FlowCyto is an open-source, local-first application for flow cytometry analysis. It opens FCS files and FlowJo workspaces for compensation, gating, and sample comparison on the desktop, in the browser, and from the command line."
+authors:
+  - family-names: Lee
+    given-names: James Hyojae
+    orcid: "https://orcid.org/0000-0003-3079-5484"
+  - name: "FlowCyto Contributors"
+repository-code: "https://github.com/jameshyojaelee/FlowCyto"
+license: MIT
+keywords:
+  - "flow cytometry"
+  - "FCS"
+  - "gating"
+  - "compensation"
