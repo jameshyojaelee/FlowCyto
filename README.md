@@ -102,6 +102,14 @@ npm test             # Full Vitest suite (unit, codec roundtrips, numerical accu
 npm run dev:web      # Launch local FlowCyto Studio at http://localhost:5173
 ```
 
+## Citation
+
+If you use FlowCyto in your research, please cite it:
+
+> Lee, J. H., & FlowCyto Contributors. *FlowCyto* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25661940
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25661940).
+
 ## License
 
 [MIT](LICENSE). FlowCyto is part of [Open Science Infra](https://openscienceinfra.com).

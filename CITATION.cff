@@ -10,6 +10,7 @@ authors:
   - name: "FlowCyto Contributors"
 repository-code: "https://github.com/jameshyojaelee/FlowCyto"
 license: MIT
+doi: "10.5281/zenodo.25661940"
 keywords:
   - "flow cytometry"
   - "FCS"
