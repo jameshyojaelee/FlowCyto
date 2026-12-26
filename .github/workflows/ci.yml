@@ -14,8 +14,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Build, Typecheck, Unit, Rust & E2E Tests
+  web-unit-and-typecheck:
+    name: Build, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build all 5 TypeScript workspaces
+        run: npm run build
+
+      - name: Bundle desktop CLI & MCP resources
+        run: npm run bundle-resources -w @flowcyto/desktop
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest unit & integration tests
+        run: npm test
+
+  rust-desktop:
+    name: Rust Desktop Tests & Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -38,7 +66,7 @@ jobs:
       - name: Install Linux Tauri v2 system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -49,26 +77,35 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Build all 5 TypeScript workspaces
-        run: npm run build
-
-      - name: Bundle desktop CLI & MCP resources
-        run: npm run bundle-resources -w @flowcyto/desktop
-
-      - name: Run TypeScript typecheck
-        run: npm run typecheck
-
-      - name: Run Vitest unit & integration tests
-        run: npm test
+      - name: Install npm dependencies & build web/desktop resources
+        run: |
+          npm ci
+          npm run build
+          npm run bundle-resources -w @flowcyto/desktop
 
       - name: Run Rust desktop unit tests
         run: npm run test:rust
 
       - name: Verify Linux desktop binary compiles
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  playwright-e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies & build web
+        run: |
+          npm ci
+          npm run build
 
       - name: Cache Playwright browsers
         id: playwright-cache
