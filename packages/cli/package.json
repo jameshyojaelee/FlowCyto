@@ -1,6 +1,6 @@
 {
   "name": "@flowcyto/cli",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Full-parity headless FlowCyto CLI with --json, --sync, HPC batch templates, Git diff drivers, and AI agent config installers",
   "license": "MIT",
   "repository": {
@@ -36,9 +36,9 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@flowcyto/cyto-core": "0.1.16",
-    "@flowcyto/cyto-data": "0.1.16",
-    "@flowcyto/mcp-server": "0.1.16"
+    "@flowcyto/cyto-core": "0.1.17",
+    "@flowcyto/cyto-data": "0.1.17",
+    "@flowcyto/mcp-server": "0.1.17"
   },
   "files": ["dist", "LICENSE", "README.md"]
 }

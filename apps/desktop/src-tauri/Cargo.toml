@@ -1,6 +1,6 @@
 [package]
 name = "flowcyto-desktop"
-version = "0.1.16"
+version = "0.1.17"
 description = "FlowCyto native desktop shell (Tauri v2)"
 authors = ["FlowCyto Contributors"]
 license = "MIT"
