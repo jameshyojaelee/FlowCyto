@@ -39,3 +39,9 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(has_tauri_context)'] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
