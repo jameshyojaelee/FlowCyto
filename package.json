@@ -20,7 +20,7 @@
   "scripts": {
     "build": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core && npm run build -w @flowcyto/mcp-server && npm run build -w @flowcyto/cli && npm run build -w @flowcyto/web",
     "build:core": "npm run build -w @flowcyto/cyto-data && npm run build -w @flowcyto/cyto-core",
-    "typecheck": "npm run typecheck -w @flowcyto/cyto-data && npm run typecheck -w @flowcyto/cyto-core && npm run typecheck -w @flowcyto/mcp-server && npm run typecheck -w @flowcyto/cli && npm run typecheck -w @flowcyto/web",
+    "typecheck": "node scripts/parallel-typecheck.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
