@@ -74,6 +74,7 @@ pub(crate) fn create_dir_all_0700(dir: &Path) -> std::io::Result<()> {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FCS_PAR: usize = 4096;
+pub const MAX_FCS_DATASETS: usize = 1024;
 pub const MAX_FCS_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_FCS_STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
@@ -175,157 +176,39 @@ impl FcsStreamReader {
         }
 
         let mut reader = BufReader::new(file);
-        let mut header_bytes = [0u8; 58];
-        reader.read_exact(&mut header_bytes)?;
+        let primary = parse_primary_fcs_header_from_reader(&mut reader, file_len)?;
 
-        let version = std::str::from_utf8(&header_bytes[0..6])
-            .map_err(|_| VaultError::FcsFormat("non-UTF8 FCS version header".to_string()))?
-            .trim()
-            .to_string();
-        if !is_supported_fcs_version(&version) {
-            return Err(VaultError::FcsFormat(format!(
-                "unexpected FCS version magic: {version}"
-            )));
-        }
-
-        let text_start = parse_header_offset_u64(&header_bytes[10..18])?;
-        let text_end = parse_header_offset_u64(&header_bytes[18..26])?;
-        let header_data_start = parse_header_offset_u64(&header_bytes[26..34])?;
-        let header_data_end = parse_header_offset_u64(&header_bytes[34..42])?;
-
-        if text_start < 58 || text_end < text_start || text_end >= file_len {
-            return Err(VaultError::FcsFormat(
-                "invalid TEXT segment bounds".to_string(),
-            ));
-        }
-
-        let text_len_u64 = (text_end - text_start)
-            .checked_add(1)
-            .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
-        if text_len_u64 > MAX_FCS_TEXT_BYTES {
-            return Err(VaultError::FcsFormat(format!(
-                "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
-            )));
-        }
-        let text_len = usize::try_from(text_len_u64)
-            .map_err(|_| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
-        let mut text_buf = vec![0u8; text_len];
-        reader.seek(SeekFrom::Start(text_start))?;
-        reader.read_exact(&mut text_buf)?;
-
-        let mut keywords = parse_fcs_text_keywords(&text_buf)?;
-
-        // Parse and merge Supplemental TEXT ($BEGINSTEXT / $ENDSTEXT) if present.
-        let stext_bounds = resolve_stext_bounds(&keywords, file_len)?;
-        if let Some((st_start, st_end)) = stext_bounds {
-            let st_len_u64 = (st_end - st_start)
-                .checked_add(1)
-                .ok_or_else(|| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
-            let st_len = usize::try_from(st_len_u64)
-                .map_err(|_| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
-            let mut st_buf = vec![0u8; st_len];
-            reader.seek(SeekFrom::Start(st_start))?;
-            reader.read_exact(&mut st_buf)?;
-            let supp = parse_fcs_text_keywords(&st_buf)?;
-            for (k, v) in supp {
-                keywords.insert(k, v);
-            }
-        }
-
-        let datatype = keywords
-            .get("$DATATYPE")
-            .map(|s| s.trim().to_ascii_uppercase())
-            .unwrap_or_default();
-        if !matches!(datatype.as_str(), "F" | "D" | "I") {
-            return Err(VaultError::FcsFormat(format!(
-                "streaming reader supports binary $DATATYPE F/D/I, got '{datatype}'"
-            )));
-        }
-
-        let mode = keywords
-            .get("$MODE")
-            .map(|s| s.trim().to_ascii_uppercase())
-            .unwrap_or_else(|| "L".to_string());
-        if mode != "L" {
-            return Err(VaultError::FcsFormat(format!(
-                "unsupported $MODE '{mode}', expected listmode 'L'"
-            )));
-        }
-
-        let par_raw = keywords
-            .get("$PAR")
-            .ok_or_else(|| VaultError::FcsFormat("missing $PAR keyword".to_string()))?
-            .trim();
-        if par_raw.is_empty() || !par_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(VaultError::FcsFormat(format!("invalid $PAR: '{par_raw}'")));
-        }
-        let par: usize = par_raw
-            .parse()
-            .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
-        if par == 0 || par > MAX_FCS_PAR {
-            return Err(VaultError::FcsFormat(format!(
-                "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
-            )));
-        }
-
-        let tot_raw = keywords
-            .get("$TOT")
-            .ok_or_else(|| VaultError::FcsFormat("missing $TOT keyword".to_string()))?
-            .trim();
-        if tot_raw.is_empty() || !tot_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(VaultError::FcsFormat(format!("invalid $TOT: '{tot_raw}'")));
-        }
-        let tot: usize = tot_raw
-            .parse()
-            .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
-
-        let little_endian = parse_fcs_byte_order(&keywords)?;
-        let (channel_layouts, stride, all_float32) =
-            validate_fcs_binary_channels(&keywords, par, &datatype)?;
-
-        let (data_start, data_end, _expected_bytes) = resolve_fcs_data_bounds_with_stride(
-            header_data_start,
-            header_data_end,
-            text_start,
-            text_end,
-            stext_bounds,
-            &keywords,
-            tot,
-            par,
-            stride as u64,
-            file_len,
-        )?;
-
+        let par = primary.channel_count;
         let mut channel_names = Vec::with_capacity(par);
         let mut channel_stains = Vec::with_capacity(par);
         let mut channel_ranges = Vec::with_capacity(par);
-        for layout in &channel_layouts {
+        for layout in &primary.channel_layouts {
             channel_names.push(layout.name.clone());
             channel_stains.push(layout.stain.clone());
             channel_ranges.push(layout.range);
         }
 
-        if tot > 0 {
-            reader.seek(SeekFrom::Start(data_start))?;
+        if primary.event_count > 0 {
+            reader.seek(SeekFrom::Start(primary.data_start_abs))?;
         }
 
         Ok(FcsStreamReader {
             reader,
             header: FcsStreamHeader {
-                version,
-                event_count: tot,
+                version: primary.version,
+                event_count: primary.event_count,
                 channel_count: par,
                 channel_names,
                 channel_stains,
                 channel_ranges,
-                little_endian,
-                data_start,
-                data_end,
-                keywords,
+                little_endian: primary.little_endian,
+                data_start: primary.data_start_abs,
+                data_end: primary.data_end_abs,
+                keywords: primary.keywords,
             },
-            channel_layouts,
-            stride,
-            all_float32,
+            channel_layouts: primary.channel_layouts,
+            stride: primary.stride,
+            all_float32: primary.all_float32,
             events_read: 0,
         })
     }
@@ -830,18 +713,65 @@ pub(crate) fn parse_header_offset_u64(slice: &[u8]) -> Result<u64, VaultError> {
         .map_err(|_| VaultError::FcsFormat(format!("invalid numeric offset: {s}")))
 }
 
+pub(crate) fn parse_strict_kw_u64(
+    keywords: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<u64, VaultError> {
+    let Some(raw) = keywords.get(key) else {
+        return Ok(0);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::FcsFormat(format!(
+            "invalid non-integer {key} offset: '{trimmed}'"
+        )));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| VaultError::FcsFormat(format!("invalid numeric {key} offset: '{trimmed}'")))
+}
+
+pub(crate) fn is_likely_binary_stext_blob(slice: &[u8], primary_delim: u8) -> bool {
+    if slice.len() >= 4 {
+        // ZIP (e.g. Partec CyFlow Cube 8 PK\x03\x04), GZIP (\x1f\x8b), PDF (%PDF)
+        if (slice[0] == 0x50
+            && slice[1] == 0x4B
+            && matches!(slice[2], 0x03 | 0x05 | 0x07)
+            && matches!(slice[3], 0x04 | 0x06 | 0x08))
+            || (slice[0] == 0x1F && slice[1] == 0x8B)
+            || (slice[0] == 0x25 && slice[1] == 0x50 && slice[2] == 0x44 && slice[3] == 0x46)
+        {
+            return true;
+        }
+    }
+    let probe_len = slice.len().min(64);
+    if probe_len == 0 {
+        return false;
+    }
+    let mut non_printable = 0usize;
+    for &b in &slice[..probe_len] {
+        if b == primary_delim || b == b'\t' || b == b'\n' || b == b'\r' {
+            continue;
+        }
+        if b == 0 {
+            return true;
+        }
+        if b < 0x20 || b == 0x7F {
+            non_printable += 1;
+        }
+    }
+    (non_printable as f64) / (probe_len as f64) > 0.15
+}
+
 pub(crate) fn resolve_stext_bounds(
     keywords: &BTreeMap<String, String>,
     file_len: u64,
 ) -> Result<Option<(u64, u64)>, VaultError> {
-    let begin_stext = keywords
-        .get("$BEGINSTEXT")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let end_stext = keywords
-        .get("$ENDSTEXT")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let begin_stext = parse_strict_kw_u64(keywords, "$BEGINSTEXT")?;
+    let end_stext = parse_strict_kw_u64(keywords, "$ENDSTEXT")?;
 
     if begin_stext == 0 && end_stext == 0 {
         return Ok(None);
@@ -860,6 +790,535 @@ pub(crate) fn resolve_stext_bounds(
         )));
     }
     Ok(Some((begin_stext, end_stext)))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedDatasetHeader {
+    pub version: String,
+    pub event_count: usize,
+    pub channel_count: usize,
+    pub little_endian: bool,
+    pub data_start_abs: u64,
+    pub data_end_abs: u64,
+    pub expected_bytes: u64,
+    pub channel_layouts: Vec<FcsChannelLayout>,
+    pub stride: usize,
+    pub all_float32: bool,
+    pub keywords: BTreeMap<String, String>,
+    pub next_data_rel: u64,
+}
+
+fn is_lmd_structural_keyword(key_upper: &str) -> bool {
+    if key_upper.starts_with("$BEGIN") || key_upper.starts_with("$END") {
+        return true;
+    }
+    if matches!(
+        key_upper,
+        "$NEXTDATA"
+            | "$PAR"
+            | "$TOT"
+            | "$BYTEORD"
+            | "$DATATYPE"
+            | "$MODE"
+            | "$SPILLOVER"
+            | "$SPILL"
+            | "SPILL"
+            | "$COMP"
+            | "$TIMESTEP"
+    ) {
+        return true;
+    }
+    if let Some(rest) = key_upper.strip_prefix("$P") {
+        if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(rest) = key_upper.strip_prefix("$DFC") {
+        if let Some((a, b)) = rest.split_once("TO") {
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rank_dataset_header(ds: &ParsedDatasetHeader) -> (u8, u8, usize) {
+    let is_fcs3 = if ds.version.starts_with("FCS3") { 1 } else { 0 };
+    let global_dt = ds
+        .keywords
+        .get("$DATATYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "F".to_string());
+    let max_bytes = ds
+        .channel_layouts
+        .iter()
+        .map(|c| c.byte_width)
+        .max()
+        .unwrap_or(0);
+    let precision_rank = match global_dt.as_str() {
+        "D" => 3,
+        "F" => 2,
+        "I" if max_bytes >= 4 => 1,
+        _ => 0,
+    };
+    (is_fcs3, precision_rank, ds.event_count)
+}
+
+fn select_primary_dataset(mut datasets: Vec<ParsedDatasetHeader>) -> ParsedDatasetHeader {
+    let mut primary_idx = 0usize;
+    let mut best_rank = rank_dataset_header(&datasets[0]);
+    for (idx, ds) in datasets.iter().enumerate().skip(1) {
+        let rank = rank_dataset_header(ds);
+        if rank >= best_rank {
+            primary_idx = idx;
+            best_rank = rank;
+        }
+    }
+
+    // Beckman Coulter multi-dataset .lmd archives store acquisition metadata ($FIL, $CYT, $SMNO,
+    // $DATE, $BTIM, $ETIM, etc.) only in datasets[0] (FCS 2.0). Merge missing non-structural
+    // metadata into the selected primary dataset, matching TS parseLmd.
+    if primary_idx != 0 && datasets.len() > 1 {
+        let header_keywords = datasets[0].keywords.clone();
+        let primary = &mut datasets[primary_idx];
+        for (k, v) in header_keywords {
+            if is_lmd_structural_keyword(&k) || v.trim().is_empty() {
+                continue;
+            }
+            let has_non_empty = primary
+                .keywords
+                .get(&k)
+                .is_some_and(|existing| !existing.trim().is_empty());
+            if !has_non_empty {
+                primary.keywords.insert(k, v);
+            }
+        }
+    }
+
+    datasets.swap_remove(primary_idx)
+}
+
+fn finalize_single_dataset_header(
+    base_offset: u64,
+    total_len: u64,
+    version: String,
+    text_start: u64,
+    text_end_inclusive: u64,
+    header_data_start: u64,
+    header_data_end: u64,
+    header_analysis_start: u64,
+    mut keywords: BTreeMap<String, String>,
+    effective_stext_bounds: Option<(u64, u64)>,
+    next_data_rel: u64,
+    dataset_rel_len: u64,
+) -> Result<ParsedDatasetHeader, VaultError> {
+    let mode = keywords
+        .get("$MODE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "L".to_string());
+    if mode != "L" {
+        return Err(VaultError::FcsFormat(format!(
+            "unsupported $MODE '{mode}', expected listmode 'L'"
+        )));
+    }
+
+    let par_raw = keywords
+        .get("$PAR")
+        .ok_or_else(|| VaultError::FcsFormat("missing $PAR keyword".to_string()))?
+        .trim();
+    if par_raw.is_empty() || !par_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::FcsFormat(format!("invalid $PAR: '{par_raw}'")));
+    }
+    let par: usize = par_raw
+        .parse()
+        .map_err(|_| VaultError::FcsFormat("invalid $PAR".to_string()))?;
+    if par == 0 || par > MAX_FCS_PAR {
+        return Err(VaultError::FcsFormat(format!(
+            "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
+        )));
+    }
+
+    let tot_raw = keywords
+        .get("$TOT")
+        .ok_or_else(|| VaultError::FcsFormat("missing $TOT keyword".to_string()))?
+        .trim();
+    if tot_raw.is_empty() || !tot_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::FcsFormat(format!("invalid $TOT: '{tot_raw}'")));
+    }
+    let tot: usize = tot_raw
+        .parse()
+        .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
+
+    let datatype = keywords
+        .get("$DATATYPE")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "F".to_string());
+
+    let little_endian = parse_fcs_byte_order(&keywords)?;
+    let (channel_layouts, stride, all_float32) =
+        validate_fcs_binary_channels(&keywords, par, &datatype)?;
+
+    let (rel_data_start, rel_data_end, expected_bytes) =
+        resolve_fcs_data_bounds_with_stride_and_analysis(
+            header_data_start,
+            header_data_end,
+            header_analysis_start,
+            text_start,
+            text_end_inclusive,
+            effective_stext_bounds,
+            &keywords,
+            tot,
+            par,
+            stride as u64,
+            dataset_rel_len,
+        )?;
+
+    let data_start_abs = base_offset
+        .checked_add(rel_data_start)
+        .ok_or_else(|| VaultError::FcsFormat("DATA start offset overflow".to_string()))?;
+    let data_end_abs = if rel_data_end > 0 {
+        base_offset
+            .checked_add(rel_data_end)
+            .ok_or_else(|| VaultError::FcsFormat("DATA end offset overflow".to_string()))?
+    } else {
+        0
+    };
+    if tot > 0 {
+        let abs_end_excl = data_start_abs
+            .checked_add(expected_bytes)
+            .ok_or_else(|| VaultError::FcsFormat("DATA end offset overflow".to_string()))?;
+        if abs_end_excl > total_len {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS DATA segment truncated: need {abs_end_excl} bytes, file has {total_len}"
+            )));
+        }
+    }
+
+    // Keep keywords unchanged aside from already-merged STEXT / warning keys.
+    let _ = &mut keywords;
+    Ok(ParsedDatasetHeader {
+        version,
+        event_count: tot,
+        channel_count: par,
+        little_endian,
+        data_start_abs,
+        data_end_abs,
+        expected_bytes,
+        channel_layouts,
+        stride,
+        all_float32,
+        keywords,
+        next_data_rel,
+    })
+}
+
+fn parse_single_dataset_header_from_bytes(
+    bytes: &[u8],
+    base_offset: u64,
+) -> Result<ParsedDatasetHeader, VaultError> {
+    let total_len = bytes.len() as u64;
+    if base_offset.saturating_add(58) > total_len {
+        return Err(VaultError::FcsFormat(
+            "buffer shorter than 58-byte FCS header".to_string(),
+        ));
+    }
+    let base = usize::try_from(base_offset)
+        .map_err(|_| VaultError::FcsFormat("base offset overflow".to_string()))?;
+    let hdr = &bytes[base..base + 58];
+    let version = std::str::from_utf8(&hdr[0..6])
+        .map_err(|_| VaultError::FcsFormat("non-UTF8 FCS version header".to_string()))?
+        .trim()
+        .to_string();
+    if !is_supported_fcs_version(&version) {
+        return Err(VaultError::FcsFormat(format!(
+            "unexpected FCS version magic: {version}"
+        )));
+    }
+
+    let text_start = parse_header_offset_u64(&hdr[10..18])?;
+    let text_end = parse_header_offset_u64(&hdr[18..26])?;
+    let header_data_start = parse_header_offset_u64(&hdr[26..34])?;
+    let header_data_end = parse_header_offset_u64(&hdr[34..42])?;
+    let header_analysis_start = parse_header_offset_u64(&hdr[42..50])?;
+
+    let remaining_len = total_len - base_offset;
+    if text_start < 58 || text_end < text_start || text_end >= remaining_len {
+        return Err(VaultError::FcsFormat(
+            "invalid TEXT segment offsets".to_string(),
+        ));
+    }
+    // MATLAB fca_writefcs / PengQiu CyTOF writer sets text_end == header_data_start;
+    // avoid slicing 1 byte into DATA.
+    let text_end_inclusive = if header_data_start > text_start && text_end == header_data_start {
+        text_end - 1
+    } else {
+        text_end
+    };
+    let text_len = (text_end_inclusive - text_start)
+        .checked_add(1)
+        .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+    if text_len > MAX_FCS_TEXT_BYTES {
+        return Err(VaultError::FcsFormat(format!(
+            "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+        )));
+    }
+
+    let text_abs_start = base + text_start as usize;
+    let text_abs_end = base + text_end_inclusive as usize;
+    let (primary_delim, mut keywords) =
+        parse_fcs_text_keywords_with_delim(&bytes[text_abs_start..=text_abs_end], None)?;
+
+    let next_data_rel = parse_strict_kw_u64(&keywords, "$NEXTDATA")?;
+    let dataset_rel_len = if next_data_rel > 0 && base_offset.saturating_add(next_data_rel) <= total_len {
+        next_data_rel
+    } else {
+        remaining_len
+    };
+
+    // Merge Supplemental TEXT ($BEGINSTEXT / $ENDSTEXT) using primary TEXT delimiter per FCS 3.1 §3.2.15.
+    let raw_stext_bounds = resolve_stext_bounds(&keywords, dataset_rel_len)?;
+    let mut effective_stext_bounds: Option<(u64, u64)> = None;
+    if let Some((st_start, st_end)) = raw_stext_bounds {
+        let st_len = (st_end - st_start).saturating_add(1);
+        let is_same_as_primary = st_start == text_start && st_end == text_end;
+        if st_len >= 3 && !is_same_as_primary {
+            effective_stext_bounds = Some((st_start, st_end));
+            let st_buf = &bytes[base + st_start as usize..=base + st_end as usize];
+            let is_zip_vendor_cfg = keywords
+                .get("P$CFGTYPE")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ZIP"));
+            if !is_zip_vendor_cfg
+                && !is_likely_binary_stext_blob(st_buf, primary_delim)
+                && st_buf.contains(&primary_delim)
+            {
+                match parse_fcs_text_keywords_with_delim(st_buf, Some(primary_delim)) {
+                    Ok((_, supp)) => {
+                        for (k, v) in supp {
+                            keywords.insert(k, v);
+                        }
+                    }
+                    Err(err) => {
+                        keywords.insert("FLOWCYTO_STEXT_WARNING".to_string(), err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_single_dataset_header(
+        base_offset,
+        total_len,
+        version,
+        text_start,
+        text_end_inclusive,
+        header_data_start,
+        header_data_end,
+        header_analysis_start,
+        keywords,
+        effective_stext_bounds,
+        next_data_rel,
+        dataset_rel_len,
+    )
+}
+
+fn parse_single_dataset_header_from_reader(
+    reader: &mut BufReader<File>,
+    file_len: u64,
+    base_offset: u64,
+) -> Result<ParsedDatasetHeader, VaultError> {
+    if base_offset.saturating_add(58) > file_len {
+        return Err(VaultError::FcsFormat(
+            "file is shorter than 58-byte FCS header".to_string(),
+        ));
+    }
+    reader.seek(SeekFrom::Start(base_offset))?;
+    let mut hdr = [0u8; 58];
+    reader.read_exact(&mut hdr)?;
+
+    let version = std::str::from_utf8(&hdr[0..6])
+        .map_err(|_| VaultError::FcsFormat("non-UTF8 FCS version header".to_string()))?
+        .trim()
+        .to_string();
+    if !is_supported_fcs_version(&version) {
+        return Err(VaultError::FcsFormat(format!(
+            "unexpected FCS version magic: {version}"
+        )));
+    }
+
+    let text_start = parse_header_offset_u64(&hdr[10..18])?;
+    let text_end = parse_header_offset_u64(&hdr[18..26])?;
+    let header_data_start = parse_header_offset_u64(&hdr[26..34])?;
+    let header_data_end = parse_header_offset_u64(&hdr[34..42])?;
+    let header_analysis_start = parse_header_offset_u64(&hdr[42..50])?;
+
+    let remaining_len = file_len - base_offset;
+    if text_start < 58 || text_end < text_start || text_end >= remaining_len {
+        return Err(VaultError::FcsFormat(
+            "invalid TEXT segment bounds".to_string(),
+        ));
+    }
+    let text_end_inclusive = if header_data_start > text_start && text_end == header_data_start {
+        text_end - 1
+    } else {
+        text_end
+    };
+    let text_len_u64 = (text_end_inclusive - text_start)
+        .checked_add(1)
+        .ok_or_else(|| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+    if text_len_u64 > MAX_FCS_TEXT_BYTES {
+        return Err(VaultError::FcsFormat(format!(
+            "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
+        )));
+    }
+    let text_len = usize::try_from(text_len_u64)
+        .map_err(|_| VaultError::FcsFormat("TEXT segment length overflow".to_string()))?;
+    let mut text_buf = vec![0u8; text_len];
+    reader.seek(SeekFrom::Start(base_offset + text_start))?;
+    reader.read_exact(&mut text_buf)?;
+
+    let (primary_delim, mut keywords) = parse_fcs_text_keywords_with_delim(&text_buf, None)?;
+
+    let next_data_rel = parse_strict_kw_u64(&keywords, "$NEXTDATA")?;
+    let dataset_rel_len = if next_data_rel > 0 && base_offset.saturating_add(next_data_rel) <= file_len {
+        next_data_rel
+    } else {
+        remaining_len
+    };
+
+    let raw_stext_bounds = resolve_stext_bounds(&keywords, dataset_rel_len)?;
+    let mut effective_stext_bounds: Option<(u64, u64)> = None;
+    if let Some((st_start, st_end)) = raw_stext_bounds {
+        let st_len_u64 = (st_end - st_start)
+            .checked_add(1)
+            .ok_or_else(|| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
+        let is_same_as_primary = st_start == text_start && st_end == text_end;
+        if st_len_u64 >= 3 && !is_same_as_primary {
+            effective_stext_bounds = Some((st_start, st_end));
+            let st_len = usize::try_from(st_len_u64)
+                .map_err(|_| VaultError::FcsFormat("STEXT segment length overflow".to_string()))?;
+            let mut st_buf = vec![0u8; st_len];
+            reader.seek(SeekFrom::Start(base_offset + st_start))?;
+            reader.read_exact(&mut st_buf)?;
+            let is_zip_vendor_cfg = keywords
+                .get("P$CFGTYPE")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ZIP"));
+            if !is_zip_vendor_cfg
+                && !is_likely_binary_stext_blob(&st_buf, primary_delim)
+                && st_buf.contains(&primary_delim)
+            {
+                match parse_fcs_text_keywords_with_delim(&st_buf, Some(primary_delim)) {
+                    Ok((_, supp)) => {
+                        for (k, v) in supp {
+                            keywords.insert(k, v);
+                        }
+                    }
+                    Err(err) => {
+                        keywords.insert("FLOWCYTO_STEXT_WARNING".to_string(), err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_single_dataset_header(
+        base_offset,
+        file_len,
+        version,
+        text_start,
+        text_end_inclusive,
+        header_data_start,
+        header_data_end,
+        header_analysis_start,
+        keywords,
+        effective_stext_bounds,
+        next_data_rel,
+        dataset_rel_len,
+    )
+}
+
+pub(crate) fn parse_primary_fcs_header_from_bytes(
+    bytes: &[u8],
+) -> Result<ParsedDatasetHeader, VaultError> {
+    let total_len = bytes.len() as u64;
+    let mut visited = HashSet::new();
+    let mut datasets = Vec::new();
+    let mut current_offset = 0u64;
+
+    loop {
+        if !visited.insert(current_offset) {
+            return Err(VaultError::FcsFormat(format!(
+                "cyclic $NEXTDATA offset {current_offset} detected in FCS file"
+            )));
+        }
+        let ds = parse_single_dataset_header_from_bytes(bytes, current_offset)?;
+        let next_rel = ds.next_data_rel;
+        datasets.push(ds);
+        if next_rel == 0 {
+            break;
+        }
+        let next_abs = current_offset
+            .checked_add(next_rel)
+            .ok_or_else(|| VaultError::FcsFormat("$NEXTDATA offset overflow".to_string()))?;
+        if next_abs.saturating_add(58) > total_len {
+            return Err(VaultError::FcsFormat(format!(
+                "truncated multi-dataset FCS: $NEXTDATA offset {next_abs} exceeds file length {total_len}"
+            )));
+        }
+        if datasets.len() >= MAX_FCS_DATASETS {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS file exceeds maximum chained dataset limit ({MAX_FCS_DATASETS})"
+            )));
+        }
+        current_offset = next_abs;
+    }
+
+    Ok(select_primary_dataset(datasets))
+}
+
+pub(crate) fn parse_primary_fcs_header_from_reader(
+    reader: &mut BufReader<File>,
+    file_len: u64,
+) -> Result<ParsedDatasetHeader, VaultError> {
+    let mut visited = HashSet::new();
+    let mut datasets = Vec::new();
+    let mut current_offset = 0u64;
+
+    loop {
+        if !visited.insert(current_offset) {
+            return Err(VaultError::FcsFormat(format!(
+                "cyclic $NEXTDATA offset {current_offset} detected in FCS file"
+            )));
+        }
+        let ds = parse_single_dataset_header_from_reader(reader, file_len, current_offset)?;
+        let next_rel = ds.next_data_rel;
+        datasets.push(ds);
+        if next_rel == 0 {
+            break;
+        }
+        let next_abs = current_offset
+            .checked_add(next_rel)
+            .ok_or_else(|| VaultError::FcsFormat("$NEXTDATA offset overflow".to_string()))?;
+        if next_abs.saturating_add(58) > file_len {
+            return Err(VaultError::FcsFormat(format!(
+                "truncated multi-dataset FCS: $NEXTDATA offset {next_abs} exceeds file length {file_len}"
+            )));
+        }
+        if datasets.len() >= MAX_FCS_DATASETS {
+            return Err(VaultError::FcsFormat(format!(
+                "FCS file exceeds maximum chained dataset limit ({MAX_FCS_DATASETS})"
+            )));
+        }
+        current_offset = next_abs;
+    }
+
+    Ok(select_primary_dataset(datasets))
 }
 
 pub(crate) fn parse_fcs_byte_order(keywords: &BTreeMap<String, String>) -> Result<bool, VaultError> {
@@ -999,15 +1458,16 @@ pub(crate) fn decode_fcs_channel_value(
                     1.0
                 };
                 let exp = (layout.amp_f1 * raw_f64) / layout.range;
-                if exp > 38.0 {
-                    3.4e38_f32
+                let decoded = if exp > 308.0 {
+                    f64::INFINITY
                 } else {
-                    let decoded = f2_eff * 10.0_f64.powf(exp);
-                    if decoded.is_finite() {
-                        decoded as f32
-                    } else {
-                        3.4e38_f32
-                    }
+                    f2_eff * 10.0_f64.powf(exp)
+                };
+                let decoded_f32 = decoded as f32;
+                if decoded_f32.is_finite() {
+                    decoded_f32
+                } else {
+                    3.4e38_f32
                 }
             } else if layout.inv_gain != 1.0 {
                 (raw_f64 * layout.inv_gain) as f32
@@ -1150,21 +1610,8 @@ pub(crate) fn validate_fcs_binary_channels(
             } else {
                 1.0
             };
-            let r_rounded = range.round();
-            let mask = if r_rounded.is_finite()
-                && r_rounded > 1.0
-                && r_rounded <= 9_007_199_254_740_991.0
-            {
-                let r_u64 = r_rounded as u64;
-                let mask_bits = 64 - (r_u64 - 1).leading_zeros();
-                if mask_bits > 0 && (mask_bits as usize) < bits {
-                    Some((1u64 << mask_bits) - 1)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let raw_range_kw = keywords.get(&format!("$P{i}R")).map(|s| s.as_str());
+            let mask = compute_int_bitmask(raw_range_kw, range, bits);
             (f1, f2, inv_g, mask)
         } else {
             (0.0, 0.0, 1.0, None)
@@ -1231,6 +1678,36 @@ pub(crate) fn resolve_fcs_data_bounds(
     )
 }
 
+fn compute_int_bitmask(raw_range_kw: Option<&str>, range_f64: f64, bits: usize) -> Option<u64> {
+    let r_u128: u128 = if let Some(raw) = raw_range_kw {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            match trimmed.parse::<u128>() {
+                Ok(v) if v >= 1 => v,
+                _ => return None,
+            }
+        } else if range_f64.is_finite() && range_f64 >= 1.0 && range_f64 < 18_446_744_073_709_551_616.0 {
+            range_f64.round() as u128
+        } else {
+            return None;
+        }
+    } else if range_f64.is_finite() && range_f64 >= 1.0 && range_f64 < 18_446_744_073_709_551_616.0 {
+        range_f64.round() as u128
+    } else {
+        return None;
+    };
+
+    if r_u128 == 1 {
+        return if bits > 0 { Some(0u64) } else { None };
+    }
+    let mask_bits = 128 - (r_u128 - 1).leading_zeros();
+    if mask_bits > 0 && (mask_bits as usize) < bits {
+        Some((1u64 << mask_bits) - 1)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_fcs_data_bounds_with_stride(
     header_data_start: u64,
@@ -1244,71 +1721,133 @@ pub(crate) fn resolve_fcs_data_bounds_with_stride(
     stride: u64,
     file_len: u64,
 ) -> Result<(u64, u64, u64), VaultError> {
-    let parse_kw_offset = |key: &str| -> Result<u64, VaultError> {
-        let Some(raw) = keywords.get(key) else {
-            return Ok(0);
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(0);
-        }
-        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(VaultError::FcsFormat(format!(
-                "invalid non-integer {key} offset: '{trimmed}'"
-            )));
-        }
-        trimmed
-            .parse::<u64>()
-            .map_err(|_| VaultError::FcsFormat(format!("invalid numeric {key} offset: '{trimmed}'")))
-    };
+    resolve_fcs_data_bounds_with_stride_and_analysis(
+        header_data_start,
+        header_data_end,
+        0,
+        text_start,
+        text_end,
+        stext_bounds,
+        keywords,
+        tot,
+        par,
+        stride,
+        file_len,
+    )
+}
 
-    let kw_data_start = parse_kw_offset("$BEGINDATA")?;
-    let kw_data_end = parse_kw_offset("$ENDDATA")?;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_fcs_data_bounds_with_stride_and_analysis(
+    header_data_start: u64,
+    header_data_end: u64,
+    header_analysis_start: u64,
+    text_start: u64,
+    text_end: u64,
+    stext_bounds: Option<(u64, u64)>,
+    keywords: &BTreeMap<String, String>,
+    tot: usize,
+    _par: usize,
+    stride: u64,
+    file_len: u64,
+) -> Result<(u64, u64, u64), VaultError> {
+    let kw_data_start = parse_strict_kw_u64(keywords, "$BEGINDATA")?;
+    let kw_data_end = parse_strict_kw_u64(keywords, "$ENDDATA")?;
+
+    let expected_bytes = (tot as u64)
+        .checked_mul(stride)
+        .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
+
+    let calc_span = |b: u64, e: u64| -> Option<u64> {
+        if b < 58 || b >= file_len {
+            return None;
+        }
+        let mut abs_e = if e > 0 { e.checked_add(1)? } else { file_len };
+        if abs_e == file_len.saturating_add(1) {
+            abs_e = file_len;
+        }
+        if e > 0 && (e < b || abs_e > file_len) {
+            return None;
+        }
+        abs_e.checked_sub(b)
+    };
 
     let hdr_is_sentinel = header_data_start == 0
         || header_data_end == 0
         || header_data_start == 99_999_999
         || header_data_end == 99_999_999;
-    let hdr_is_cyan_quirk = kw_data_start > 0
-        && header_data_start == kw_data_start.saturating_add(46)
-        && (kw_data_end == 0
-            || header_data_end == kw_data_end.saturating_add(46)
-            || header_data_end == kw_data_end);
-    let hdr_overlaps_text = header_data_start > 0
-        && header_data_start <= text_end
-        && kw_data_start > text_end;
+    let kw_is_sentinel = kw_data_start == 99_999_999 || kw_data_end == 99_999_999;
+    let hdr_overlaps_text = header_data_start > 0 && header_data_start <= text_end;
+    let hdr_span = if !hdr_is_sentinel {
+        calc_span(header_data_start, header_data_end)
+    } else {
+        None
+    };
+    let kw_span = if kw_data_start > 0 && !kw_is_sentinel {
+        calc_span(kw_data_start, kw_data_end)
+    } else {
+        None
+    };
+    let hdr_insufficient = match hdr_span {
+        None => true,
+        Some(span) => expected_bytes > 0 && span < expected_bytes,
+    };
+    let kw_valid = match kw_span {
+        None => false,
+        Some(span) => expected_bytes == 0 || span >= expected_bytes,
+    };
 
-    if !hdr_is_sentinel && !hdr_is_cyan_quirk && !hdr_overlaps_text {
-        if kw_data_start > 0 && kw_data_start != header_data_start {
-            return Err(VaultError::FcsFormat(format!(
-                "FCS_HEADER_CONFLICT: HEADER DATA start ({header_data_start}) disagrees with TEXT $BEGINDATA ({kw_data_start})"
-            )));
-        }
-        if kw_data_end > 0 && kw_data_end != header_data_end {
-            return Err(VaultError::FcsFormat(format!(
-                "FCS_HEADER_CONFLICT: HEADER DATA end ({header_data_end}) disagrees with TEXT $ENDDATA ({kw_data_end})"
-            )));
+    // Dual-view integrity: detect conflicting HEADER vs TEXT DATA offsets when both are valid
+    // non-sentinel segments and neither is the documented Beckman Coulter CyAn +46B footer shift.
+    if !hdr_is_sentinel
+        && !hdr_overlaps_text
+        && !hdr_insufficient
+        && kw_data_start > 0
+        && !kw_is_sentinel
+    {
+        let begin_diff = kw_data_start != header_data_start;
+        let end_diff = kw_data_end > 0
+            && header_data_end > 0
+            && kw_data_end.abs_diff(header_data_end) > 1;
+        if begin_diff || end_diff {
+            let is_beckman_cyan_plus46_quirk = header_data_start == text_end.saturating_add(1)
+                && hdr_span == Some(expected_bytes)
+                && kw_data_start == header_data_start.saturating_add(46);
+            if !is_beckman_cyan_plus46_quirk {
+                return Err(VaultError::FcsFormat(format!(
+                    "FCS_HEADER_CONFLICT: Conflicting FCS HEADER DATA offsets [{header_data_start}, {header_data_end}] vs TEXT $BEGINDATA/$ENDDATA [{kw_data_start}, {kw_data_end}]"
+                )));
+            }
         }
     }
 
-    let (data_start, data_end) = if (hdr_is_sentinel || hdr_is_cyan_quirk || hdr_overlaps_text)
-        && kw_data_start > 0
-    {
-        (kw_data_start, kw_data_end)
-    } else if header_data_start > 0 && header_data_start != 99_999_999 {
-        let end = if header_data_end > 0 && header_data_end != 99_999_999 {
-            header_data_end
-        } else {
-            kw_data_end
-        };
-        (header_data_start, end)
+    let prefer_kw = hdr_is_sentinel || ((hdr_overlaps_text || hdr_insufficient) && kw_valid);
+    let (data_start, data_end) = if prefer_kw {
+        (
+            if kw_data_start > 0 {
+                kw_data_start
+            } else {
+                header_data_start
+            },
+            if kw_data_end > 0 {
+                kw_data_end
+            } else {
+                header_data_end
+            },
+        )
     } else {
-        (kw_data_start, kw_data_end)
+        (
+            if header_data_start > 0 {
+                header_data_start
+            } else {
+                kw_data_start
+            },
+            if header_data_end > 0 {
+                header_data_end
+            } else {
+                kw_data_end
+            },
+        )
     };
-
-    let expected_bytes = (tot as u64)
-        .checked_mul(stride)
-        .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;
 
     if tot == 0 {
         if data_start > 0 && data_start < 58 {
@@ -1387,21 +1926,31 @@ pub(crate) fn resolve_fcs_data_bounds_with_stride(
         }
         if stride > 0 && avail_bytes - expected_bytes >= stride {
             return Err(VaultError::FcsFormat(format!(
-                "FCS_DATA_SIZE_MISMATCH: declared DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * $PAR ({par}) * 4 ({expected_bytes} bytes) by at least one event ({stride} bytes)"
+                "FCS_DATA_SIZE_MISMATCH: declared DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * stride ({stride}) = {expected_bytes} bytes by at least one event"
             )));
         }
     } else {
-        let next_seg = ["$BEGINANALYSIS", "$NEXTDATA"]
+        let kw_next_seg = ["$BEGINANALYSIS", "$NEXTDATA"]
             .into_iter()
             .filter_map(|k| keywords.get(k))
             .filter_map(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > data_start && v <= file_len)
-            .min()
-            .unwrap_or(file_len);
+            .min();
+        let hdr_next_seg = if header_analysis_start > data_start && header_analysis_start <= file_len {
+            Some(header_analysis_start)
+        } else {
+            None
+        };
+        let next_seg = match (kw_next_seg, hdr_next_seg) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => file_len,
+        };
         let avail_bytes = next_seg.saturating_sub(data_start);
         if stride > 0 && avail_bytes > expected_bytes && avail_bytes - expected_bytes >= stride {
             return Err(VaultError::FcsFormat(format!(
-                "FCS_DATA_SIZE_MISMATCH: unsegmented DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * $PAR ({par}) * 4 ({expected_bytes} bytes) by at least one event ({stride} bytes)"
+                "FCS_DATA_SIZE_MISMATCH: unsegmented DATA span ({avail_bytes} bytes) exceeds $TOT ({tot}) * stride ({stride}) = {expected_bytes} bytes by at least one event"
             )));
         }
     }
@@ -1432,23 +1981,104 @@ fn decode_fcs_text_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses an FCS TEXT segment respecting arbitrary single-byte ASCII delimiters (1..=127),
+fn is_xml_tag_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_xml_tag_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+fn is_unescaped_xml_slash(buf: &[u8], segment: &[u8], after_slash: usize) -> bool {
+    if buf.is_empty() || after_slash >= segment.len() {
+        return false;
+    }
+    if buf[buf.len() - 1] == b'<' && is_xml_tag_start_byte(segment[after_slash]) {
+        let mut p = after_slash + 1;
+        while p < segment.len() && is_xml_tag_name_byte(segment[p]) {
+            p += 1;
+        }
+        let name_end = p;
+        while p < segment.len() && matches!(segment[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p < segment.len() && segment[p] == b'>' {
+            let tag_name = &segment[after_slash..name_end];
+            let name_len = tag_name.len();
+            if buf.len() > name_len + 1 {
+                for j in 0..(buf.len() - 1 - name_len) {
+                    if buf[j] == b'<' && &buf[j + 1..j + 1 + name_len] == tag_name {
+                        let after = buf[j + 1 + name_len];
+                        if matches!(after, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if segment[after_slash] == b'>' {
+        let mut lt_idx = None;
+        for j in (0..buf.len()).rev() {
+            if buf[j] == b'>' {
+                return false;
+            }
+            if buf[j] == b'<' {
+                lt_idx = Some(j);
+                break;
+            }
+        }
+        let Some(lt) = lt_idx else {
+            return false;
+        };
+        if lt + 1 >= buf.len() || !is_xml_tag_start_byte(buf[lt + 1]) {
+            return false;
+        }
+        return match segment.get(after_slash + 1).copied() {
+            None => true,
+            Some(b'<' | b'/' | b' ' | b'\t' | b'\n' | b'\r') => true,
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Parses an FCS TEXT or STEXT segment respecting arbitrary single-byte ASCII delimiters (1..=127),
+/// optional forced primary delimiter (for STEXT per FCS 3.1 §3.2.15 when leading delimiter is omitted),
 /// doubled-delimiter escaping, empty keyword values (`/$P1S//$P2N/`), leading-delimiter values
 /// (`/$FIL///data//a.fcs/`), and Windows-1252/Latin-1 fallback decoding.
-pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, String>, VaultError> {
+pub(crate) fn parse_fcs_text_keywords_with_delim(
+    text: &[u8],
+    forced_delimiter: Option<u8>,
+) -> Result<(u8, BTreeMap<String, String>), VaultError> {
     if text.len() < 2 {
         return Err(VaultError::FcsFormat("empty or truncated TEXT segment".to_string()));
     }
-    let delimiter = text[0];
-    if delimiter == 0 || delimiter > 127 {
-        return Err(VaultError::FcsFormat(format!(
-            "invalid FCS TEXT delimiter byte {delimiter}: must be ASCII 1..=127"
-        )));
-    }
+    let (delimiter, mut i) = match forced_delimiter {
+        Some(d) => {
+            if d == 0 || d > 127 {
+                return Err(VaultError::FcsFormat(format!(
+                    "invalid FCS TEXT delimiter byte {d}: must be ASCII 1..=127"
+                )));
+            }
+            let start = if text[0] == d { 1usize } else { 0usize };
+            (d, start)
+        }
+        None => {
+            let d = text[0];
+            if d == 0 || d > 127 {
+                return Err(VaultError::FcsFormat(format!(
+                    "invalid FCS TEXT delimiter byte {d}: must be ASCII 1..=127"
+                )));
+            }
+            (d, 1usize)
+        }
+    };
+
     let mut tokens = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     let mut expecting_key = true;
-    let mut i = 1usize;
 
     while i < text.len() {
         if text[i] == delimiter {
@@ -1477,6 +2107,12 @@ pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, St
                     current.push(delimiter);
                     i += 2;
                 }
+            } else if !expecting_key
+                && delimiter == b'/'
+                && is_unescaped_xml_slash(&current, text, i + 1)
+            {
+                current.push(delimiter);
+                i += 1;
             } else {
                 tokens.push(decode_fcs_text_bytes(&current));
                 current.clear();
@@ -1489,7 +2125,7 @@ pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, St
         }
     }
 
-    if !current.is_empty() {
+    if !current.is_empty() && !expecting_key {
         let tail = decode_fcs_text_bytes(&current);
         let cleaned = tail.trim_end_matches('\0').trim();
         if !cleaned.is_empty() {
@@ -1521,7 +2157,12 @@ pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, St
         idx += 2;
     }
 
-    Ok(map)
+    Ok((delimiter, map))
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_fcs_text_keywords(text: &[u8]) -> Result<BTreeMap<String, String>, VaultError> {
+    parse_fcs_text_keywords_with_delim(text, None).map(|(_, kw)| kw)
 }
 
 #[cfg(test)]

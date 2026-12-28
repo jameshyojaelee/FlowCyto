@@ -227,14 +227,16 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     expect(parsedUtf8.columns[0][1]).toBeCloseTo(80000, 2);
     expect(parsedUtf8.columns[0][2]).toBeCloseTo(120000, 2);
 
-    // Roundtrip via writeFcs in F and D data types preserves float/double values and $P1G metadata
+    // Roundtrip via writeFcs in F and D data types preserves float/double values and strips $P1G per FCS 3.2
+    // so external tools (FlowIO / flowCore) never double-divide float channels by hardware gain
     for (const dt of ['F', 'D'] as const) {
       const rewritten = writeFcs(parsedUtf8, { dataType: dt, version: 'FCS3.1' });
       const re = parseFcs(rewritten);
       expect(re.channels[1].stain).toBe('IFN-γ');
       expect(re.channels[2].stain).toBe('TNF-α');
       expect(re.keywords.$VOL).toBe('50 µL');
-      expect(re.channels[0].gain).toBe(4);
+      expect(re.keywords.$P1G).toBeUndefined();
+      expect(re.channels[0].gain).toBe(1);
       expect(re.columns[0][0]).toBeCloseTo(40000, 1);
       expect(re.columns[0][2]).toBeCloseTo(120000, 1);
     }

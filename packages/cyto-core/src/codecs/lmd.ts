@@ -34,13 +34,20 @@ export function parseLmd(input: Uint8Array | ArrayBuffer): LmdArchive {
 
   const datasets = [cleanFirst, ...extras];
 
-  // Prefer FCS 3.x float dataset over FCS 2.0 integer (standard Beckman Coulter LMD convention);
-  // break ties by dataType (F > D > other), then largest eventCount, then latest dataset.
-  const rankDataset = (ds: FcsDataset): [number, number, number] => [
-    ds.version.startsWith('FCS3') ? 1 : 0,
-    ds.dataType === 'F' ? 2 : ds.dataType === 'D' ? 1 : 0,
-    ds.eventCount,
-  ];
+  // Prefer FCS 3.x high-precision dataset over FCS 2.0 compatibility dataset (standard Beckman Coulter LMD convention);
+  // break ties by precision (D > F > >=32-bit int > lower-bit int), then largest eventCount, then latest dataset.
+  const rankDataset = (ds: FcsDataset): [number, number, number] => {
+    const maxBits = ds.channels.reduce((m, c) => Math.max(m, c.bits), 0);
+    const precisionRank =
+      ds.dataType === 'D'
+        ? 3
+        : ds.dataType === 'F'
+          ? 2
+          : ds.dataType === 'I' && maxBits >= 32
+            ? 1
+            : 0;
+    return [ds.version.startsWith('FCS3') ? 1 : 0, precisionRank, ds.eventCount];
+  };
   let primaryIndex = 0;
   let bestRank = rankDataset(datasets[0]);
   for (let i = 1; i < datasets.length; i++) {
@@ -129,9 +136,26 @@ export function writeLmd(
   if (datasets.length === 1 && options.includeFcs20Header) {
     const ds = datasets[0];
     const n = ds.eventCount;
-    const compatChannels = ds.channels.map((ch) => {
+    const stripGainKeywords = (src: Record<string, string>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(src)) {
+        if (/^\$P\d+G$/i.test(k)) continue;
+        out[k] = v;
+      }
+      return out;
+    };
+    const channelMaxObserved = ds.columns.map((col) => {
+      let maxV = 0;
+      for (let e = 0; e < col.length; e++) {
+        const v = col[e];
+        if (Number.isFinite(v) && v > maxV) maxV = v;
+      }
+      return maxV;
+    });
+    const compatChannels = ds.channels.map((ch, idx) => {
       const srcRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 65536;
-      const targetRange = Math.min(65536, Math.max(2, Math.round(srcRange)));
+      const effectiveRange = Math.max(srcRange, Math.ceil(channelMaxObserved[idx] + 1));
+      const targetRange = Math.min(65536, Math.max(2, Math.round(effectiveRange)));
       return {
         ...ch,
         bits: 16,
@@ -144,9 +168,10 @@ export function writeLmd(
     const compatColumns = ds.columns.map((col, idx) => {
       const ch = ds.channels[idx];
       const srcRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 65536;
+      const effectiveSrcRange = Math.max(srcRange, channelMaxObserved[idx]);
       const targetRange = compatChannels[idx].range;
       const maxVal = targetRange - 1;
-      const scale = srcRange > targetRange ? maxVal / srcRange : 1;
+      const scale = effectiveSrcRange > targetRange ? maxVal / effectiveSrcRange : 1;
       const out = new Float32Array(n);
       for (let e = 0; e < n; e++) {
         const v = col[e];
@@ -159,22 +184,62 @@ export function writeLmd(
       }
       return out;
     });
+    const stripCompatKeywords = (src: Record<string, string>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(src)) {
+        const upper = k.toUpperCase();
+        if (
+          /^\$P\d+G$/.test(upper) ||
+          upper === '$SPILLOVER' ||
+          upper === '$SPILL' ||
+          upper === 'SPILL' ||
+          upper === 'FLOWCYTO_APPLIED_SPILLOVER' ||
+          upper === 'FLOWCYTO_COMPENSATED' ||
+          upper === 'FLOWCYTO_UNMIXED'
+        ) {
+          continue;
+        }
+        out[k] = v;
+      }
+      return out;
+    };
     const fcs20Compat: FcsDataset = {
       ...ds,
       version: 'FCS2.0',
       dataType: 'I',
+      spillover: undefined,
       channels: compatChannels,
       columns: compatColumns,
-      keywords: { ...ds.keywords, $SYS: 'FlowCyto LMD FCS2.0 Compat' },
+      keywords: { ...stripCompatKeywords(ds.keywords), $SYS: 'FlowCyto LMD FCS2.0 Compat' },
     };
     const fcs30Main: FcsDataset = {
       ...ds,
       version: 'FCS3.0',
       dataType: 'F',
-      channels: ds.channels.map((ch) => ({
-        ...ch,
-        amplification: [0, 0] as [number, number],
-      })),
+      keywords: stripGainKeywords(ds.keywords),
+      channels: ds.channels.map((ch, idx) => {
+        let outRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 262144;
+        const f1 = Number.isFinite(ch.amplification?.[0]) ? ch.amplification[0] : 0;
+        const f2 = Number.isFinite(ch.amplification?.[1]) ? ch.amplification[1] : 0;
+        if (f1 > 0) {
+          const f2Eff = f2 > 0 ? f2 : 1;
+          const theoreticalMax = f2Eff * Math.pow(10, f1);
+          if (Number.isFinite(theoreticalMax) && theoreticalMax <= 3.4028234663852886e38) {
+            outRange = Math.max(outRange, theoreticalMax);
+          }
+        }
+        if (channelMaxObserved[idx] > outRange) {
+          outRange = Math.min(3.4028234663852886e38, Math.ceil(channelMaxObserved[idx] + 1));
+        }
+        return {
+          ...ch,
+          bits: 32,
+          dataType: 'F' as const,
+          range: outRange,
+          gain: 1,
+          amplification: [0, 0] as [number, number],
+        };
+      }),
     };
     return writeMultiDatasetFcs([fcs20Compat, fcs30Main], {
       byteOrder: options.byteOrder ?? 'LE',

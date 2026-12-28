@@ -450,7 +450,7 @@ describe('FCS / LMD / XIT Stress-Test Regressions', () => {
       expect(fcs30Int16.keywords.$BYTEORD).toBe('1,2,3,4');
     });
 
-    it('handles writeFcs delimiter="$" and delimiter="#" symmetrically with parseFcsTextSegment', () => {
+    it('rejects writeFcs delimiter="$" per FCS 3.1 §3.2.5 and handles delimiter="#" symmetrically with parseFcsTextSegment', () => {
       const ds: FcsDataset = {
         version: 'FCS3.1',
         keywords: {
@@ -482,20 +482,20 @@ describe('FCS / LMD / XIT Stress-Test Regressions', () => {
         sampleName: 'CellQuest_Test.fcs',
       };
 
-      for (const delim of ['$', '#'] as const) {
-        const bytes = writeFcs(ds, { delimiter: delim });
-        const rt = parseFcs(bytes);
-        expect(rt.delimiter).toBe(delim);
-        expect(rt.keywords['&5Data File Prefix Part #1']).toBe('RunA');
-        expect(rt.keywords['BD$WORD0']).toBe('42');
-        // Preserves non-numeric $P1V/$P1L, SPILL keyword name, and high-precision spillover
-        expect(rt.keywords.$P1V).toBe('NA');
-        expect(rt.keywords.$P1L).toBe('NA');
-        expect(rt.keywords.SPILL).toBeDefined();
-        expect(rt.spillover?.sourceKeyword).toBe('SPILL');
-        expect(rt.spillover?.matrix[0][1]).toBeCloseTo(0.0000884157, 9);
-        expect(rt.columns[0][1]).toBe(200);
-      }
+      expect(() => writeFcs(ds, { delimiter: '$' })).toThrow(/delimiter "\$"/i);
+
+      const bytes = writeFcs(ds, { delimiter: '#' });
+      const rt = parseFcs(bytes);
+      expect(rt.delimiter).toBe('#');
+      expect(rt.keywords['&5Data File Prefix Part #1']).toBe('RunA');
+      expect(rt.keywords['BD$WORD0']).toBe('42');
+      // Preserves non-numeric $P1V/$P1L, SPILL keyword name, and high-precision spillover
+      expect(rt.keywords.$P1V).toBe('NA');
+      expect(rt.keywords.$P1L).toBe('NA');
+      expect(rt.keywords.SPILL).toBeDefined();
+      expect(rt.spillover?.sourceKeyword).toBe('SPILL');
+      expect(rt.spillover?.matrix[0][1]).toBeCloseTo(0.0000884157, 9);
+      expect(rt.columns[0][1]).toBe(200);
     });
 
     it('honors $PnE/$PnG and fixed-width $PnB on $DATATYPE=A and rejects garbage non-numeric tokens', () => {

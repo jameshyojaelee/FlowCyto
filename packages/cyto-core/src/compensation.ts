@@ -1383,11 +1383,54 @@ export function applyCompensation(
     }
   }
 
-  // Strip $SPILLOVER / SPILLOVER / $SPILL / SPILL from returned compensated dataset to prevent double-compensation on re-import
+  // Strip $SPILLOVER / SPILLOVER / $SPILL / SPILL and $PnG from returned compensated float dataset
+  // to prevent double-compensation or double-gain division on re-import in FlowIO / flowCore.
+  const outDataType: FcsDataset['dataType'] = dataset.dataType === 'D' ? 'D' : 'F';
+  const outVersion: FcsDataset['version'] = dataset.version === 'FCS2.0' ? 'FCS3.1' : dataset.version;
+  const newChannels = dataset.channels.map((ch, idx) => {
+    let outRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 262144;
+    const f1 = Number.isFinite(ch.amplification?.[0]) ? ch.amplification[0] : 0;
+    const f2 = Number.isFinite(ch.amplification?.[1]) ? ch.amplification[1] : 0;
+    if (f1 > 0) {
+      const f2Eff = f2 > 0 ? f2 : 1;
+      const theoreticalMax = f2Eff * Math.pow(10, f1);
+      if (Number.isFinite(theoreticalMax) && theoreticalMax <= FLOAT32_MAX_FINITE) {
+        outRange = Math.max(outRange, theoreticalMax);
+      }
+    }
+    const col = newColumns[idx];
+    if (col && col.length > 0) {
+      let maxObserved = -Infinity;
+      for (let e = 0; e < col.length; e++) {
+        const v = col[e];
+        if (Number.isFinite(v) && v > maxObserved) maxObserved = v;
+      }
+      if (maxObserved > outRange) {
+        outRange = Math.min(FLOAT32_MAX_FINITE, Math.ceil(maxObserved + 1));
+      }
+    }
+    return {
+      ...ch,
+      range: outRange,
+      bits: outDataType === 'D' ? 64 : 32,
+      dataType: outDataType,
+      amplification: [0, 0] as [number, number],
+      gain: 1,
+    };
+  });
+
   const newKeywords: Record<string, string> = {};
   for (const [key, val] of Object.entries(dataset.keywords)) {
     const upper = key.toUpperCase();
-    if (upper === '$SPILLOVER' || upper === 'SPILLOVER' || upper === '$SPILL' || upper === 'SPILL') continue;
+    if (
+      upper === '$SPILLOVER' ||
+      upper === 'SPILLOVER' ||
+      upper === '$SPILL' ||
+      upper === 'SPILL' ||
+      /^\$P\d+G$/.test(upper)
+    ) {
+      continue;
+    }
     newKeywords[key] = val;
   }
   newKeywords.FLOWCYTO_COMPENSATED = 'true';
@@ -1403,7 +1446,9 @@ export function applyCompensation(
 
   return {
     ...dataset,
-    dataType: dataset.dataType === 'D' ? 'D' : 'F',
+    version: outVersion,
+    dataType: outDataType,
+    channels: newChannels,
     keywords: newKeywords,
     columns: newColumns,
     spillover: undefined,

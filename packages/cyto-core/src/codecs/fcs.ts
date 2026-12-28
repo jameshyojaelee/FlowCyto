@@ -54,6 +54,169 @@ function ceilLog2BigInt(n: bigint): bigint {
   return k;
 }
 
+const KNOWN_DOLLAR_FCS_KEY_RE =
+  /^\$(?:P\d+[A-Z0-9_]*|PAR|TOT|DATATYPE|MODE|BYTEORD|BEGINDATA|ENDDATA|BEGINANALYSIS|ENDANALYSIS|BEGINSTEXT|ENDSTEXT|NEXTDATA|FIL|SYS|CYT|CYTSN|DATE|BTIM|ETIM|OP|INST|SRC|SMNO|COM|EXP|PROJ|CELLS|VOL|TR|ABRT|LOST|GATING|TIMESTEP|SPILLOVER|SPILL|UNMIXING|COMP|DFC\d+TO\d+|PK[A-Z0-9_]*|CSMODE|CSVBITS|PLATEID|PLATENAME|WELLID|TUBE|LAST_MODIFIED|LAST_MODIFIER|ORIGINALITY|UNICODE)$/i;
+
+function isXmlTagStartByte(b: number): boolean {
+  return (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x5f;
+}
+
+function isXmlTagNameByte(b: number): boolean {
+  return (
+    isXmlTagStartByte(b) ||
+    (b >= 0x30 && b <= 0x39) ||
+    b === 0x2d ||
+    b === 0x2e ||
+    b === 0x3a
+  );
+}
+
+/**
+ * Guarded tolerance for unescaped single '/' inside embedded XML tags (e.g. Millipore easyCyte
+ * GTI$SUBREGIONLIST containing </InCyteSubRegionList> or <SubRegion .../>), without swallowing
+ * terminating '/' on normal values ending in '<' (e.g. "CD4 <") or before keys starting with '>'.
+ */
+function isUnescapedXmlSlash(
+  buf: readonly number[],
+  segment: Uint8Array,
+  runEnd: number,
+): boolean {
+  if (buf.length === 0 || runEnd >= segment.length) return false;
+
+  // Case 1: Closing XML tag "</TagName>" where "<TagName" already appeared in buf
+  if (buf[buf.length - 1] === 0x3c && isXmlTagStartByte(segment[runEnd])) {
+    let p = runEnd + 1;
+    while (p < segment.length && isXmlTagNameByte(segment[p])) p++;
+    const nameEnd = p;
+    while (p < segment.length && (segment[p] === 0x20 || segment[p] === 0x09)) p++;
+    if (p < segment.length && segment[p] === 0x3e) {
+      const nameLen = nameEnd - runEnd;
+      for (let j = 0; j + 1 + nameLen <= buf.length - 1; j++) {
+        if (buf[j] !== 0x3c) continue;
+        let matched = true;
+        for (let k = 0; k < nameLen; k++) {
+          if (buf[j + 1 + k] !== segment[runEnd + k]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          const afterIdx = j + 1 + nameLen;
+          if (
+            afterIdx < buf.length &&
+            (buf[afterIdx] === 0x3e ||
+              buf[afterIdx] === 0x20 ||
+              buf[afterIdx] === 0x09 ||
+              buf[afterIdx] === 0x0a ||
+              buf[afterIdx] === 0x0d)
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Case 2: Self-closing XML tag "<Tag .../>" where an unclosed "<Tag" starts in buf
+  // and the byte after '>' is '<', '/', whitespace, or end-of-segment.
+  if (segment[runEnd] === 0x3e) {
+    let ltIdx = -1;
+    for (let j = buf.length - 1; j >= 0; j--) {
+      if (buf[j] === 0x3e) return false;
+      if (buf[j] === 0x3c) {
+        ltIdx = j;
+        break;
+      }
+    }
+    if (ltIdx < 0 || ltIdx + 1 >= buf.length || !isXmlTagStartByte(buf[ltIdx + 1])) {
+      return false;
+    }
+    const nextAfterGt = runEnd + 1 < segment.length ? segment[runEnd + 1] : -1;
+    return (
+      nextAfterGt === -1 ||
+      nextAfterGt === 0x3c ||
+      nextAfterGt === 0x2f ||
+      nextAfterGt === 0x20 ||
+      nextAfterGt === 0x09 ||
+      nextAfterGt === 0x0a ||
+      nextAfterGt === 0x0d
+    );
+  }
+
+  return false;
+}
+
+const FLOAT32_MAX_FINITE = 3.4028234663852886e38;
+const FLOAT32_CLAMP_FINITE = 3.4e38;
+
+function parseRangeAsBigInt(rawRangeKw: string | undefined, rangeNum: number): bigint | null {
+  const trimmed = rawRangeKw?.trim();
+  if (trimmed && /^\d+$/.test(trimmed)) {
+    try {
+      const val = BigInt(trimmed);
+      return val > 0n ? val : null;
+    } catch {
+      return null;
+    }
+  }
+  if (Number.isFinite(rangeNum) && rangeNum >= 1 && rangeNum < 18446744073709551616) {
+    return BigInt(Math.round(rangeNum));
+  }
+  return null;
+}
+
+/**
+ * Per FCS 3.1 §3.2.25, compute the unsigned integer ADC bitmask for a channel:
+ * - `$PnR == 1` => 0-bit mask (`0n`), masking every raw value to `0`
+ * - `$PnR > 1` with `ceil(log2($PnR)) < bits` => `(1n << ceil(log2($PnR))) - 1n`
+ * Uses BigInt directly so 64-bit integer ranges above `2^53 - 1` (e.g. `2^56`) are masked accurately.
+ */
+function computeIntBitmask(
+  rawRangeKw: string | undefined,
+  rangeNum: number,
+  bits: number,
+): bigint | null {
+  const rBig = parseRangeAsBigInt(rawRangeKw, rangeNum);
+  if (rBig === null) return null;
+  if (rBig === 1n) {
+    return bits > 0 ? 0n : null;
+  }
+  const maskBits = ceilLog2BigInt(rBig);
+  if (maskBits > 0n && maskBits < BigInt(bits)) {
+    return (1n << maskBits) - 1n;
+  }
+  return null;
+}
+
+/**
+ * Compute a safe `$PnR` for float32/float64 exports so linearized `$PnE` log channels
+ * or compensated channels are never truncated by external tools (e.g. flowCore `truncate_max_range`).
+ */
+function computeFloatExportRange(ch: ChannelMeta, col: Float32Array | undefined): number {
+  let outRange = Number.isFinite(ch.range) && ch.range > 0 ? ch.range : 262144;
+  const f1 = Number.isFinite(ch.amplification?.[0]) ? ch.amplification[0] : 0;
+  const f2 = Number.isFinite(ch.amplification?.[1]) ? ch.amplification[1] : 0;
+  if (f1 > 0) {
+    const f2Eff = f2 > 0 ? f2 : 1;
+    const theoreticalMax = f2Eff * Math.pow(10, f1);
+    if (Number.isFinite(theoreticalMax) && theoreticalMax <= FLOAT32_MAX_FINITE) {
+      outRange = Math.max(outRange, theoreticalMax);
+    }
+  }
+  if (col && col.length > 0) {
+    let maxObserved = -Infinity;
+    for (let e = 0; e < col.length; e++) {
+      const v = col[e];
+      if (Number.isFinite(v) && v > maxObserved) maxObserved = v;
+    }
+    if (maxObserved > outRange) {
+      outRange = Math.min(FLOAT32_MAX_FINITE, Math.ceil(maxObserved + 1));
+    }
+  }
+  return outRange;
+}
+
 function buildKeywordLookupMap(keywords: Record<string, string>): Map<string, string> {
   const map = new Map<string, string>();
   for (const [k, v] of Object.entries(keywords)) {
@@ -150,8 +313,12 @@ export function parseFcsTextSegment(
           segment[j + 1] === delimByte &&
           (j + 2 >= segment.length || segment[j + 2] !== delimByte)
         ) {
-          hasLegacyEmptyDollarValues = true;
-          break;
+          const nextIsDollar = j + 2 >= segment.length || segment[j + 2] === 0x24;
+          const candidateKey = decodeAscii(segment, k, j);
+          if (nextIsDollar || KNOWN_DOLLAR_FCS_KEY_RE.test(candidateKey)) {
+            hasLegacyEmptyDollarValues = true;
+            break;
+          }
         }
         k = j;
       }
@@ -198,10 +365,12 @@ export function parseFcsTextSegment(
           i = i + 1;
         } else {
           // runLen === 2 after non-empty key buffer:
-          // Distinguish legacy empty value (/$P1S//$P2N/) from escaped delimiter inside key (#Part ##1# # or $BD$$WORD0$).
+          // Distinguish legacy empty value (/$P1S//$P2N/) from escaped delimiter inside key (#Part ##1# # or $MY//KEY).
+          const isKnownStdDollarKey =
+            buf[0] === 0x24 && KNOWN_DOLLAR_FCS_KEY_RE.test(decodeTextBytes(new Uint8Array(buf)));
           const isEmptyValue =
             delimByte !== 0x24 &&
-            (buf[0] === 0x24 ||
+            (isKnownStdDollarKey ||
               runEnd >= segment.length ||
               segment[runEnd] === 0x24 ||
               hasLegacyEmptyDollarValues);
@@ -218,20 +387,15 @@ export function parseFcsTextSegment(
       } else {
         // In VALUE state, tolerate unescaped single '/' inside embedded XML tags (e.g. Millipore easyCyte
         // GTI$SUBREGIONLIST containing </InCyteSubRegionList> or <SubRegion .../>)
-        if (
-          delimByte === 0x2f &&
-          runLen === 1 &&
-          buf.includes(0x3c) &&
-          (buf[buf.length - 1] === 0x3c || (runEnd < segment.length && segment[runEnd] === 0x3e))
-        ) {
+        if (delimByte === 0x2f && runLen === 1 && isUnescapedXmlSlash(buf, segment, runEnd)) {
           buf.push(delimByte);
           i = runEnd;
           continue;
         }
 
         // When delimiter is '$' and VALUE state hits an odd run >= 3 (e.g. $$$PAR$),
-        // the trailing '$$' is the escaped leading '$' of the next standard $-keyword,
-        // while the preceding '$' terminates this value (and any extra pairs are literal '$').
+        // only split the trailing '$$' to start the next key when the token following runEnd
+        // is a known standard FCS $-keyword; otherwise '$$' is a literal '$' inside the value.
         if (
           delimByte === 0x24 &&
           runLen >= 3 &&
@@ -240,15 +404,20 @@ export function parseFcsTextSegment(
           ((segment[runEnd] >= 0x41 && segment[runEnd] <= 0x5a) ||
             (segment[runEnd] >= 0x61 && segment[runEnd] <= 0x7a))
         ) {
-          const valLiteralCount = (runLen - 3) >>> 1;
-          for (let k = 0; k < valLiteralCount; k++) {
-            buf.push(delimByte);
+          let kwEnd = runEnd;
+          while (kwEnd < segment.length && segment[kwEnd] !== delimByte) kwEnd++;
+          const nextDollarKey = '$' + decodeAscii(segment, runEnd, kwEnd).trim();
+          if (KNOWN_DOLLAR_FCS_KEY_RE.test(nextDollarKey)) {
+            const valLiteralCount = (runLen - 3) >>> 1;
+            for (let k = 0; k < valLiteralCount; k++) {
+              buf.push(delimByte);
+            }
+            tokens.push(decodeTextBytes(new Uint8Array(buf)));
+            buf = [];
+            expectingKey = true;
+            i = runEnd - 2;
+            continue;
           }
-          tokens.push(decodeTextBytes(new Uint8Array(buf)));
-          buf = [];
-          expectingKey = true;
-          i = runEnd - 2;
-          continue;
         }
 
         // Standard VALUE state: floor(runLen / 2) literal delimiters, and if runLen is odd, terminate value.
@@ -950,12 +1119,15 @@ function parseSingleFcsDataset(
   const channels: ChannelMeta[] = [];
   const paramBitWidths: number[] = [];
   const paramDataTypes: FcsDataType[] = [];
+  const rawRangeKeywords: Array<string | undefined> = [];
   let hasMixedDataTypes = false;
   for (let i = 1; i <= par; i++) {
     const rawName = getKw(`$P${i}N`);
     const name = rawName && rawName.trim().length > 0 ? rawName.trim() : `P${i}`;
     const stain = (getKw(`$P${i}S`) ?? '').trim();
-    const range = Number.parseFloat(getKw(`$P${i}R`) ?? '262144');
+    const rawRangeKw = getKw(`$P${i}R`);
+    rawRangeKeywords.push(rawRangeKw);
+    const range = Number.parseFloat(rawRangeKw ?? '262144');
 
     const rawPnDataType = getKw(`$P${i}DATATYPE`)?.trim().toUpperCase();
     let chDataType: FcsDataType;
@@ -1059,6 +1231,7 @@ function parseSingleFcsDataset(
   let columns: Float32Array[];
   let nonFiniteValueCount = 0;
   let float64OverflowCount = 0;
+  const narrowedEventCounts = new Uint32Array(par);
 
   if (options.headerOnly) {
     columns = [];
@@ -1237,6 +1410,9 @@ function parseSingleFcsDataset(
               columns[c][e] = v64;
             } else {
               const v32 = Math.fround(v64);
+              if (v32 !== v64) {
+                narrowedEventCounts[c]++;
+              }
               if (!Number.isFinite(v32)) {
                 float64OverflowCount++;
                 nonFiniteValueCount++;
@@ -1248,16 +1424,9 @@ function parseSingleFcsDataset(
       } else if (effectiveHomogeneousType === 'I') {
         const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
         // Per FCS 3.1 §3.2.25, mask integer ADC data to ceil(log2($PnR)) bits whenever ceil(log2($PnR)) < $PnB
-        const masks: Array<bigint | null> = channels.map((ch) => {
-          const rounded = Math.round(ch.range);
-          if (!Number.isSafeInteger(rounded) || rounded <= 1) return null;
-          const rBig = BigInt(rounded);
-          const maskBits = ceilLog2BigInt(rBig);
-          if (maskBits > 0n && maskBits < BigInt(ch.bits)) {
-            return (1n << maskBits) - 1n;
-          }
-          return null;
-        });
+        const masks: Array<bigint | null> = channels.map((ch, c) =>
+          computeIntBitmask(rawRangeKeywords[c], ch.range, ch.bits),
+        );
         const invGains = channels.map((ch) =>
           ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1 ? 1 / ch.gain : 1,
         );
@@ -1285,19 +1454,31 @@ function parseSingleFcsDataset(
               rawVal = view.getUint32(off, isLittleEndian);
               off += 4;
               if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+              if (rawVal > 16777216 && Math.fround(rawVal) !== rawVal) {
+                narrowedEventCounts[c]++;
+              }
             } else if (bits === 64) {
               let bigVal = view.getBigUint64(off, isLittleEndian);
               off += 8;
               if (mask !== null) bigVal &= mask;
               rawVal = Number(bigVal);
+              if (bigVal > 16777216n && BigInt(Math.fround(rawVal)) !== bigVal) {
+                narrowedEventCounts[c]++;
+              }
             }
             const [f1, f2] = channels[c].amplification;
             if (f1 > 0) {
               // ISAC FCS $PnE log-decade decoding: f2 * 10^(f1 * raw / R) (f2 defaults to 1 if 0), clamped against Float32 Infinity
               const f2Eff = f2 > 0 ? f2 : 1;
               const exp = (f1 * rawVal) / channels[c].range;
-              const decoded = exp > 38 ? 3.4e38 : f2Eff * Math.pow(10, exp);
-              columns[c][e] = Number.isFinite(decoded) ? decoded : 3.4e38;
+              const decoded = exp > 308 ? Number.POSITIVE_INFINITY : f2Eff * Math.pow(10, exp);
+              const f32Val = Math.fround(decoded);
+              if (Number.isFinite(f32Val)) {
+                columns[c][e] = f32Val;
+              } else {
+                columns[c][e] = FLOAT32_CLAMP_FINITE;
+                nonFiniteValueCount++;
+              }
             } else {
               columns[c][e] = invGains[c] === 1 ? rawVal : rawVal * invGains[c];
             }
@@ -1337,13 +1518,7 @@ function parseSingleFcsDataset(
                       ? KIND_U32
                       : KIND_U64;
             const ch = channels[c];
-            const rounded = Math.round(ch.range);
-            if (Number.isSafeInteger(rounded) && rounded > 1) {
-              const maskBits = ceilLog2BigInt(BigInt(rounded));
-              if (maskBits > 0n && maskBits < BigInt(ch.bits)) {
-                masks[c] = (1n << maskBits) - 1n;
-              }
-            }
+            masks[c] = computeIntBitmask(rawRangeKeywords[c], ch.range, ch.bits);
             if (ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1) {
               invGains[c] = 1 / ch.gain;
             }
@@ -1366,6 +1541,9 @@ function parseSingleFcsDataset(
                 columns[c][e] = v64;
               } else {
                 const v32 = Math.fround(v64);
+                if (v32 !== v64) {
+                  narrowedEventCounts[c]++;
+                }
                 if (!Number.isFinite(v32)) {
                   float64OverflowCount++;
                   nonFiniteValueCount++;
@@ -1393,18 +1571,30 @@ function parseSingleFcsDataset(
                 rawVal = view.getUint32(off, isLittleEndian);
                 off += 4;
                 if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+                if (rawVal > 16777216 && Math.fround(rawVal) !== rawVal) {
+                  narrowedEventCounts[c]++;
+                }
               } else {
                 let bigVal = view.getBigUint64(off, isLittleEndian);
                 off += 8;
                 if (mask !== null) bigVal &= mask;
                 rawVal = Number(bigVal);
+                if (bigVal > 16777216n && BigInt(Math.fround(rawVal)) !== bigVal) {
+                  narrowedEventCounts[c]++;
+                }
               }
               const [f1, f2] = channels[c].amplification;
               if (f1 > 0) {
                 const f2Eff = f2 > 0 ? f2 : 1;
                 const exp = (f1 * rawVal) / channels[c].range;
-                const decoded = exp > 38 ? 3.4e38 : f2Eff * Math.pow(10, exp);
-                columns[c][e] = Number.isFinite(decoded) ? decoded : 3.4e38;
+                const decoded = exp > 308 ? Number.POSITIVE_INFINITY : f2Eff * Math.pow(10, exp);
+                const f32Val = Math.fround(decoded);
+                if (Number.isFinite(f32Val)) {
+                  columns[c][e] = f32Val;
+                } else {
+                  columns[c][e] = FLOAT32_CLAMP_FINITE;
+                  nonFiniteValueCount++;
+                }
               } else {
                 const invGain = invGains[c];
                 columns[c][e] = invGain === 1 ? rawVal : rawVal * invGain;
@@ -1424,8 +1614,11 @@ function parseSingleFcsDataset(
           if (f1 > 0) {
             const f2Eff = f2 > 0 ? f2 : 1;
             const exp = (f1 * rawVal) / channels[c].range;
-            const decoded = exp > 38 ? 3.4e38 : f2Eff * Math.pow(10, exp);
-            return Number.isFinite(decoded) ? decoded : 3.4e38;
+            const decoded = exp > 308 ? Number.POSITIVE_INFINITY : f2Eff * Math.pow(10, exp);
+            const f32Val = Math.fround(decoded);
+            if (Number.isFinite(f32Val)) return f32Val;
+            nonFiniteValueCount++;
+            return FLOAT32_CLAMP_FINITE;
           }
           return invGains[c] === 1 ? rawVal : rawVal * invGains[c];
         };
@@ -1555,6 +1748,20 @@ function parseSingleFcsDataset(
   if (float64OverflowCount > 0) {
     Object.defineProperty(keywords, 'FLOWCYTO_FLOAT64_OVERFLOW_VALUES', {
       value: String(float64OverflowCount),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  const narrowedSummary: string[] = [];
+  for (let c = 0; c < par; c++) {
+    if (narrowedEventCounts[c] > 0) {
+      narrowedSummary.push(`${channels[c].name}:${narrowedEventCounts[c]}`);
+    }
+  }
+  if (narrowedSummary.length > 0) {
+    Object.defineProperty(keywords, 'FLOWCYTO_FLOAT32_NARROWING_CHANNELS', {
+      value: narrowedSummary.join(','),
       enumerable: true,
       writable: true,
       configurable: true,
@@ -1763,6 +1970,18 @@ export function formatFcsHeader(
   beginAnalysis = 0,
   endAnalysis = 0,
 ): string {
+  if (
+    !Number.isSafeInteger(textStart) ||
+    !Number.isSafeInteger(textEnd) ||
+    textStart < 0 ||
+    textEnd < 0 ||
+    textStart > 99_999_999 ||
+    textEnd > 99_999_999
+  ) {
+    throw new Error(
+      `Invalid FCS HEADER TEXT offsets [${textStart}, ${textEnd}]: primary TEXT must fit within 8-digit header bounds (0..99,999,999)`,
+    );
+  }
   const pad8 = (n: number): string => String(n > 99_999_999 ? 0 : n).padStart(8, ' ');
   // Per FCS 3.1 §3.2.15, when DATA offsets exceed 99,999,999 bytes, BOTH header beginData and endData MUST be 0
   const dataExceedsHeader = beginData > 99_999_999 || endData > 99_999_999;
@@ -1784,29 +2003,61 @@ export function formatFcsHeader(
 }
 
 function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}): Uint8Array {
-  const version: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
   const hasFloatTransform =
     dataset.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
     dataset.keywords.FLOWCYTO_UNMIXED?.toLowerCase() === 'true' ||
     Boolean(dataset.keywords.FLOWCYTO_BATCH_NORMALIZED);
   const kwUpperLookup = buildKeywordLookupMap(dataset.keywords);
-  const distinctChannelDataTypes = new Set<string>();
+  const distinctChannelDataTypes = new Set<FcsDataType>();
   for (let i = 0; i < dataset.channels.length; i++) {
     const ch = dataset.channels[i];
-    const chDt =
+    const chDtRaw =
       ch.dataType ??
       kwUpperLookup.get(`$P${i + 1}DATATYPE`)?.trim().toUpperCase() ??
       (dataset.dataType ?? 'F');
-    if (chDt) distinctChannelDataTypes.add(chDt);
+    if (chDtRaw === 'F' || chDtRaw === 'D' || chDtRaw === 'I' || chDtRaw === 'A') {
+      distinctChannelDataTypes.add(chDtRaw);
+    }
   }
   const hasHeterogeneousChannelTypes = distinctChannelDataTypes.size > 1;
-  const defaultDataType: FcsDataType =
-    hasHeterogeneousChannelTypes || (hasFloatTransform && dataset.dataType !== 'D')
+  const singleChannelType: FcsDataType | null =
+    distinctChannelDataTypes.size === 1 ? ([...distinctChannelDataTypes][0] as FcsDataType) : null;
+  // When every channel overrides global $DATATYPE via $PnDATATYPE (e.g. global I, all channels F/D),
+  // honor the channel type and emit float32 ('F') rather than clamping to unsigned integers.
+  const effectiveChannelType: FcsDataType =
+    singleChannelType === 'D' && dataset.dataType !== 'D'
       ? 'F'
-      : (dataset.dataType ?? 'F');
+      : (singleChannelType ?? dataset.dataType ?? 'F');
+  const defaultDataType: FcsDataType =
+    hasHeterogeneousChannelTypes || (hasFloatTransform && effectiveChannelType !== 'D')
+      ? 'F'
+      : effectiveChannelType;
   const dataType: FcsDataType = options.dataType ?? defaultDataType;
+
+  // Upgrade FCS2.0 headers to FCS3.1 when writing float/double data or FCS 3.x keywords so
+  // external strict validators (e.g. pyreflow) do not fail with FCS2.0 ExtraKeywordErrors.
+  const rawVersion: FcsVersion = options.version ?? dataset.version ?? 'FCS3.1';
+  const needsFcs3Upgrade =
+    options.version === undefined &&
+    rawVersion === 'FCS2.0' &&
+    (dataType === 'F' ||
+      dataType === 'D' ||
+      hasFloatTransform ||
+      Boolean(dataset.spillover) ||
+      kwUpperLookup.has('$SPILLOVER') ||
+      kwUpperLookup.has('FLOWCYTO_APPLIED_SPILLOVER'));
+  const version: FcsVersion = needsFcs3Upgrade ? 'FCS3.1' : rawVersion;
+
   const byteOrder: FcsByteOrder = options.byteOrder ?? dataset.byteOrder ?? 'LE';
   let delimiter = options.delimiter ?? dataset.delimiter ?? '/';
+  if (delimiter === '$') {
+    if (options.delimiter === '$') {
+      throw new Error(
+        'Invalid FCS delimiter "$": violates FCS 3.1 §3.2.5 because standard FCS keywords begin with "$"',
+      );
+    }
+    delimiter = '/';
+  }
   if (delimiter.length !== 1 || delimiter.charCodeAt(0) === 0 || delimiter.charCodeAt(0) > 127) {
     throw new Error(`FCS delimiter must be a single ASCII character (1..127), got "${delimiter}"`);
   }
@@ -1938,25 +2189,23 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     } else {
       deleteKw(`$P${idx}S`);
     }
-    setKw(`$P${idx}R`, String(ch.range));
-    // Per FCS 3.1 §3.2.20, float ('F') and double ('D') datasets MUST emit $PnE=0,0
-    const f1 =
-      dataType === 'F' || dataType === 'D'
-        ? 0
-        : Number.isFinite(ch.amplification?.[0])
-          ? ch.amplification[0]
-          : 0;
-    const f2 =
-      dataType === 'F' || dataType === 'D'
-        ? 0
-        : Number.isFinite(ch.amplification?.[1])
-          ? ch.amplification[1]
-          : 0;
-    setKw(`$P${idx}E`, `${f1},${f2}`);
-    const gainVal = Number.isFinite(ch.gain) && ch.gain > 0 ? ch.gain : 1;
-    const hadGainKw = getKw(`$P${idx}G`) !== undefined;
-    if (hadGainKw || gainVal !== 1) {
-      setKw(`$P${idx}G`, String(gainVal));
+    if (dataType === 'F' || dataType === 'D') {
+      const outRange = computeFloatExportRange(ch, dataset.columns[i]);
+      setKw(`$P${idx}R`, String(outRange));
+      // Per FCS 3.1 §3.2.20 & FCS 3.2, float ('F') / double ('D') datasets MUST emit $PnE=0,0
+      // and omit $PnG so external readers (FlowIO / flowCore) never double-divide gain.
+      setKw(`$P${idx}E`, '0,0');
+      deleteKw(`$P${idx}G`);
+    } else {
+      setKw(`$P${idx}R`, String(ch.range));
+      const f1 = Number.isFinite(ch.amplification?.[0]) ? ch.amplification[0] : 0;
+      const f2 = Number.isFinite(ch.amplification?.[1]) ? ch.amplification[1] : 0;
+      setKw(`$P${idx}E`, `${f1},${f2}`);
+      const gainVal = Number.isFinite(ch.gain) && ch.gain > 0 ? ch.gain : 1;
+      const hadGainKw = getKw(`$P${idx}G`) !== undefined;
+      if (hadGainKw || gainVal !== 1) {
+        setKw(`$P${idx}G`, String(gainVal));
+      }
     }
     if (ch.voltage !== undefined && Number.isFinite(ch.voltage)) {
       setKw(`$P${idx}V`, String(ch.voltage));
@@ -2049,8 +2298,12 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     const intMaxCodes = dataset.channels.map((ch, c) => {
       const b = paramBytesPerVal[c];
       const bitMax = b === 1 ? 0xff : b === 2 ? 0xffff : b === 3 ? 0xffffff : 0xffffffff;
-      if (ch.range > 1 && Number.isFinite(ch.range)) {
+      if (Number.isFinite(ch.range) && ch.range >= 1) {
         const rounded = Math.round(ch.range);
+        if (rounded === 1) return 0;
+        if (ch.amplification[0] > 0) {
+          return Math.min(bitMax, Math.max(0, rounded - 1));
+        }
         if (Number.isSafeInteger(rounded) && rounded > 1) {
           const maskBits = ceilLog2BigInt(BigInt(rounded));
           const maskMax = maskBits < 32n ? Number((1n << maskBits) - 1n) : 0xffffffff;
@@ -2058,6 +2311,17 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
         }
       }
       return bitMax;
+    });
+    const int64MaxCodes: bigint[] = dataset.channels.map((ch) => {
+      const rBig = parseRangeAsBigInt(undefined, ch.range);
+      if (rBig === null) return 0xffffffffffffffffn;
+      if (rBig === 1n) return 0n;
+      if (ch.amplification[0] > 0) {
+        const logMax = rBig - 1n;
+        return logMax > 0xffffffffffffffffn ? 0xffffffffffffffffn : logMax;
+      }
+      const maskBits = ceilLog2BigInt(rBig);
+      return maskBits < 64n ? (1n << maskBits) - 1n : 0xffffffffffffffffn;
     });
     let off = 0;
     for (let e = 0; e < tot; e++) {
@@ -2083,11 +2347,7 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
             rawCode = writeIntGains[c] === 1 ? val : val * writeIntGains[c];
           }
           if (b === 8) {
-            const maxCodeBig =
-              f1 > 0 && ch.range > 0 && Number.isFinite(ch.range)
-                ? BigInt(Math.max(1, Math.round(ch.range))) - 1n
-                : 0xffffffffffffffffn;
-            const cappedMaxBig = maxCodeBig > 0xffffffffffffffffn ? 0xffffffffffffffffn : maxCodeBig;
+            const cappedMaxBig = int64MaxCodes[c];
             let bigCode: bigint;
             if (!Number.isFinite(rawCode) || rawCode <= 0) {
               bigCode = 0n;

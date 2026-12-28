@@ -1,8 +1,6 @@
 use crate::vault::{
-    decode_fcs_channel_value, is_supported_fcs_version, parse_fcs_byte_order,
-    parse_fcs_text_keywords, parse_header_offset_u64, read_bounded_regular_file,
-    resolve_fcs_data_bounds_with_stride, resolve_stext_bounds, validate_fcs_binary_channels,
-    FcsStreamReader, VaultError, MAX_FCS_PAR, MAX_FCS_TEXT_BYTES,
+    decode_fcs_channel_value, parse_primary_fcs_header_from_bytes, read_bounded_regular_file,
+    FcsStreamReader, VaultError,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -96,114 +94,22 @@ pub fn parse_fcs31_file(path: &Path) -> Result<ParsedFcs31, AccelError> {
     parse_fcs31_bytes(&bytes)
 }
 
-/// Parses an FCS 3.x float32 listmode byte buffer into columnar `Vec<Vec<f32>>` in parallel.
+/// Parses an FCS 2.0-3.2 / `.lmd` binary listmode byte buffer into columnar `Vec<Vec<f32>>` in parallel,
+/// traversing `$NEXTDATA` chains and selecting the primary dataset identically to `@flowcyto/cyto-core`.
 pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
-    if bytes.len() < 58 {
-        return Err(AccelError::InvalidFcs(
-            "buffer shorter than 58-byte FCS header".to_string(),
-        ));
-    }
+    let primary = parse_primary_fcs_header_from_bytes(bytes)?;
+    let version = primary.version;
+    let par = primary.channel_count;
+    let tot = primary.event_count;
+    let little_endian = primary.little_endian;
+    let channel_layouts = primary.channel_layouts;
+    let stride = primary.stride;
+    let all_float32 = primary.all_float32;
+    let keywords = primary.keywords;
 
-    let version = std::str::from_utf8(&bytes[0..6])
-        .map_err(|_| AccelError::InvalidFcs("non-UTF8 FCS version header".to_string()))?
-        .trim()
-        .to_string();
-    if !is_supported_fcs_version(&version) {
-        return Err(AccelError::InvalidFcs(format!(
-            "unexpected FCS version magic: {version}"
-        )));
-    }
-
-    let file_len = bytes.len() as u64;
-    let text_start = parse_header_offset_u64(&bytes[10..18])?;
-    let text_end = parse_header_offset_u64(&bytes[18..26])?;
-    let header_data_start = parse_header_offset_u64(&bytes[26..34])?;
-    let header_data_end = parse_header_offset_u64(&bytes[34..42])?;
-
-    if text_start < 58 || text_end < text_start || text_end >= file_len {
-        return Err(AccelError::InvalidFcs(
-            "invalid TEXT segment offsets".to_string(),
-        ));
-    }
-    let text_len = (text_end - text_start)
-        .checked_add(1)
-        .ok_or_else(|| AccelError::InvalidFcs("TEXT segment length overflow".to_string()))?;
-    if text_len > MAX_FCS_TEXT_BYTES {
-        return Err(AccelError::InvalidFcs(format!(
-            "TEXT segment exceeds maximum allowed size of {MAX_FCS_TEXT_BYTES} bytes"
-        )));
-    }
-
-    let mut keywords = parse_fcs_text_keywords(&bytes[text_start as usize..=text_end as usize])?;
-
-    // Parse and merge Supplemental TEXT ($BEGINSTEXT / $ENDSTEXT) if present.
-    let stext_bounds = resolve_stext_bounds(&keywords, file_len)?;
-    if let Some((st_start, st_end)) = stext_bounds {
-        let supp = parse_fcs_text_keywords(&bytes[st_start as usize..=st_end as usize])?;
-        for (k, v) in supp {
-            keywords.insert(k, v);
-        }
-    }
-
-    let datatype = keywords
-        .get("$DATATYPE")
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_default();
-    if !matches!(datatype.as_str(), "F" | "D" | "I") {
-        return Err(AccelError::InvalidFcs(format!(
-            "Rayon fast path requires binary $DATATYPE F/D/I, got '{datatype}'"
-        )));
-    }
-
-    let mode = keywords
-        .get("$MODE")
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_else(|| "L".to_string());
-    if mode != "L" {
-        return Err(AccelError::InvalidFcs(format!(
-            "unsupported $MODE '{mode}', expected listmode 'L'"
-        )));
-    }
-
-    let par: usize = keywords
-        .get("$PAR")
-        .ok_or_else(|| AccelError::InvalidFcs("missing $PAR".to_string()))?
-        .trim()
-        .parse()
-        .map_err(|_| AccelError::InvalidFcs("invalid $PAR".to_string()))?;
-    if par == 0 || par > MAX_FCS_PAR {
-        return Err(AccelError::InvalidFcs(format!(
-            "$PAR must be in 1..={MAX_FCS_PAR}, got {par}"
-        )));
-    }
-
-    let tot: usize = keywords
-        .get("$TOT")
-        .ok_or_else(|| AccelError::InvalidFcs("missing $TOT".to_string()))?
-        .trim()
-        .parse()
-        .map_err(|_| AccelError::InvalidFcs("invalid $TOT".to_string()))?;
-
-    let little_endian = parse_fcs_byte_order(&keywords)?;
-    let (channel_layouts, stride, all_float32) =
-        validate_fcs_binary_channels(&keywords, par, &datatype)?;
-
-    let (data_start_u64, _data_end_u64, expected_bytes_u64) = resolve_fcs_data_bounds_with_stride(
-        header_data_start,
-        header_data_end,
-        text_start,
-        text_end,
-        stext_bounds,
-        &keywords,
-        tot,
-        par,
-        stride as u64,
-        file_len,
-    )?;
-
-    let data_start = usize::try_from(data_start_u64)
+    let data_start = usize::try_from(primary.data_start_abs)
         .map_err(|_| AccelError::InvalidFcs("DATA start offset overflow".to_string()))?;
-    let expected_bytes = usize::try_from(expected_bytes_u64)
+    let expected_bytes = usize::try_from(primary.expected_bytes)
         .map_err(|_| AccelError::InvalidFcs("DATA byte length overflow".to_string()))?;
     let data_end_exclusive = data_start
         .checked_add(expected_bytes)
@@ -1332,5 +1238,226 @@ mod tests {
                 assert!((stream_sum.channels[c].max - mem_sum.channels[c].max).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn r01_follows_nextdata_lmd_chain_and_selects_primary_dataset_in_bytes_and_stream() {
+        let build_dataset =
+            |version: &str, datatype: &str, bits: usize, range: &str, ch_name: &str, extra_kw: &[(&str, &str)], data: &[u8], next_data: usize| -> Vec<u8> {
+                let mut kw: BTreeMap<String, String> = BTreeMap::new();
+                kw.insert("$BEGINANALYSIS".into(), "0".into());
+                kw.insert("$ENDANALYSIS".into(), "0".into());
+                kw.insert("$BEGINSTEXT".into(), "0".into());
+                kw.insert("$ENDSTEXT".into(), "0".into());
+                kw.insert("$BYTEORD".into(), "1,2,3,4".into());
+                kw.insert("$DATATYPE".into(), datatype.into());
+                kw.insert("$MODE".into(), "L".into());
+                kw.insert("$NEXTDATA".into(), next_data.to_string());
+                kw.insert("$PAR".into(), "1".into());
+                kw.insert("$TOT".into(), "2".into());
+                kw.insert("$P1N".into(), ch_name.into());
+                kw.insert("$P1B".into(), bits.to_string());
+                kw.insert("$P1E".into(), "0,0".into());
+                kw.insert("$P1R".into(), range.into());
+                for &(k, v) in extra_kw {
+                    kw.insert(k.into(), v.into());
+                }
+                let text_start = 64usize;
+                let mut begin_data = 0usize;
+                let mut end_data = 0usize;
+                let mut text_bytes = Vec::new();
+                for _ in 0..8 {
+                    kw.insert("$BEGINDATA".into(), begin_data.to_string());
+                    kw.insert("$ENDDATA".into(), end_data.to_string());
+                    let mut s = String::from("/");
+                    for (k, v) in &kw {
+                        s.push_str(k);
+                        s.push('/');
+                        s.push_str(v);
+                        s.push('/');
+                    }
+                    text_bytes = s.into_bytes();
+                    let text_end = text_start + text_bytes.len() - 1;
+                    let nb = text_end + 1;
+                    let ne = nb + data.len() - 1;
+                    if nb == begin_data && ne == end_data {
+                        break;
+                    }
+                    begin_data = nb;
+                    end_data = ne;
+                }
+                let text_end = text_start + text_bytes.len() - 1;
+                let header = format!(
+                    "{version:<6}    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+                    text_start, text_end, begin_data, end_data, 0, 0
+                );
+                let mut buf = vec![b' '; begin_data + data.len()];
+                buf[..header.len()].copy_from_slice(header.as_bytes());
+                buf[text_start..=text_end].copy_from_slice(&text_bytes);
+                buf[begin_data..].copy_from_slice(data);
+                buf
+            };
+
+        let ds0_data: Vec<u8> = [59u16, 64u16].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ds1_data: Vec<u8> = [61056u32, 131840u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut est = build_dataset("FCS2.0", "I", 16, "1024", "FS Lin", &[("$FIL", "coulter.lmd"), ("$CYT", "FC500")], &ds0_data, 1000).len();
+        let mut ds0 = build_dataset("FCS2.0", "I", 16, "1024", "FS Lin", &[("$FIL", "coulter.lmd"), ("$CYT", "FC500")], &ds0_data, est);
+        for _ in 0..3 {
+            if ds0.len() == est {
+                break;
+            }
+            est = ds0.len();
+            ds0 = build_dataset("FCS2.0", "I", 16, "1024", "FS Lin", &[("$FIL", "coulter.lmd"), ("$CYT", "FC500")], &ds0_data, est);
+        }
+        let ds1 = build_dataset("FCS3.0", "I", 32, "1048576", "FS", &[], &ds1_data, 0);
+        let mut lmd = ds0;
+        lmd.extend_from_slice(&ds1);
+
+        let parsed = parse_fcs31_bytes(&lmd).unwrap();
+        assert_eq!(parsed.version, "FCS3.0");
+        assert_eq!(parsed.channels[0].name, "FS");
+        assert_eq!(parsed.columns[0], vec![61056.0_f32, 131840.0_f32]);
+        assert_eq!(parsed.keywords.get("$FIL").map(String::as_str), Some("coulter.lmd"));
+        assert_eq!(parsed.keywords.get("$CYT").map(String::as_str), Some("FC500"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let lmd_path = dir.path().join("coulter_test.lmd");
+        std::fs::write(&lmd_path, &lmd).unwrap();
+        let sum = summarize_fcs31_file(&lmd_path).unwrap();
+        assert_eq!(sum.version, "FCS3.0");
+        assert_eq!(sum.channels[0].name, "FS");
+        assert!((sum.channels[0].min - 61056.0).abs() < 1e-6);
+        assert!((sum.channels[0].max - 131840.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r01_handles_stext_primary_delim_novocyte_sentinel_offset_quirks_and_64bit_masks() {
+        let data = 42.5_f32.to_le_bytes();
+        let stext = b"SORTSTATS|BASE64_S_PAYLOAD|EXTRA|OK|";
+        let text_start = 64usize;
+        let base_text = |bd: usize, ed: usize, bs: usize, es: usize| -> Vec<u8> {
+            format!(
+                "|$MODE|L|$PAR|1|$TOT|1|$DATATYPE|F|$BYTEORD|1,2,3,4|$P1N|FSC|$P1B|32|$P1R|262144|$P1E|0,0|$BEGINDATA|{bd}|$ENDDATA|{ed}|$BEGINSTEXT|{bs}|$ENDSTEXT|{es}|"
+            )
+            .into_bytes()
+        };
+        let mut bd = 0usize;
+        let mut ed = 0usize;
+        let mut bs = 0usize;
+        let mut es = 0usize;
+        let mut tb = Vec::new();
+        for _ in 0..8 {
+            tb = base_text(bd, ed, bs, es);
+            let te = text_start + tb.len() - 1;
+            let nbd = te + 1;
+            let ned = nbd + data.len() - 1;
+            let nbs = ned + 1;
+            let nes = nbs + stext.len() - 1;
+            if (nbd, ned, nbs, nes) == (bd, ed, bs, es) {
+                break;
+            }
+            (bd, ed, bs, es) = (nbd, ned, nbs, nes);
+        }
+        let te = text_start + tb.len() - 1;
+        let hdr = format!("FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}", text_start, te, bd, ed, 0, 0);
+        let mut biorad = vec![b' '; es + 1];
+        biorad[..hdr.len()].copy_from_slice(hdr.as_bytes());
+        biorad[text_start..=te].copy_from_slice(&tb);
+        biorad[bd..=ed].copy_from_slice(&data);
+        biorad[bs..=es].copy_from_slice(stext);
+        let parsed_br = parse_fcs31_bytes(&biorad).unwrap();
+        assert_eq!(parsed_br.keywords.get("SORTSTATS").map(String::as_str), Some("BASE64_S_PAYLOAD"));
+        assert_eq!(parsed_br.keywords.get("EXTRA").map(String::as_str), Some("OK"));
+        assert!(!parsed_br.keywords.contains_key("ORT"));
+
+        let mut nbd = 0usize;
+        let mut ned = 0usize;
+        let mut ntb = Vec::new();
+        for _ in 0..8 {
+            ntb = base_text(nbd, ned, 58, 58);
+            let nte = text_start + ntb.len() - 1;
+            let b2 = nte + 1;
+            let e2 = b2 + data.len() - 1;
+            if (b2, e2) == (nbd, ned) {
+                break;
+            }
+            (nbd, ned) = (b2, e2);
+        }
+        let nte = text_start + ntb.len() - 1;
+        let nhdr = format!("FCS3.1    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}", text_start, nte, nbd, ned, 0, 0);
+        let mut novo = vec![b' '; ned + 1];
+        novo[..nhdr.len()].copy_from_slice(nhdr.as_bytes());
+        novo[text_start..=nte].copy_from_slice(&ntb);
+        novo[nbd..=ned].copy_from_slice(&data);
+        let parsed_novo = parse_fcs31_bytes(&novo).unwrap();
+        assert_eq!(parsed_novo.columns[0], vec![42.5_f32]);
+
+        let mut disc = novo.clone();
+        disc[34..42].copy_from_slice(format!("{:>8}", ned + 500).as_bytes());
+        assert_eq!(parse_fcs31_bytes(&disc).unwrap().columns[0], vec![42.5_f32]);
+
+        let mut matlab = novo.clone();
+        matlab[18..26].copy_from_slice(format!("{:>8}", nbd).as_bytes());
+        assert_eq!(parse_fcs31_bytes(&matlab).unwrap().columns[0], vec![42.5_f32]);
+
+        let mut cbd = 0usize;
+        let mut ced = 0usize;
+        let mut ctb = Vec::new();
+        for _ in 0..8 {
+            ctb = base_text(cbd + 46, ced + 46, 0, 0);
+            let cte = text_start + ctb.len() - 1;
+            let b2 = cte + 1;
+            let e2 = b2 + data.len() - 1;
+            if (b2, e2) == (cbd, ced) {
+                break;
+            }
+            (cbd, ced) = (b2, e2);
+        }
+        let cte = text_start + ctb.len() - 1;
+        let chdr = format!("FCS3.0    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}", text_start, cte, cbd, ced, 0, 0);
+        let mut cyan = vec![b' '; ced + 1];
+        cyan[..chdr.len()].copy_from_slice(chdr.as_bytes());
+        cyan[text_start..=cte].copy_from_slice(&ctb);
+        cyan[cbd..=ced].copy_from_slice(&data);
+        assert_eq!(parse_fcs31_bytes(&cyan).unwrap().columns[0], vec![42.5_f32]);
+
+        let mut mdata = Vec::new();
+        mdata.extend_from_slice(&((1u64 << 60) | 12345u64).to_le_bytes());
+        mdata.extend_from_slice(&1023u16.to_le_bytes());
+        mdata.extend_from_slice(&0xABCDu16.to_le_bytes());
+        let build_mask_tb = |b: usize, e: usize| -> Vec<u8> {
+            format!(
+                "/$MODE/L/$PAR/3/$TOT/1/$BYTEORD/1,2,3,4/$BEGINDATA/{b}/$ENDDATA/{e}/\
+                $P1N/M64/$P1B/64/$P1R/72057594037927936/$P1E/0,0/$P1DATATYPE/I/\
+                $P2N/LogOv/$P2B/16/$P2R/1024/$P2E/38,100/$P2DATATYPE/I/\
+                $P3N/R1/$P3B/16/$P3R/1/$P3E/0,0/$P3DATATYPE/I/"
+            )
+            .into_bytes()
+        };
+        let mut mbd = 0usize;
+        let mut med = 0usize;
+        let mut mtb = Vec::new();
+        for _ in 0..8 {
+            mtb = build_mask_tb(mbd, med);
+            let mte = text_start + mtb.len() - 1;
+            let b2 = mte + 1;
+            let e2 = b2 + mdata.len() - 1;
+            if (b2, e2) == (mbd, med) {
+                break;
+            }
+            (mbd, med) = (b2, e2);
+        }
+        let mte = text_start + mtb.len() - 1;
+        let mhdr = format!("FCS3.2    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}", text_start, mte, mbd, med, 0, 0);
+        let mut mask_fcs = vec![b' '; med + 1];
+        mask_fcs[..mhdr.len()].copy_from_slice(mhdr.as_bytes());
+        mask_fcs[text_start..=mte].copy_from_slice(&mtb);
+        mask_fcs[mbd..=med].copy_from_slice(&mdata);
+        let pm = parse_fcs31_bytes(&mask_fcs).unwrap();
+        assert_eq!(pm.columns[0], vec![12345.0_f32]);
+        assert!(pm.columns[1][0].is_finite());
+        assert_eq!(pm.columns[1], vec![3.4e38_f32]);
+        assert_eq!(pm.columns[2], vec![0.0_f32]);
     }
 }

@@ -218,11 +218,12 @@ describe('Codecs & Export Adversarial Regression Suite', () => {
       const encoded = writeFcs(ds);
       const reparsed = parseFcs(encoded);
 
-      // No 10x corruption from stale $P1G=10!
+      // No 10x corruption from stale $P1G=10; $PnG is stripped on $DATATYPE=F per FCS 3.2!
       expect(reparsed.columns[0][0]).toBeCloseTo(1000, 3);
       expect(reparsed.columns[0][2]).toBeCloseTo(25000, 3);
       expect(reparsed.columns[1][1]).toBeCloseTo(8000, 3);
-      expect(reparsed.keywords.$P1G).toBe('1');
+      expect(reparsed.keywords.$P1G).toBeUndefined();
+      expect(reparsed.channels[0].gain).toBe(1);
       expect(reparsed.keywords.$P1E).toBe('0,0');
       expect(reparsed.keywords.$P1V).toBeUndefined();
       expect(reparsed.keywords.$P1D).toBeUndefined();
@@ -1014,10 +1015,10 @@ describe('Codecs & Export Adversarial Regression Suite', () => {
       const linHdr = new TextDecoder().decode(int64Bytes.subarray(0, 58));
       const dStart64 = Number.parseInt(linHdr.slice(26, 34).trim(), 10);
       const dv64 = new DataView(int64Bytes.buffer, int64Bytes.byteOffset + dStart64);
-      // Row 0: -500 -> 0n; Row 1: NaN -> 0n; Row 2: 1e25 -> 0xffffffffffffffffn
+      // Row 0: -500 -> 0n; Row 1: NaN -> 0n; Row 2: 1e25 clamped to ceil(log2(4294967297))-bit mask (2^33 - 1)
       expect(dv64.getBigUint64(0, true)).toBe(0n);
       expect(dv64.getBigUint64(16, true)).toBe(0n);
-      expect(dv64.getBigUint64(32, true)).toBe(0xffffffffffffffffn);
+      expect(dv64.getBigUint64(32, true)).toBe(0x1ffffffffn);
       // LOG64 ($P2R=1000, $P2E=4,1): row 2 (1e9) & row 3 (Infinity -> 0n)
       expect(dv64.getBigUint64(40, true)).toBe(999n);
       expect(dv64.getBigUint64(56, true)).toBe(0n);
