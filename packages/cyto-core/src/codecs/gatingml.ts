@@ -1,4 +1,4 @@
-import { invertMatrix } from '../compensation.js';
+import { buildSpectralUnmixingModel, invertMatrix } from '../compensation.js';
 import { forwardTransformValue, inverseTransformValue } from '../transforms.js';
 import type {
   BooleanGateNode,
@@ -11,6 +11,7 @@ import type {
   QuadrantRegion,
   RangeGateNode,
   RectangleGateNode,
+  SpectralUnmixingModel,
   SpilloverMatrixData,
   TransformSpec,
 } from '../types.js';
@@ -37,7 +38,8 @@ export interface GatingMlRatioTransform {
 export interface GatingMlSpilloverEntry {
   id: string;
   name: string;
-  spillover: SpilloverMatrixData;
+  spillover?: SpilloverMatrixData;
+  spectralModel?: SpectralUnmixingModel;
   fluorochromeToDetector?: Record<string, string>;
 }
 
@@ -63,6 +65,7 @@ export interface GatingMlDocument {
   gates: GateNode[];
   transforms: Record<string, TransformSpec>;
   spilloverMatrices?: GatingMlSpilloverEntry[];
+  unmixingModels?: SpectralUnmixingModel[];
   ratioTransforms?: Record<string, GatingMlRatioTransform>;
   warnings?: string[];
   droppedGateIds?: string[];
@@ -89,7 +92,84 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
     const name = getAttr(node, 'name') ?? id;
     const rows = findChildren(node, 'spillover');
     if (rows.length === 0) return undefined;
-    const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
+
+    const paramInfixMap = new Map<string, string>();
+    const paramsNode = findChild(node, 'parameters');
+    if (paramsNode) {
+      for (const pNode of findChildren(paramsNode, 'parameter')) {
+        const pName = (getAttr(pNode, 'name') ?? '').trim();
+        const infix = (getAttr(pNode, 'userProvidedCompInfix') ?? '').trim();
+        if (pName && infix) paramInfixMap.set(pName, infix);
+      }
+    }
+
+    const rowParams = rows.map((r) => (getAttr(r, 'parameter') ?? '').trim());
+    const detectors: string[] = [];
+    const detectorIndex = new Map<string, number>();
+    for (const rowNode of rows) {
+      for (const coeff of findChildren(rowNode, 'coefficient')) {
+        const param = (getAttr(coeff, 'parameter') ?? '').trim();
+        if (param && !detectorIndex.has(param)) {
+          detectorIndex.set(param, detectors.length);
+          detectors.push(param);
+        }
+      }
+    }
+
+    const rowSet = new Set(rowParams);
+    const sameSquareChannelSet =
+      detectors.length === rowParams.length &&
+      rowParams.length > 0 &&
+      detectors.every((d) => rowSet.has(d));
+    const spectralAttr = (getAttr(node, 'spectral') ?? '').trim().toLowerCase();
+    const isSpectralFlag = spectralAttr === '1' || spectralAttr === 'true';
+    const isRectangular =
+      detectors.length > rowParams.length ||
+      (!sameSquareChannelSet && detectors.length >= rowParams.length && detectors.length > 0);
+
+    if (isRectangular || (isSpectralFlag && detectors.length >= rowParams.length && detectors.length > 0)) {
+      const seenLabels = new Map<string, number>();
+      const endmembers = rows.map((r, idx) => {
+        const rowParam = rowParams[idx];
+        const rawLabel =
+          (getAttr(r, 'userProvidedCompInfix') ?? paramInfixMap.get(rowParam) ?? '').trim() ||
+          rowParam ||
+          `Endmember_${idx + 1}`;
+        const count = seenLabels.get(rawLabel) ?? 0;
+        seenLabels.set(rawLabel, count + 1);
+        return count === 0 ? rawLabel : `${rawLabel}_${count + 1}`;
+      });
+      const D = detectors.length;
+      const F = endmembers.length;
+      const signatures: number[][] = Array.from({ length: D }, () => new Array<number>(F).fill(0));
+      rows.forEach((rowNode, fIdx) => {
+        for (const coeff of findChildren(rowNode, 'coefficient')) {
+          const param = (getAttr(coeff, 'parameter') ?? '').trim();
+          const val = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
+          const dIdx = detectorIndex.get(param);
+          if (dIdx !== undefined && Number.isFinite(val)) {
+            signatures[dIdx][fIdx] = val;
+          }
+        }
+      });
+      const algo = (getAttr(node, 'weightOptAlgorithmType') ?? '').trim().toUpperCase();
+      const method: 'ols' | 'wls' | 'nnls' = algo.includes('WLS')
+        ? 'wls'
+        : algo.includes('NNLS')
+          ? 'nnls'
+          : 'ols';
+      const spectralModel = buildSpectralUnmixingModel({
+        id,
+        name,
+        detectors,
+        endmembers,
+        signatures,
+        method,
+      });
+      return { id, name, spectralModel };
+    }
+
+    const channels = rowParams;
     const colIndex = new Map(channels.map((c, i) => [c, i]));
     const n = channels.length;
     const matrix: number[][] = Array.from({ length: n }, (_, r) =>
@@ -97,7 +177,7 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
     );
     rows.forEach((rowNode, rIdx) => {
       for (const coeff of findChildren(rowNode, 'coefficient')) {
-        const param = getAttr(coeff, 'parameter') ?? '';
+        const param = (getAttr(coeff, 'parameter') ?? '').trim();
         const val = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
         const cIdx = colIndex.get(param);
         if (cIdx !== undefined && Number.isFinite(val)) {
@@ -144,8 +224,68 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
       }
       if (vals.length > 0) matrix.push(vals);
     }
-    const n = matrix.length;
-    if (n === 0) return undefined;
+    const nRows = matrix.length;
+    if (nRows === 0) return undefined;
+    const nCols = matrix[0].length;
+    const uniformCols = matrix.every((r) => r.length === nCols);
+
+    // Rectangular N x M (or M x N) spectral unmixing matrix -> emit SpectralUnmixingModel
+    const isRectangular =
+      (detectors.length > 0 && fluorochromes.length > 0 && detectors.length !== fluorochromes.length) ||
+      (uniformCols && nCols !== nRows);
+    if (isRectangular && uniformCols) {
+      let detNames: string[];
+      let endNames: string[];
+      let signatures: number[][];
+
+      if (nRows === fluorochromes.length && nCols === detectors.length && detectors.length >= fluorochromes.length) {
+        // Standard Gating-ML 2.0 layout: N fluorochrome rows x M detector columns -> transpose to [M][N]
+        detNames = detectors;
+        endNames = fluorochromes;
+        signatures = Array.from({ length: nCols }, (_, d) =>
+          Array.from({ length: nRows }, (_, f) => matrix[f][d]),
+        );
+      } else if (nRows === detectors.length && nCols === fluorochromes.length && detectors.length >= fluorochromes.length) {
+        // Transposed layout: M detector rows x N fluorochrome columns -> already [M][N]
+        detNames = detectors;
+        endNames = fluorochromes;
+        signatures = matrix.map((r) => [...r]);
+      } else if (nCols > nRows) {
+        detNames =
+          detectors.length === nCols
+            ? detectors
+            : Array.from({ length: nCols }, (_, i) => `Det_${i + 1}`);
+        endNames =
+          fluorochromes.length === nRows
+            ? fluorochromes
+            : Array.from({ length: nRows }, (_, i) => `Fluor_${i + 1}`);
+        signatures = Array.from({ length: nCols }, (_, d) =>
+          Array.from({ length: nRows }, (_, f) => matrix[f][d]),
+        );
+      } else {
+        detNames =
+          detectors.length === nRows
+            ? detectors
+            : Array.from({ length: nRows }, (_, i) => `Det_${i + 1}`);
+        endNames =
+          fluorochromes.length === nCols
+            ? fluorochromes
+            : Array.from({ length: nCols }, (_, i) => `Fluor_${i + 1}`);
+        signatures = matrix.map((r) => [...r]);
+      }
+
+      const spectralModel = buildSpectralUnmixingModel({
+        id,
+        name,
+        detectors: detNames,
+        endmembers: endNames,
+        signatures,
+        method: 'ols',
+      });
+      return { id, name, spectralModel };
+    }
+
+    const n = nRows;
     const isInvertedAlready =
       (getAttr(node, 'matrix-inverted-already') ?? '').trim().toLowerCase() === 'true';
     let spilloverMatrix = matrix;
@@ -466,11 +606,14 @@ function serializeSpectrumMatrixElement(
   const id = entry.id?.trim();
   if (!id) return null;
   const isGmlEntry = !Array.isArray(entry.spillover);
+  if (isGmlEntry && !(entry as GatingMlSpilloverEntry).spillover) {
+    return null;
+  }
   const detectors: string[] = isGmlEntry
-    ? (entry as GatingMlSpilloverEntry).spillover.channels
+    ? (entry as GatingMlSpilloverEntry).spillover!.channels
     : (entry as CompensationMatrix).channels;
   const matrix: number[][] = isGmlEntry
-    ? (entry as GatingMlSpilloverEntry).spillover.matrix
+    ? (entry as GatingMlSpilloverEntry).spillover!.matrix
     : (entry as CompensationMatrix).spillover;
   if (!Array.isArray(detectors) || detectors.length < 2 || !Array.isArray(matrix) || matrix.length === 0) {
     return null;
@@ -2555,6 +2698,7 @@ export function parseGatingMl(xml: string, options: ParseGatingMlOptions = {}): 
   const transforms: Record<string, TransformSpec> = Object.create(null);
   const ratioTransforms: Record<string, GatingMlRatioTransform> = Object.create(null);
   const spilloverMatrices: GatingMlSpilloverEntry[] = [];
+  const unmixingModels: SpectralUnmixingModel[] = [];
   const spectrumAliasMap = new Map<string, Record<string, string>>();
 
   // ISAC Gating-ML 2.0 standard: <transforms:transformation> as direct children of <gating:Gating-ML>
@@ -2577,7 +2721,12 @@ export function parseGatingMl(xml: string, options: ParseGatingMlOptions = {}): 
   for (const smNode of matrixNodes) {
     const parsed = parseSpectrumMatrixNode(smNode);
     if (parsed) {
-      spilloverMatrices.push(parsed);
+      if (parsed.spectralModel) {
+        unmixingModels.push(parsed.spectralModel);
+      }
+      if (parsed.spillover) {
+        spilloverMatrices.push(parsed);
+      }
       if (parsed.fluorochromeToDetector) {
         spectrumAliasMap.set(parsed.id, parsed.fluorochromeToDetector);
       }
@@ -2651,6 +2800,7 @@ export function parseGatingMl(xml: string, options: ParseGatingMlOptions = {}): 
     gates: pruned,
     transforms,
     ...(spilloverMatrices.length > 0 ? { spilloverMatrices } : {}),
+    ...(unmixingModels.length > 0 ? { unmixingModels } : {}),
     ...(Object.keys(ratioTransforms).length > 0 ? { ratioTransforms } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(droppedGateIds.length > 0 ? { droppedGateIds } : {}),

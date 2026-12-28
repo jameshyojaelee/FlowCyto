@@ -1,10 +1,12 @@
 import type { CytometryModality } from '@flowcyto/cyto-data';
+import { buildSpectralUnmixingModel } from '../compensation.js';
 import type {
   ChannelMeta,
   FcsByteOrder,
   FcsDataset,
   FcsDataType,
   FcsVersion,
+  SpectralUnmixingModel,
   SpilloverMatrixData,
 } from '../types.js';
 
@@ -323,6 +325,170 @@ function parseStrictUnsignedInt(raw: string | undefined, label: string): number 
   return v;
 }
 
+function resolveSpilloverChannelTokens(
+  tokens: readonly string[],
+  datasetChannels?: readonly ChannelMeta[],
+): string[] {
+  if (!datasetChannels || datasetChannels.length === 0) return [...tokens];
+  const exactNames = new Set(datasetChannels.map((c) => c.name));
+  return tokens.map((tok) => {
+    if (exactNames.has(tok)) return tok;
+    if (/^\d+$/.test(tok)) {
+      const idx = Number.parseInt(tok, 10);
+      if (idx >= 1 && idx <= datasetChannels.length) {
+        return datasetChannels[idx - 1].name;
+      }
+    }
+    return tok;
+  });
+}
+
+/**
+ * Parse a rectangular spectral unmixing matrix encoded in an FCS `$SPILLOVER` / `$UNMIXING` keyword:
+ * - Variant 1: `<nEndmembers>,<e1..eN>,<nDetectors>,<d1..dM>,<N*M row-major values>`
+ * - Variant 2: `<nRows>,<nCols>,<r1..rR>,<c1..cC>,<R*C row-major values>` (with `nRows !== nCols`)
+ * Returns `undefined` if the keyword is a standard square `N x N` spillover keyword or unrecognized.
+ */
+export function parseSpectralSpilloverKeyword(
+  raw: string,
+  sourceKeyword = '$SPILLOVER',
+  datasetChannels?: readonly ChannelMeta[],
+): SpectralUnmixingModel | undefined {
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length < 5) return undefined;
+  if (!STRICT_UNSIGNED_INT_RE.test(parts[0])) return undefined;
+  const n1 = Number(parts[0]);
+  if (!Number.isSafeInteger(n1) || n1 <= 0) return undefined;
+
+  // Standard square N x N -> leave to parseSpilloverKeyword
+  if (parts.length === 1 + n1 + n1 * n1) return undefined;
+
+  const parseNumericBlock = (
+    startIdx: number,
+    rows: number,
+    cols: number,
+  ): number[][] | null => {
+    if (startIdx + rows * cols !== parts.length) return null;
+    const mat: number[][] = [];
+    let idx = startIdx;
+    for (let r = 0; r < rows; r++) {
+      const row: number[] = [];
+      for (let c = 0; c < cols; c++) {
+        const cellStr = parts[idx++];
+        if (!STRICT_FINITE_FLOAT_RE.test(cellStr)) return null;
+        const v = Number(cellStr);
+        if (!Number.isFinite(v)) return null;
+        row.push(v);
+      }
+      mat.push(row);
+    }
+    return mat;
+  };
+
+  // Variant 1: <nF>,<f1..nF>,<nD>,<d1..nD>,<nF*nD values>
+  if (1 + n1 < parts.length && STRICT_UNSIGNED_INT_RE.test(parts[1 + n1])) {
+    const n2 = Number(parts[1 + n1]);
+    if (Number.isSafeInteger(n2) && n2 > 0 && n2 !== n1 && parts.length === 2 + n1 + n2 + n1 * n2) {
+      const mat = parseNumericBlock(2 + n1 + n2, n1, n2);
+      if (mat) {
+        const names1 = resolveSpilloverChannelTokens(parts.slice(1, 1 + n1), datasetChannels);
+        const names2 = resolveSpilloverChannelTokens(
+          parts.slice(2 + n1, 2 + n1 + n2),
+          datasetChannels,
+        );
+        const detectors = n2 >= n1 ? names2 : names1;
+        const endmembers = n2 >= n1 ? names1 : names2;
+        const signatures =
+          n2 >= n1
+            ? Array.from({ length: n2 }, (_, d) => Array.from({ length: n1 }, (_, f) => mat[f][d]))
+            : mat;
+        return buildSpectralUnmixingModel({
+          id: `fcs_${sourceKeyword.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'spectral'}`,
+          name: `Embedded ${sourceKeyword} (${endmembers.length}x${detectors.length})`,
+          detectors,
+          endmembers,
+          signatures,
+          method: 'ols',
+        });
+      }
+    }
+  }
+
+  // Variant 2: <nRows>,<nCols>,<r1..nR>,<c1..nC>,<nR*nC values>
+  if (STRICT_UNSIGNED_INT_RE.test(parts[1])) {
+    const n2 = Number(parts[1]);
+    if (Number.isSafeInteger(n2) && n2 > 0 && n2 !== n1 && parts.length === 2 + n1 + n2 + n1 * n2) {
+      const mat = parseNumericBlock(2 + n1 + n2, n1, n2);
+      if (mat) {
+        const rowNames = resolveSpilloverChannelTokens(parts.slice(2, 2 + n1), datasetChannels);
+        const colNames = resolveSpilloverChannelTokens(
+          parts.slice(2 + n1, 2 + n1 + n2),
+          datasetChannels,
+        );
+        const detectors = n2 >= n1 ? colNames : rowNames;
+        const endmembers = n2 >= n1 ? rowNames : colNames;
+        const signatures =
+          n2 >= n1
+            ? Array.from({ length: n2 }, (_, d) => Array.from({ length: n1 }, (_, f) => mat[f][d]))
+            : mat;
+        return buildSpectralUnmixingModel({
+          id: `fcs_${sourceKeyword.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'spectral'}`,
+          name: `Embedded ${sourceKeyword} (${endmembers.length}x${detectors.length})`,
+          detectors,
+          endmembers,
+          signatures,
+          method: 'ols',
+        });
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function extractBdSpectralModel(
+  spillover: SpilloverMatrixData,
+  getKw: (name: string) => string | undefined,
+): SpectralUnmixingModel | undefined {
+  const idxRaw = getKw('BDSPECTRAL IDX')?.trim();
+  const namesRaw = (getKw('BDSPECTRAL UNMIXED') ?? getKw('BDSPECTRAL PROBES'))?.trim();
+  if (!idxRaw || !namesRaw) return undefined;
+
+  const rowIndices = idxRaw
+    .split(',')
+    .map((s) => Number.parseInt(s.trim(), 10))
+    .filter((v) => Number.isSafeInteger(v) && v >= 0 && v < spillover.matrix.length);
+  const endmembers = namesRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const M = spillover.channels.length;
+  const N = rowIndices.length;
+  if (N === 0 || N >= M || endmembers.length !== N) return undefined;
+
+  const signatures: number[][] = Array.from({ length: M }, (_, d) =>
+    Array.from({ length: N }, (_, f) => spillover.matrix[rowIndices[f]][d] ?? 0),
+  );
+  const methodRaw = (getKw('BDSPECTRAL UNMIXING METHOD') ?? '').toUpperCase();
+  const method: 'ols' | 'wls' | 'nnls' = methodRaw.includes('WLS')
+    ? 'wls'
+    : methodRaw.includes('NNLS')
+      ? 'nnls'
+      : 'ols';
+
+  return buildSpectralUnmixingModel({
+    id: 'bd_spectral_embedded',
+    name: `BD Spectral (${N}x${M})`,
+    detectors: spillover.channels,
+    endmembers,
+    signatures,
+    method,
+  });
+}
+
 export function parseSpilloverKeyword(
   raw: string,
   sourceKeyword: SpilloverMatrixData['sourceKeyword'] = '$SPILLOVER',
@@ -338,26 +504,20 @@ export function parseSpilloverKeyword(
   }
   const n = Number(parts[0]);
   if (!Number.isSafeInteger(n) || n <= 0) return undefined;
-  if (parts.length < 1 + n + n * n) {
+  const expectedSquareLen = 1 + n + n * n;
+  if (parts.length !== expectedSquareLen) {
+    const rectangular = parseSpectralSpilloverKeyword(raw, sourceKeyword, datasetChannels);
+    if (rectangular) {
+      throw new Error(
+        `Rectangular ${rectangular.endmembers.length}x${rectangular.detectors.length} spectral matrix in ${sourceKeyword} cannot be parsed as a square ${n}x${n} spillover matrix; use parseSpectralSpilloverKeyword() instead.`,
+      );
+    }
     throw new Error(
-      `Corrupt ${sourceKeyword} keyword: expected ${1 + n + n * n} comma-separated tokens for ${n}x${n} matrix, got ${parts.length}`,
+      `Corrupt ${sourceKeyword} keyword: expected exactly ${expectedSquareLen} comma-separated tokens for ${n}x${n} matrix, got ${parts.length}`,
     );
   }
 
-  let channels = parts.slice(1, 1 + n);
-  if (datasetChannels && datasetChannels.length > 0) {
-    const exactNames = new Set(datasetChannels.map((c) => c.name));
-    channels = channels.map((tok) => {
-      if (exactNames.has(tok)) return tok;
-      if (/^\d+$/.test(tok)) {
-        const idx = Number.parseInt(tok, 10);
-        if (idx >= 1 && idx <= datasetChannels.length) {
-          return datasetChannels[idx - 1].name;
-        }
-      }
-      return tok;
-    });
-  }
+  const channels = resolveSpilloverChannelTokens(parts.slice(1, 1 + n), datasetChannels);
 
   const matrix: number[][] = [];
   let idx = 1 + n;
@@ -1326,17 +1486,40 @@ function parseSingleFcsDataset(
     }
   }
 
-  // Parse spillover matrix if present ($SPILLOVER, $SPILL, or SPILL), resolving 1-based numeric channel indices
+  // Parse spillover or rectangular spectral matrix if present ($SPILLOVER, $SPILL, SPILL, $UNMIXING),
+  // resolving 1-based numeric channel indices and BD FACSDiscover S8 BDSPECTRAL metadata
   let spillover: SpilloverMatrixData | undefined;
+  let spectralModel: SpectralUnmixingModel | undefined;
   const kwSpillover = getKw('$SPILLOVER');
   const kwSpillDollar = getKw('$SPILL');
   const kwSpillPlain = getKw('SPILL');
+  const kwUnmixing = getKw('$UNMIXING');
+
+  const parseSpillOrSpectral = (
+    raw: string,
+    kwName: SpilloverMatrixData['sourceKeyword'],
+  ): void => {
+    const rect = parseSpectralSpilloverKeyword(raw, kwName, channels);
+    if (rect) {
+      spectralModel = rect;
+      return;
+    }
+    spillover = parseSpilloverKeyword(raw, kwName, channels);
+  };
+
   if (kwSpillover) {
-    spillover = parseSpilloverKeyword(kwSpillover, '$SPILLOVER', channels);
+    parseSpillOrSpectral(kwSpillover, '$SPILLOVER');
   } else if (kwSpillDollar) {
-    spillover = parseSpilloverKeyword(kwSpillDollar, '$SPILL', channels);
+    parseSpillOrSpectral(kwSpillDollar, '$SPILL');
   } else if (kwSpillPlain) {
-    spillover = parseSpilloverKeyword(kwSpillPlain, 'SPILL', channels);
+    parseSpillOrSpectral(kwSpillPlain, 'SPILL');
+  }
+
+  if (!spectralModel && kwUnmixing) {
+    spectralModel = parseSpectralSpilloverKeyword(kwUnmixing, '$UNMIXING', channels);
+  }
+  if (!spectralModel && spillover) {
+    spectralModel = extractBdSpectralModel(spillover, getKw);
   }
 
   const timestepRaw = getKw('$TIMESTEP');
@@ -1386,6 +1569,7 @@ function parseSingleFcsDataset(
     eventCount: tot,
     modality,
     spillover,
+    ...(spectralModel ? { spectralModel } : {}),
     byteOrder,
     dataType,
     delimiter,
@@ -1728,7 +1912,16 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   } else {
     for (const alias of ['$SPILLOVER', '$SPILL', 'SPILL'] as const) {
       const existing = getKw(alias);
-      if (existing !== undefined && parseSpilloverKeyword(existing, alias) !== undefined) {
+      if (existing === undefined) continue;
+      let shouldDelete = false;
+      try {
+        shouldDelete =
+          parseSpectralSpilloverKeyword(existing, alias) !== undefined ||
+          parseSpilloverKeyword(existing, alias) !== undefined;
+      } catch {
+        shouldDelete = false;
+      }
+      if (shouldDelete) {
         deleteKw(alias);
       }
     }

@@ -1,7 +1,9 @@
+import { buildSpectralUnmixingModel } from '../compensation.js';
 import { forwardTransformValue } from '../transforms.js';
 import type {
   BooleanGateNode,
   GateNode,
+  SpectralUnmixingModel,
   SpilloverMatrixData,
   TransformSpec,
   WorkspaceGroup,
@@ -32,9 +34,12 @@ export interface WspSampleEntry {
   name: string;
   uri: string;
   groupId?: string;
+  eventCount?: number;
   spilloverMatrixId?: string;
+  unmixingModelId?: string;
   gates: GateNode[];
   spillover?: SpilloverMatrixData;
+  unmixingModel?: SpectralUnmixingModel;
   transforms: Record<string, TransformSpec>;
 }
 
@@ -45,8 +50,10 @@ export interface WspWorkspaceData {
   groups?: WorkspaceGroup[];
   /** Convenience flattened gates from primary populated sample */
   gates: GateNode[];
-  /** Convenience spillover matrices discovered in workspace */
+  /** Convenience square spillover matrices discovered in workspace */
   spilloverMatrices: Array<{ id: string; name: string; spillover: SpilloverMatrixData }>;
+  /** Rectangular spectral unmixing models discovered in workspace (e.g. 7 x 78 S8 matrices) */
+  unmixingModels?: SpectralUnmixingModel[];
   transforms: Record<string, TransformSpec>;
   /** Non-fatal migration/parsing advisories */
   warnings?: string[];
@@ -272,17 +279,112 @@ export function parseFlowJoV9CompensationMatrixNode(node: XmlNode): {
   };
 }
 
-function parseSpilloverMatrixNode(node: XmlNode): {
-  id: string;
-  name: string;
-  spillover: SpilloverMatrixData;
-} | undefined {
+type ParsedWspMatrixNode =
+  | {
+      kind: 'spillover';
+      id: string;
+      name: string;
+      spillover: SpilloverMatrixData;
+    }
+  | {
+      kind: 'spectral';
+      id: string;
+      name: string;
+      spectralModel: SpectralUnmixingModel;
+    };
+
+function parseSpectralMethodAttr(raw?: string): 'ols' | 'wls' | 'nnls' {
+  const upper = (raw ?? '').trim().toUpperCase();
+  if (upper === 'WLS' || upper.includes('WLS')) return 'wls';
+  if (upper === 'NNLS' || upper.includes('NNLS')) return 'nnls';
+  return 'ols';
+}
+
+function parseSpilloverMatrixNode(node: XmlNode): ParsedWspMatrixNode | undefined {
   const id = getAttr(node, 'id') ?? 'wsp_comp';
   const name = getAttr(node, 'name') ?? id;
   const rows = findChildren(node, 'spillover');
   if (rows.length === 0) return undefined;
 
-  const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
+  // Map optional <data-type:parameters>/<data-type:parameter name="..." userProvidedCompInfix="..."/>
+  const paramInfixMap = new Map<string, string>();
+  const paramsNode = findChild(node, 'parameters');
+  if (paramsNode) {
+    for (const pNode of findChildren(paramsNode, 'parameter')) {
+      const pName = (getAttr(pNode, 'name') ?? '').trim();
+      const infix = (getAttr(pNode, 'userProvidedCompInfix') ?? '').trim();
+      if (pName && infix) paramInfixMap.set(pName, infix);
+    }
+  }
+
+  const rowParams = rows.map((r) => (getAttr(r, 'parameter') ?? '').trim());
+  const detectors: string[] = [];
+  const detectorIndex = new Map<string, number>();
+
+  for (const rowNode of rows) {
+    for (const coeff of findChildren(rowNode, 'coefficient')) {
+      const param = (getAttr(coeff, 'parameter') ?? '').trim();
+      if (param && !detectorIndex.has(param)) {
+        detectorIndex.set(param, detectors.length);
+        detectors.push(param);
+      }
+    }
+  }
+
+  const rowSet = new Set(rowParams);
+  const sameSquareChannelSet =
+    detectors.length === rowParams.length &&
+    rowParams.length > 0 &&
+    detectors.every((d) => rowSet.has(d));
+
+  const spectralAttr = (getAttr(node, 'spectral') ?? '').trim().toLowerCase();
+  const isSpectralFlag = spectralAttr === '1' || spectralAttr === 'true';
+  const isRectangular =
+    detectors.length > rowParams.length ||
+    (!sameSquareChannelSet && detectors.length >= rowParams.length && detectors.length > 0);
+
+  if (isRectangular || (isSpectralFlag && detectors.length >= rowParams.length && detectors.length > 0)) {
+    // Prefer userProvidedCompInfix (e.g. BD FACSDiscover S8 marker/Autofluorescence labels) when present
+    const rawLabels = rows.map((r, idx) => {
+      const rowParam = rowParams[idx];
+      const infix = (getAttr(r, 'userProvidedCompInfix') ?? paramInfixMap.get(rowParam) ?? '').trim();
+      return infix || rowParam || `Endmember_${idx + 1}`;
+    });
+    // Disambiguate any duplicate endmember labels cleanly
+    const seenLabels = new Map<string, number>();
+    const endmembers = rawLabels.map((lbl) => {
+      const count = seenLabels.get(lbl) ?? 0;
+      seenLabels.set(lbl, count + 1);
+      return count === 0 ? lbl : `${lbl}_${count + 1}`;
+    });
+
+    const D = detectors.length;
+    const F = endmembers.length;
+    const signatures: number[][] = Array.from({ length: D }, () => new Array<number>(F).fill(0));
+    rows.forEach((rowNode, fIdx) => {
+      for (const coeff of findChildren(rowNode, 'coefficient')) {
+        const param = (getAttr(coeff, 'parameter') ?? '').trim();
+        const val = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
+        const dIdx = detectorIndex.get(param);
+        if (dIdx !== undefined && Number.isFinite(val)) {
+          signatures[dIdx][fIdx] = val;
+        }
+      }
+    });
+
+    const method = parseSpectralMethodAttr(getAttr(node, 'weightOptAlgorithmType'));
+    const spectralModel = buildSpectralUnmixingModel({
+      id,
+      name,
+      detectors,
+      endmembers,
+      signatures,
+      method,
+    });
+    return { kind: 'spectral', id, name, spectralModel };
+  }
+
+  const channels = rowParams;
   const colIndex = new Map(channels.map((c, i) => [c, i]));
   const n = channels.length;
   const matrix: number[][] = Array.from({ length: n }, (_, r) =>
@@ -291,7 +393,7 @@ function parseSpilloverMatrixNode(node: XmlNode): {
 
   rows.forEach((rowNode, rIdx) => {
     for (const coeff of findChildren(rowNode, 'coefficient')) {
-      const param = getAttr(coeff, 'parameter') ?? '';
+      const param = (getAttr(coeff, 'parameter') ?? '').trim();
       const val = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
       const cIdx = colIndex.get(param);
       if (cIdx !== undefined && Number.isFinite(val)) {
@@ -301,6 +403,7 @@ function parseSpilloverMatrixNode(node: XmlNode): {
   });
 
   return {
+    kind: 'spillover',
     id,
     name,
     spillover: { channels, matrix, sourceKeyword: 'imported' },
@@ -1479,8 +1582,11 @@ export function parseWsp(xml: string): WspWorkspaceData {
   const version = getAttr(root, 'version') ?? '20.0';
   const samples: WspSampleEntry[] = [];
   const spilloverMatrices: Array<{ id: string; name: string; spillover: SpilloverMatrixData }> = [];
+  const unmixingModels: SpectralUnmixingModel[] = [];
   const matrixSigToId = new Map<string, string>();
   const usedMatrixIds = new Set<string>();
+  const unmixSigToId = new Map<string, string>();
+  const usedUnmixIds = new Set<string>();
   const warnings: string[] = [];
 
   const registerSpilloverMatrix = (
@@ -1515,12 +1621,52 @@ export function parseWsp(xml: string): WspWorkspaceData {
     return finalId;
   };
 
-  // Capture top-level workspace spillover matrices (FlowJo v10 <Matrices> & FlowJo v9 <CompensationMatrices>)
+  const registerUnmixingModel = (
+    model: SpectralUnmixingModel,
+    disambigSuffix?: string,
+  ): string => {
+    const sig = JSON.stringify({
+      detectors: model.detectors,
+      endmembers: model.endmembers,
+      signatures: model.signatures,
+      method: model.method,
+    });
+    const existingSameContent = unmixSigToId.get(sig);
+    if (existingSameContent) {
+      return existingSameContent;
+    }
+    let finalId = model.id || 'wsp_spectral';
+    if (usedUnmixIds.has(finalId)) {
+      const candidate = disambigSuffix
+        ? `${finalId}_${disambigSuffix}`
+        : `${finalId}_${usedUnmixIds.size + 1}`;
+      let unique = candidate;
+      let idx = 2;
+      while (usedUnmixIds.has(unique)) {
+        unique = `${candidate}_${idx++}`;
+      }
+      finalId = unique;
+    }
+    usedUnmixIds.add(finalId);
+    unmixSigToId.set(sig, finalId);
+    unmixingModels.push({
+      ...model,
+      id: finalId,
+    });
+    return finalId;
+  };
+
+  // Capture top-level workspace spillover & spectral matrices (FlowJo v10 <Matrices> & FlowJo v9 <CompensationMatrices>)
   const matricesNode = findChild(root, 'Matrices');
   if (matricesNode) {
     for (const matNode of findDescendants(matricesNode, 'spilloverMatrix')) {
       const parsed = parseSpilloverMatrixNode(matNode);
-      if (parsed) registerSpilloverMatrix(parsed);
+      if (!parsed) continue;
+      if (parsed.kind === 'spectral') {
+        registerUnmixingModel(parsed.spectralModel);
+      } else {
+        registerSpilloverMatrix(parsed);
+      }
     }
   }
   const v9RootCompEntries: Array<{
@@ -1617,6 +1763,8 @@ export function parseWsp(xml: string): WspWorkspaceData {
       (dataSet && getAttr(dataSet, 'uri')?.split('/').pop()) ??
       `Sample_${i + 1}`;
     const uri = (dataSet && getAttr(dataSet, 'uri')) ?? name;
+    const rawSampleCount = sampleNode ? Number.parseInt(getAttr(sampleNode, 'count') ?? '', 10) : NaN;
+    const eventCount = Number.isSafeInteger(rawSampleCount) && rawSampleCount >= 0 ? rawSampleCount : undefined;
 
     // Extract FlowJo sample keywords ($TIMESTEP, FJ_CompMatrixName) first so FlowJo v9
     // compensation matrices & calibration tables resolve before parsing sample gates.
@@ -1639,13 +1787,23 @@ export function parseWsp(xml: string): WspWorkspaceData {
 
     const spillNode = findChild(sNode, 'spilloverMatrix');
     const v9SpillNode = !spillNode ? findChild(sNode, 'CompensationMatrix') : undefined;
-    let parsedSpill = spillNode
+    const parsedMatrix = spillNode
       ? parseSpilloverMatrixNode(spillNode)
       : v9SpillNode
-        ? parseFlowJoV9CompensationMatrixNode(v9SpillNode)
+        ? (() => {
+            const v9 = parseFlowJoV9CompensationMatrixNode(v9SpillNode);
+            return v9 ? ({ kind: 'spillover', ...v9 } as const) : undefined;
+          })()
         : undefined;
+    let parsedSpill: { id: string; name: string; spillover: SpilloverMatrixData } | undefined =
+      parsedMatrix?.kind === 'spillover' ? parsedMatrix : undefined;
+    const parsedSpectral: SpectralUnmixingModel | undefined =
+      parsedMatrix?.kind === 'spectral' ? parsedMatrix.spectralModel : undefined;
     let spilloverMatrixId = parsedSpill ? registerSpilloverMatrix(parsedSpill, sampleId) : undefined;
-    let resolvedCompMatrixName = parsedSpill?.name ?? fjCompMatrixName;
+    const unmixingModelId = parsedSpectral
+      ? registerUnmixingModel(parsedSpectral, sampleId)
+      : undefined;
+    let resolvedCompMatrixName = parsedSpill?.name ?? parsedSpectral?.name ?? fjCompMatrixName;
 
     // Resolve FlowJo v9 root <CompensationMatrices> binding via FJ_CompMatrixName or 1-based compensationID
     if (!spilloverMatrixId && v9RootCompEntries.length > 0) {
@@ -1779,9 +1937,12 @@ export function parseWsp(xml: string): WspWorkspaceData {
       name,
       uri,
       ...(groupId ? { groupId } : {}),
+      ...(eventCount !== undefined ? { eventCount } : {}),
       ...(spilloverMatrixId ? { spilloverMatrixId } : {}),
+      ...(unmixingModelId ? { unmixingModelId } : {}),
       gates: effectiveGates,
       spillover: parsedSpill?.spillover,
+      ...(parsedSpectral ? { unmixingModel: parsedSpectral } : {}),
       transforms,
     });
   }
@@ -1789,7 +1950,12 @@ export function parseWsp(xml: string): WspWorkspaceData {
   // Catch any standalone spilloverMatrix outside <Matrices> and direct <Sample> children
   for (const matNode of findDescendants(root, 'spilloverMatrix')) {
     const parsed = parseSpilloverMatrixNode(matNode);
-    if (parsed) registerSpilloverMatrix(parsed);
+    if (!parsed) continue;
+    if (parsed.kind === 'spectral') {
+      registerUnmixingModel(parsed.spectralModel);
+    } else {
+      registerSpilloverMatrix(parsed);
+    }
   }
 
   // Select primary gates from first populated sample (not blindly samples[0], which may be an unstained control)
@@ -1843,6 +2009,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
     ...(groups.length > 0 ? { groups } : {}),
     gates: primaryGates,
     spilloverMatrices,
+    ...(unmixingModels.length > 0 ? { unmixingModels } : {}),
     transforms: primaryTransforms,
     ...(warnings.length > 0 ? { warnings } : {}),
   };

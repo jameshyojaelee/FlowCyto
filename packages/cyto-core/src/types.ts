@@ -54,6 +54,8 @@ export interface FcsDataset {
   eventCount: number;
   modality: CytometryModality;
   spillover?: SpilloverMatrixData;
+  /** Rectangular spectral unmixing model parsed from FCS spectral metadata or rectangular $SPILLOVER/$UNMIXING */
+  spectralModel?: SpectralUnmixingModel;
   byteOrder: FcsByteOrder;
   dataType: FcsDataType;
   delimiter: string;
@@ -258,9 +260,13 @@ export interface SpectralUnmixingModel {
   name: string;
   detectors: string[];
   endmembers: string[];
+  /** Non-autofluorescence fluorescent markers (excludes autofluorescence when detected) */
+  fluorophores?: string[];
   /** Signature matrix M (rows = detectors, cols = endmembers) */
   signatures: number[][];
   includeAutofluorescence: boolean;
+  /** Autofluorescence signature vector across `detectors` when `includeAutofluorescence` is true */
+  autofluorescenceSignature?: number[];
   conditionNumber: number;
   method: 'ols' | 'wls' | 'nnls';
 }

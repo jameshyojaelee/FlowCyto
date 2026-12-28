@@ -2512,6 +2512,100 @@ function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Floa
   return P;
 }
 
+const AUTOFLUORESCENCE_ENDMEMBER_RE =
+  /(?:^|[\s_\-/(\[])(?:autofluorescence|auto[-_\s]?fluor(?:escence)?|unstained)(?:$|[\s_\-/)*\]])/i;
+
+/**
+ * Identify autofluorescence / unstained endmember labels while avoiding false positives
+ * on Alexa Fluor dyes such as AF488, AF594, AF647, AF700, or AF750.
+ */
+export function isAutofluorescenceName(name: string): boolean {
+  const cleaned = name
+    .trim()
+    .replace(/\s*\(SW-unmix\)\s*$/i, '')
+    .replace(/-[AHW]$/i, '')
+    .trim();
+  if (!cleaned) return false;
+  if (AUTOFLUORESCENCE_ENDMEMBER_RE.test(cleaned)) return true;
+  return /^af(?:[\s_-]?\d{1,2})?$/i.test(cleaned);
+}
+
+/**
+ * Build a validated `SpectralUnmixingModel` from a rectangular detector x endmember
+ * signature matrix (shape `[detectors.length][endmembers.length]`), automatically
+ * identifying any Autofluorescence/AF/Unstained endmember and computing the exact
+ * 2-norm SVD condition number.
+ */
+export function buildSpectralUnmixingModel(options: {
+  id: string;
+  name: string;
+  detectors: readonly string[];
+  endmembers: readonly string[];
+  /** Signature matrix M of shape [detectors.length][endmembers.length] */
+  signatures: readonly (readonly number[])[];
+  method?: 'ols' | 'wls' | 'nnls';
+}): SpectralUnmixingModel {
+  const detectors = options.detectors.map((d) => d.trim());
+  const endmembers = options.endmembers.map((e) => e.trim());
+  const D = detectors.length;
+  const F = endmembers.length;
+  if (D === 0) {
+    throw new Error('Spectral unmixing model requires at least one detector');
+  }
+  if (F === 0) {
+    throw new Error('Spectral unmixing model requires at least one endmember');
+  }
+  if (F > D) {
+    throw new Error(
+      `Spectral unmixing model is underdetermined: ${F} endmembers exceed ${D} detectors`,
+    );
+  }
+  if (options.signatures.length !== D || options.signatures.some((row) => !row || row.length !== F)) {
+    throw new Error(
+      `Spectral signature matrix shape mismatch: expected ${D}x${F} (detectors x endmembers)`,
+    );
+  }
+
+  const signatures: number[][] = options.signatures.map((row, d) =>
+    row.map((v, f) => {
+      if (!Number.isFinite(v)) {
+        throw new Error(`Non-finite spectral signature value at detector ${d}, endmember ${f}`);
+      }
+      return v;
+    }),
+  );
+
+  const afIndices: number[] = [];
+  const fluorophores: string[] = [];
+  for (let f = 0; f < F; f++) {
+    if (isAutofluorescenceName(endmembers[f])) {
+      afIndices.push(f);
+    } else {
+      fluorophores.push(endmembers[f]);
+    }
+  }
+  const includeAutofluorescence = afIndices.length > 0;
+  const autofluorescenceSignature = includeAutofluorescence
+    ? signatures.map((row) => row[afIndices[0]])
+    : undefined;
+
+  const rawCond = matrixConditionNumber(signatures);
+  const conditionNumber = Number.isFinite(rawCond) ? rawCond : 1e15;
+
+  return {
+    id: options.id,
+    name: options.name,
+    detectors,
+    endmembers,
+    fluorophores,
+    signatures,
+    includeAutofluorescence,
+    ...(autofluorescenceSignature ? { autofluorescenceSignature } : {}),
+    conditionNumber,
+    method: options.method ?? 'ols',
+  };
+}
+
 /**
  * Unmix a full-spectrum FcsDataset using QR-based OLS,
  * two-step Poisson-Gaussian WLS (fitted-intensity variance weights, eliminating Neyman bias),

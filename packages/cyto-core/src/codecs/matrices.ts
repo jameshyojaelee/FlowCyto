@@ -1,8 +1,9 @@
-import { buildCompensationMatrix } from '../compensation.js';
+import { buildCompensationMatrix, buildSpectralUnmixingModel } from '../compensation.js';
 import type {
   CompensationMatrix,
   FlowCytoWorkspace,
   GateNode,
+  SpectralUnmixingModel,
   SpilloverMatrixData,
 } from '../types.js';
 import { parseGatingMl, parseSpectrumMatrixNode } from './gatingml.js';
@@ -151,25 +152,15 @@ export function parseCompensationMatrixText(
         ? [doc]
         : findDescendants(doc, 'spilloverMatrix');
     if (spillNodes.length > 0) {
-      const rows = findChildren(spillNodes[0], 'spillover');
-      if (rows.length === 0) {
-        throw new Error('Invalid FlowJo XML compensation matrix: no <spillover> rows found');
+      const parsed = parseSpectrumMatrixNode(spillNodes[0]);
+      if (parsed?.spectralModel) {
+        const m = parsed.spectralModel;
+        throw new Error(
+          `Rectangular ${m.endmembers.length}x${m.detectors.length} spectral matrix cannot be parsed as a square compensation matrix; use parseSpectralMatrixText() instead.`,
+        );
       }
-      const channels = rows.map((r) => getAttr(r, 'parameter') ?? '');
-      const idx = new Map(channels.map((c, i) => [c, i]));
-      const n = channels.length;
-      const matrix: number[][] = Array.from({ length: n }, (_, r) =>
-        Array.from({ length: n }, (_, c) => (r === c ? 1 : 0)),
-      );
-      rows.forEach((row, r) => {
-        for (const coeff of findChildren(row, 'coefficient')) {
-          const p = getAttr(coeff, 'parameter') ?? '';
-          const v = Number.parseFloat(getAttr(coeff, 'value') ?? '0');
-          const c = idx.get(p);
-          if (c !== undefined && Number.isFinite(v)) matrix[r][c] = v;
-        }
-      });
-      return { channels, matrix, sourceKeyword: 'imported' };
+      if (parsed?.spillover) return parsed.spillover;
+      throw new Error('Invalid FlowJo XML compensation matrix: no <spillover> rows found');
     }
 
     const spectrumNodes =
@@ -178,7 +169,13 @@ export function parseCompensationMatrixText(
         : findDescendants(doc, 'spectrumMatrix');
     if (spectrumNodes.length > 0) {
       const parsed = parseSpectrumMatrixNode(spectrumNodes[0]);
-      if (parsed) return parsed.spillover;
+      if (parsed?.spectralModel) {
+        const m = parsed.spectralModel;
+        throw new Error(
+          `Rectangular ${m.endmembers.length}x${m.detectors.length} spectral matrix cannot be parsed as a square compensation matrix; use parseSpectralMatrixText() instead.`,
+        );
+      }
+      if (parsed?.spillover) return parsed.spillover;
     }
 
     const v9Nodes =
@@ -246,6 +243,12 @@ export function parseCompensationMatrixText(
     if (n === 0) {
       throw new Error('Invalid .mtx compensation matrix: empty channel header');
     }
+    const mtxDataRows = rawLines.length - 3;
+    if (mtxDataRows !== n) {
+      throw new Error(
+        `Rectangular ${mtxDataRows}x${n} .mtx matrix is not a square compensation matrix (expected ${n}x${n}); use parseSpectralMatrixText() for rectangular spectral matrices.`,
+      );
+    }
     const matrix: number[][] = [];
     for (let r = 0; r < n; r++) {
       const rowStr = rawLines[3 + r] ?? '';
@@ -258,10 +261,10 @@ export function parseCompensationMatrixText(
           return Number.isFinite(v) ? (isPct ? v / 100 : v) : NaN;
         })
         .filter((v) => Number.isFinite(v));
-      if (vals.length < n) {
+      if (vals.length !== n) {
         throw new Error(`Invalid .mtx row ${r}: expected ${n} numbers, got ${vals.length}`);
       }
-      matrix.push(vals.slice(0, n));
+      matrix.push(vals);
     }
     const diagAvg = matrix.reduce((acc, row, i) => acc + (row[i] ?? 0), 0) / n;
     if (diagAvg > 50 && diagAvg <= 105) {
@@ -319,9 +322,9 @@ export function parseCompensationMatrixText(
     throw new Error('Empty compensation matrix header');
   }
   const dataRowCount = tableLines.length - 1;
-  if (dataRowCount < n) {
+  if (dataRowCount !== n) {
     throw new Error(
-      `Invalid compensation matrix: header specifies ${n} channels, but only ${dataRowCount} data rows found`,
+      `Rectangular ${dataRowCount}x${n} spectral/delimited matrix is not a square compensation matrix (header specifies ${n} columns, found ${dataRowCount} data rows); use parseSpectralMatrixText() for rectangular spectral unmixing matrices.`,
     );
   }
 
@@ -330,10 +333,12 @@ export function parseCompensationMatrixText(
     const cells = splitDelimitedLine(tableLines[1 + r] ?? '', sep);
     const rowLabel = hasRowLabels ? (cells[0] ?? '').trim() : '';
     const numCells = hasRowLabels ? cells.slice(1) : cells;
-    if (numCells.length < n) {
-      throw new Error(`Compensation matrix row ${r} has ${numCells.length} entries, expected ${n}`);
+    if (numCells.length !== n) {
+      throw new Error(
+        `Compensation matrix row ${r} has ${numCells.length} entries, expected ${n} (rectangular matrices require parseSpectralMatrixText())`,
+      );
     }
-    const row = numCells.slice(0, n).map((s, cIdx) => {
+    const row = numCells.map((s, cIdx) => {
       const t = s.trim();
       if (t === '' || t === '-') {
         // Common blank/'-' placeholder in exported tables
@@ -396,6 +401,218 @@ export function parseCompensationMatrixText(
   }
 
   return { channels, matrix, sourceKeyword: 'imported' };
+}
+
+/**
+ * Parse a rectangular (or square) spectral unmixing signature matrix from CSV, TSV,
+ * FlowJo XML `<spilloverMatrix>`, or ISAC Gating-ML 2.0 `<spectrumMatrix>`.
+ *
+ * Automatically accepts either orientation for delimited tables:
+ * - `N` fluorophore/endmember rows × `M` detector columns (e.g. BD FACSDiscover S8 `7 × 78`)
+ * - `M` detector rows × `N` fluorophore/endmember columns (e.g. `78 × 7`)
+ *
+ * Detects Autofluorescence/AF/Unstained endmembers and returns a validated
+ * `SpectralUnmixingModel` with `signatures` in `[detectors.length][endmembers.length]` shape.
+ */
+export function parseSpectralMatrixText(
+  content: string,
+  format?: MatrixFormat,
+  options?: { id?: string; name?: string; method?: 'ols' | 'wls' | 'nnls' },
+): SpectralUnmixingModel {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('Empty spectral matrix input');
+  }
+
+  const defaultId = options?.id ?? 'imported_spectral';
+  const defaultName = options?.name ?? 'Imported Spectral Matrix';
+
+  if (trimmed.startsWith('<')) {
+    const doc = parseXml(trimmed);
+    const rootLower = doc.localName.toLowerCase();
+    const matrixNodes =
+      rootLower === 'spillovermatrix' || rootLower === 'spectrummatrix'
+        ? [doc]
+        : [
+            ...findDescendants(doc, 'spilloverMatrix'),
+            ...findDescendants(doc, 'spectrumMatrix'),
+          ];
+    for (const node of matrixNodes) {
+      const parsed = parseSpectrumMatrixNode(node);
+      if (parsed?.spectralModel) {
+        return {
+          ...parsed.spectralModel,
+          ...(options?.id ? { id: options.id } : {}),
+          ...(options?.name ? { name: options.name } : {}),
+          ...(options?.method ? { method: options.method } : {}),
+        };
+      }
+      if (parsed?.spillover) {
+        const sp = parsed.spillover;
+        const n = sp.channels.length;
+        const signatures = Array.from({ length: n }, (_, d) =>
+          Array.from({ length: n }, (_, f) => sp.matrix[f][d]),
+        );
+        return buildSpectralUnmixingModel({
+          id: options?.id ?? parsed.id,
+          name: options?.name ?? parsed.name,
+          detectors: sp.channels,
+          endmembers: sp.channels,
+          signatures,
+          method: options?.method ?? 'ols',
+        });
+      }
+    }
+    throw new Error(
+      `No <spilloverMatrix> or <spectrumMatrix> element found in XML (root: <${doc.localName}>)`,
+    );
+  }
+
+  const allNonEmpty = content
+    .split(/\r\n|\r|\n/)
+    .filter((l) => l.trim().length > 0);
+  const rawLines: string[] = [];
+  for (const line of allNonEmpty) {
+    if (line.trim().startsWith('#')) {
+      if (rawLines.length === 0) {
+        const stripped = line.replace(/^\s*#+\s*/, '');
+        const sepHint =
+          format === 'tsv'
+            ? '\t'
+            : stripped.includes(';') && !stripped.includes(',')
+              ? ';'
+              : ',';
+        const cells = splitDelimitedLine(stripped, sepHint).filter((c) => c.length > 0);
+        if (cells.length >= 2 && cells.some((c) => !Number.isFinite(Number.parseFloat(c)))) {
+          rawLines.push(stripped);
+        }
+      }
+      continue;
+    }
+    rawLines.push(line);
+  }
+
+  if (rawLines.length < 2) {
+    throw new Error('Invalid spectral matrix: expected header and at least one data row');
+  }
+
+  const sep = detectDelimiter(rawLines, format);
+  let startIdx = 0;
+  while (
+    startIdx + 2 < rawLines.length &&
+    splitDelimitedLine(rawLines[startIdx], sep).filter(Boolean).length <= 1 &&
+    splitDelimitedLine(rawLines[startIdx + 1], sep).length >= 2
+  ) {
+    startIdx++;
+  }
+  const tableLines = rawLines.slice(startIdx);
+  if (tableLines.length < 2) {
+    throw new Error('Invalid spectral matrix: expected header and at least one data row');
+  }
+
+  const header = splitDelimitedLine(tableLines[0], sep);
+  const firstRow = splitDelimitedLine(tableLines[1], sep);
+  const hasRowLabels =
+    header[0] === '' ||
+    /^(channel|fluorophore|fluorochrome|marker|endmember|detector|parameter|name|spillover|spectrum|matrix)/i.test(
+      header[0],
+    ) ||
+    !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
+
+  let colLabels: string[];
+  if (hasRowLabels) {
+    if (header.length === firstRow.length) {
+      colLabels = header.slice(1);
+    } else if (header.length === firstRow.length - 1) {
+      colLabels = header;
+    } else {
+      colLabels = header[0] === '' ? header.slice(1) : header;
+    }
+  } else {
+    colLabels = header;
+  }
+
+  const nCols = colLabels.length;
+  const nRows = tableLines.length - 1;
+  if (nCols === 0 || nRows === 0) {
+    throw new Error('Invalid spectral matrix: empty dimensions');
+  }
+
+  const rowLabels: string[] = [];
+  const values: number[][] = [];
+  let maxAbsVal = 0;
+  let sawPercentSign = false;
+
+  for (let r = 0; r < nRows; r++) {
+    const cells = splitDelimitedLine(tableLines[1 + r], sep);
+    const label = hasRowLabels ? (cells[0] ?? '').trim() : `Row_${r + 1}`;
+    const numCells = hasRowLabels ? cells.slice(1) : cells;
+    if (numCells.length !== nCols) {
+      throw new Error(
+        `Spectral matrix row ${r} ("${label}") has ${numCells.length} entries, expected ${nCols}`,
+      );
+    }
+    rowLabels.push(label || `Row_${r + 1}`);
+    const rowVals = numCells.map((s, cIdx) => {
+      const t = s.trim();
+      if (t === '' || t === '-') return 0;
+      const isPct = t.endsWith('%');
+      if (isPct) sawPercentSign = true;
+      const v = Number.parseFloat(isPct ? t.slice(0, -1) : t);
+      if (!Number.isFinite(v)) {
+        throw new Error(
+          `Invalid non-numeric spectral matrix entry "${s}" at row ${r}, col ${cIdx}`,
+        );
+      }
+      const scaled = isPct ? v / 100 : v;
+      if (Math.abs(scaled) > maxAbsVal) maxAbsVal = Math.abs(scaled);
+      return scaled;
+    });
+    values.push(rowVals);
+  }
+
+  // If exported in percentage scale (peaks near 100 instead of 1.0, without '%' suffix), normalize by 100
+  if (!sawPercentSign && maxAbsVal > 50 && maxAbsVal <= 105) {
+    for (let r = 0; r < nRows; r++) {
+      for (let c = 0; c < nCols; c++) {
+        values[r][c] /= 100;
+      }
+    }
+  }
+
+  let detectors: string[];
+  let endmembers: string[];
+  let signatures: number[][];
+
+  if (nCols > nRows) {
+    // N endmember rows x M detector columns (e.g. 7 x 78) -> transpose to [M][N]
+    detectors = colLabels;
+    endmembers = rowLabels;
+    signatures = Array.from({ length: nCols }, (_, d) =>
+      Array.from({ length: nRows }, (_, f) => values[f][d]),
+    );
+  } else if (nRows > nCols) {
+    // M detector rows x N endmember columns (e.g. 78 x 7) -> already [M][N]
+    detectors = rowLabels;
+    endmembers = colLabels;
+    signatures = values;
+  } else {
+    // Square N x N passed explicitly to parseSpectralMatrixText -> treat rows as endmembers, cols as detectors
+    detectors = colLabels;
+    endmembers = rowLabels;
+    signatures = Array.from({ length: nCols }, (_, d) =>
+      Array.from({ length: nRows }, (_, f) => values[f][d]),
+    );
+  }
+
+  return buildSpectralUnmixingModel({
+    id: defaultId,
+    name: defaultName,
+    detectors,
+    endmembers,
+    signatures,
+    method: options?.method ?? 'ols',
+  });
 }
 
 /**
@@ -620,8 +837,13 @@ export function migrateWorkspace(options: {
         name: s.name,
         filePath: s.uri,
         groupId: s.groupId ?? workspace.groups[0]?.id ?? 'all_samples',
-        modality: 'conventional',
+        modality:
+          s.unmixingModelId || (wsp.unmixingModels && wsp.unmixingModels.length > 0)
+            ? 'spectral'
+            : 'conventional',
+        ...(s.eventCount !== undefined ? { eventCount: s.eventCount } : {}),
         ...(s.spilloverMatrixId ? { compensationId: s.spilloverMatrixId } : {}),
+        ...(s.unmixingModelId ? { unmixingId: s.unmixingModelId } : {}),
       });
       if (s.gates.length > 0) {
         perSampleMap[s.sampleId] = s.gates;
@@ -642,6 +864,9 @@ export function migrateWorkspace(options: {
     for (const m of wsp.spilloverMatrices) {
       workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
     }
+    if (wsp.unmixingModels && wsp.unmixingModels.length > 0) {
+      workspace.unmixingModels.push(...wsp.unmixingModels);
+    }
   } else if (sourceType === 'gatingml' || sourceType === 'fcs-express') {
     if (trimmed.includes('Gating-ML') || trimmed.includes('PolygonGate') || trimmed.includes('RectangleGate')) {
       const gml = parseGatingMl(trimmed);
@@ -649,8 +874,13 @@ export function migrateWorkspace(options: {
       workspace.transforms = gml.transforms;
       if (gml.spilloverMatrices) {
         for (const m of gml.spilloverMatrices) {
-          workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+          if (m.spillover) {
+            workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+          }
         }
+      }
+      if (gml.unmixingModels && gml.unmixingModels.length > 0) {
+        workspace.unmixingModels.push(...gml.unmixingModels);
       }
     } else {
       // Basic FCS Express XML gate extraction fallback
@@ -688,17 +918,30 @@ export function migrateWorkspace(options: {
           : sourceType === 'omiq'
             ? 'omiq-csv'
             : undefined;
-    const spill = parseCompensationMatrixText(trimmed, fmt);
-    workspace.compensationMatrices.push(
-      toCompEntry('migrated_comp_1', `${fileName} Matrix`, spill),
-    );
+    try {
+      const spill = parseCompensationMatrixText(trimmed, fmt);
+      workspace.compensationMatrices.push(
+        toCompEntry('migrated_comp_1', `${fileName} Matrix`, spill),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/rectangular/i.test(msg)) {
+        const spectralModel = parseSpectralMatrixText(trimmed, fmt, {
+          id: 'migrated_spectral_1',
+          name: `${fileName} Spectral Matrix`,
+        });
+        workspace.unmixingModels.push(spectralModel);
+      } else {
+        throw err;
+      }
+    }
   }
 
   return {
     sourceType,
     workspace,
     importedGates: workspace.gates.length,
-    importedMatrices: workspace.compensationMatrices.length,
+    importedMatrices: workspace.compensationMatrices.length + workspace.unmixingModels.length,
     importedSamples: workspace.samples.length,
     warnings,
     ...(sampleGates ? { sampleGates } : {}),

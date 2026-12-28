@@ -719,7 +719,12 @@ function migrate(
     undefined,
     { warnings, filePaths },
   );
-  if (!loaded.comp && raw.some((x) => x.spillover)) {
+  if (!loaded.comp && !loaded.model && raw.some((x) => x.spectralModel)) {
+    const emb = raw.find((x) => x.spectralModel)!.spectralModel!;
+    warnings.push(
+      `Raw events. Embedded spectral unmixing model detected (${emb.endmembers.length} endmembers x ${emb.detectors.length} detectors).`,
+    );
+  } else if (!loaded.comp && !loaded.model && raw.some((x) => x.spillover)) {
     const hasInvertibleSpill = raw.some((x) => {
       if (!x.spillover) return false;
       try {
