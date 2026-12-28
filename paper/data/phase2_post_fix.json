@@ -1,0 +1,213 @@
+{
+  "generated_at_utc": "2026-12-28T20:54:38.836393+00:00",
+  "baseline_commit": "61d4305fc29cfa6795c941803c913831db8a0feb",
+  "post_fix_commit": "7f7a211ae908ea2669ba921eea9197a1a6601bed",
+  "commits": [
+    {
+      "sha": "d505eb4248aa69fc7d1e304ce8c64d3fb9f01d08",
+      "subject": "fix(fcs): support per-channel $PnDATATYPE dispatch for mixed-type FCS 3.2 in TS and Rust"
+    },
+    {
+      "sha": "8a6397001d4faa77eb44eaa7a78441b8dd49d098",
+      "subject": "fix(wsp): support FlowJo v9 negated gates, angle-bracket channels, and v9 biexponential transforms"
+    },
+    {
+      "sha": "d8d15327be81aaa45f5f260ea49c49c8cc227737",
+      "subject": "fix(gatingml): achieve 80/80 ISAC Gating-ML 2.0 conformance and strict XSD export"
+    },
+    {
+      "sha": "aaa72dc632e642fe7881ac2e13d89f08dac2e7db",
+      "subject": "fix(verify,spectral): resolve sampleGates, hash rootMask, replay raw FCS bytes, and return NaN for empty spectral RMS"
+    },
+    {
+      "sha": "7f7a211ae908ea2669ba921eea9197a1a6601bed",
+      "subject": "fix(spectral): parse rectangular N x M spectral matrices as SpectralUnmixingModel instead of truncating to N x N"
+    }
+  ],
+  "scorecard": {
+    "test_a_fcs32_mixed_datatype": {
+      "pre_fix": {
+        "ts_float_exact_channels": 418,
+        "ts_int_corrupted_channels": 13,
+        "rust_int_corrupted_channels": 13
+      },
+      "post_fix": {
+        "ts": {
+          "float_exact_channels": 418,
+          "float_corrupted_channels": 0,
+          "float_max_abs_err": 0.0,
+          "int_exact_channels": 22,
+          "int_corrupted_channels": 0,
+          "int_max_abs_err": 0.0,
+          "all_440_exact": true
+        },
+        "rust": {
+          "float_exact_channels": 418,
+          "float_corrupted_channels": 0,
+          "float_max_abs_err": 0.0,
+          "int_exact_channels": 22,
+          "int_corrupted_channels": 0,
+          "int_max_abs_err": 0.0,
+          "all_440_exact": true
+        }
+      },
+      "status": "PASS"
+    },
+    "test_b_gatingml_2_0": {
+      "pre_fix": {
+        "exact_match_masks_errata_corrected": "40/80",
+        "decision_accuracy": 0.875636908142717,
+        "mean_f1": 0.8119495638075254,
+        "xsd_valid_exports": "2/4",
+        "orphan_gate_strict_rejected": false
+      },
+      "post_fix": {
+        "exact_match_masks_errata_corrected": "80/80",
+        "decision_accuracy": 1,
+        "mean_f1": 1,
+        "xsd_valid_exports": "4/4",
+        "orphan_gate_strict_rejected": true
+      },
+      "status": "PASS"
+    },
+    "test_c_wsp_and_reproducibility": {
+      "pre_fix": {
+        "8_color_ICS_vs_FlowKit_median_f1": 1.0,
+        "CytoTrol_v9_vs_CytoML_median_f1": 0.0,
+        "CytoTrol_v9_vs_CytoML_max_delta_pp": 89.254215,
+        "e05_010_cli_time_count": 284870,
+        "cytotrol1_cli_gate_count": 16,
+        "recipe_sha_distinct_on_rootMask": false,
+        "corrupted_0xDE_bytes_rejected": false,
+        "swapped_sample_bytes_rejected": false
+      },
+      "post_fix": {
+        "8_color_ICS_vs_FlowKit": {
+          "n_gates_compared": 42,
+          "min_f1": 0.999828,
+          "median_f1": 1,
+          "mean_f1": 0.999976,
+          "max_abs_delta_pct_parent_pp": 0.030495
+        },
+        "CytoTrol_v9_vs_CytoML": {
+          "n_gates_compared": 46,
+          "min_f1": 0.981102,
+          "median_f1": 0.996405,
+          "mean_f1": 0.995352,
+          "max_abs_delta_pct_parent_pp": 0.561927
+        },
+        "reproducibility_p0_4": {
+          "e05_010_cli_time_count": 284933,
+          "e05_010_mcp_time_count": 284933,
+          "e05_010_cli_using_sample_gates": true,
+          "e05_010_cli_passed": true,
+          "e05_010_mcp_passed": true,
+          "cytotrol1_cli_gate_count": 23,
+          "cytotrol1_cli_matched_sample_id": "19",
+          "cytotrol1_cli_passed": true,
+          "recipe_sha_distinct_noQc_vs_cliQc": true,
+          "recipe_sha_distinct_noQc_vs_halfMask": true,
+          "corrupted_0xDE_bytes_passed": false,
+          "swapped_sample_bytes_passed": false,
+          "genuine_bytes_passed": true
+        }
+      },
+      "status": "PASS"
+    },
+    "test_d_aurora_spectral_and_p1_1": {
+      "pre_fix": {
+        "all_nan_dropout_ols_returned": 0,
+        "all_nan_dropout_wls_returned": 0,
+        "all_nan_dropout_nnls_returned": 0,
+        "all_unobservable_ols_returned": 0
+      },
+      "post_fix": {
+        "aurora_10k_ols_mean_rms_residual": 652.7954,
+        "aurora_10k_ols_unobservable_events": 0,
+        "p1_1_all_nan_dropout_ols_is_nan": true,
+        "p1_1_all_nan_dropout_wls_is_nan": true,
+        "p1_1_all_nan_dropout_nnls_is_nan": true,
+        "p1_1_all_unobservable_ols_is_nan": true,
+        "p1_1_unobservable_count": 50,
+        "p1_1_warning_emitted": true
+      },
+      "status": "PASS"
+    },
+    "test_e_osi_handoff_v2": {
+      "pre_fix": {
+        "all_passed": true,
+        "cases": 2
+      },
+      "post_fix": {
+        "cases": [
+          {
+            "case_name": "flowkit_ics_migrated_wsp",
+            "schemaVersion_ok": true,
+            "toApp_ok": true,
+            "cleanSha256_matches_payload": true,
+            "rawInputSha256s_contains_fcs": true,
+            "svg_well_formed": true,
+            "svg_elements": 67
+          },
+          {
+            "case_name": "aurora_tube005_unmixed",
+            "schemaVersion_ok": true,
+            "toApp_ok": true,
+            "cleanSha256_matches_payload": true,
+            "rawInputSha256s_contains_fcs": true,
+            "svg_well_formed": true,
+            "svg_elements": 35
+          }
+        ],
+        "all_passed": true
+      },
+      "status": "PASS"
+    },
+    "pr5_bd_facsdiscover_s8_7x78_spectral": {
+      "pre_fix": {
+        "wsp_interpreted_as": "7x7 truncated square matrix (71 detectors dropped, singular)",
+        "csv_78x7_interpreted_as": "7x7 silently truncated matrix",
+        "fcs_spectral_model": null
+      },
+      "post_fix": {
+        "real_20250815_wsp": {
+          "comp_matrices": 0,
+          "unmixing_models": 1,
+          "detectors": 78,
+          "endmembers": 7,
+          "fluorophores": 6,
+          "include_autofluorescence": true,
+          "af_signature_len": 78,
+          "condition_number": 4.681,
+          "method": "ols"
+        },
+        "real_20250307_wsp": {
+          "comp_matrices": 0,
+          "unmixing_models": 1,
+          "detectors": 78,
+          "endmembers": 7,
+          "fluorophores": 6,
+          "include_autofluorescence": true,
+          "condition_number": 5.7426
+        },
+        "real_zam36_fcs_spectral_model": {
+          "detectors": 78,
+          "endmembers": 7,
+          "fluorophores": 6,
+          "include_autofluorescence": true,
+          "condition_number": 5.7426,
+          "real_ols_unmix_events": 10000,
+          "real_ols_unmix_mean_rms_residual": 7438.5691,
+          "real_ols_unobservable_events": 0
+        },
+        "csv_orientation_and_guard": {
+          "rejected_78x7_in_parseCompensationMatrixText": true,
+          "csv_7x78_detectors": 78,
+          "csv_78x7_detectors": 78,
+          "orientations_identical": true
+        }
+      },
+      "status": "PASS"
+    }
+  }
+}
