@@ -23,17 +23,6 @@
   <sub>28 s walkthrough · <a href="https://openscienceinfra.com/flowcyto/demos">Watch in 1440p</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/docs/">Documentation</a> · <a href="https://openscienceinfra.com/flowcyto">Website</a></sub>
 </div>
 
-## Install
-
-| Platform | Download | First launch |
-| :--- | :--- | :--- |
-| macOS (Apple Silicon and Intel) | [FlowCyto-macOS.dmg](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-macOS.dmg) | The app is unsigned. Allow it once in System Settings → Privacy & Security → Open Anyway, or run `xattr -dr com.apple.quarantine /Applications/FlowCyto.app` |
-| Windows 10/11 (64-bit) | [FlowCyto-Windows-Setup.exe](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows-Setup.exe) or [.msi](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Windows.msi) | If SmartScreen appears, click More info → Run anyway |
-| Linux (x64) | [.deb](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.deb) or [.AppImage](https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/FlowCyto-Linux-x64.AppImage) | `sudo apt install ./FlowCyto-Linux-x64.deb` |
-| Browser | [Open Web Studio](https://jameshyojaelee.github.io/FlowCyto/) | Works in Chrome, Safari, Edge, and Firefox. Files stay on your computer |
-
-The [download page](https://jameshyojaelee.github.io/FlowCyto/download/) picks the right installer for you and has the `.rpm` and ARM64 Linux builds.
-
 ## What it does
 
 - Reads FCS 2.0 to 3.2, `.lmd`, `.acs`, FlowJo `.wsp`, and Gating-ML 2.0.
