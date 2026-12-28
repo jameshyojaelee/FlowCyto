@@ -340,7 +340,8 @@ export function exportEventsCsv(
     const row = new Array<string>(par);
     for (let c = 0; c < par; c++) {
       const v = dataset.columns[c][e];
-      row[c] = Number.isFinite(v) ? String(Number(v.toPrecision(6))) : '';
+      // Nine significant digits are sufficient to round-trip a Float32 event.
+      row[c] = Number.isFinite(v) ? String(Number(v.toPrecision(9))) : '';
     }
     lines.push(row.join(','));
     written++;

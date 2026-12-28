@@ -5,6 +5,7 @@ import {
   computePopulationStats,
   crc32,
   escapePdfText,
+  exportEventsCsv,
   exportFigurePdf,
   exportFigureSvg,
   exportPlotPdf,
@@ -499,6 +500,21 @@ describe('Publication Figures & Scientific Exports (P0/P1 Regression Suite)', ()
   });
 
   describe('P0 R flowCore & Python AnnData / FlowKit Scripts', () => {
+    it('round-trips distinct Float32 events through CSV and the AnnData handoff', () => {
+      const values = new Float32Array([100000, 100000.25, 10.0000105, -12345.678, 0]);
+      const dataset: FcsDataset = {
+        ...healthy,
+        channels: healthy.channels.slice(0, 1),
+        columns: [values],
+        eventCount: values.length,
+      };
+
+      const csv = exportEventsCsv(dataset);
+      const rows = csv.trimEnd().split('\n').slice(1);
+      expect(Float32Array.from(rows, Number)).toEqual(values);
+      expect(exportPythonHandoff(dataset).eventsCsv).toBe(csv);
+    });
+
     it('generates valid R flowCore script with CytoML, $SPILL/SPILL detection, and guarded estimateLogicle', () => {
       const rScript = exportRFlowCoreScript(healthy, { fcsFileName: 'Donor (PBMC) "1".fcs' });
       expect(rScript).toContain('library(flowCore)');
