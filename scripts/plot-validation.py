@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Generate FlowCyto's comprehensive 2x2 validation & reproducibility figure
-from scripts/validation-results.json (>2.9M total events validated).
+from scripts/benchmarks/validation-results.json (>2.9M total events validated).
 Run: python3 scripts/plot-validation.py
 """
 import json
@@ -12,7 +12,7 @@ import matplotlib.ticker as mticker
 from matplotlib.patches import FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = ROOT / "scripts" / "validation-results.json"
+DATA_PATH = ROOT / "scripts" / "benchmarks" / "validation-results.json"
 OUT_PNG = ROOT / "assets" / "validation-benchmark.png"
 DOCS_PNG = ROOT / "docs" / "public" / "validation-benchmark.png"
 

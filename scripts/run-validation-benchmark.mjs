@@ -412,7 +412,8 @@ const results = {
   scaling,
 };
 
-const outPath = path.join(__dirname, 'validation-results.json');
+const outPath = path.join(__dirname, 'benchmarks', 'validation-results.json');
+fs.mkdirSync(path.dirname(outPath), { recursive: true });
 fs.writeFileSync(outPath, JSON.stringify(results, null, 2));
 
 console.log(
