@@ -786,24 +786,47 @@ function parseSingleFcsDataset(
   }
   const byteOrder: FcsByteOrder = isLittleEndian ? 'LE' : 'BE';
 
-  // Build channel metadata and validate $PnB bit-widths BEFORE allocating columnar arrays
+  // Build channel metadata and validate $PnDATATYPE / $PnB bit-widths BEFORE allocating columnar arrays
   const channels: ChannelMeta[] = [];
   const paramBitWidths: number[] = [];
+  const paramDataTypes: FcsDataType[] = [];
+  let hasMixedDataTypes = false;
   for (let i = 1; i <= par; i++) {
     const rawName = getKw(`$P${i}N`);
     const name = rawName && rawName.trim().length > 0 ? rawName.trim() : `P${i}`;
     const stain = (getKw(`$P${i}S`) ?? '').trim();
     const range = Number.parseFloat(getKw(`$P${i}R`) ?? '262144');
+
+    const rawPnDataType = getKw(`$P${i}DATATYPE`)?.trim().toUpperCase();
+    let chDataType: FcsDataType;
+    if (rawPnDataType !== undefined && rawPnDataType.length > 0) {
+      if (
+        rawPnDataType !== 'F' &&
+        rawPnDataType !== 'D' &&
+        rawPnDataType !== 'I' &&
+        rawPnDataType !== 'A'
+      ) {
+        throw new Error(`Unsupported $P${i}DATATYPE "${rawPnDataType}"`);
+      }
+      chDataType = rawPnDataType;
+    } else {
+      chDataType = dataType;
+    }
+    if (chDataType !== dataType) {
+      hasMixedDataTypes = true;
+    }
+    paramDataTypes.push(chDataType);
+
     const bitsKw = getKw(`$P${i}B`);
-    const bitsRaw = (bitsKw ?? (dataType === 'D' ? '64' : dataType === 'A' ? '*' : '32')).trim();
+    const bitsRaw = (bitsKw ?? (chDataType === 'D' ? '64' : chDataType === 'A' ? '*' : '32')).trim();
     let bits: number;
-    if (dataType === 'A') {
+    if (chDataType === 'A') {
       if (bitsRaw === '*') {
         bits = 0;
       } else {
         const parsedBits = Number(bitsRaw);
         if (!Number.isInteger(parsedBits) || parsedBits <= 0 || parsedBits > 1024) {
-          throw new Error(`Invalid $P${i}B="${bitsRaw}" for $DATATYPE=A`);
+          throw new Error(`Invalid $P${i}B="${bitsRaw}" for $P${i}DATATYPE=A`);
         }
         bits = parsedBits;
       }
@@ -812,15 +835,15 @@ function parseSingleFcsDataset(
       if (!Number.isInteger(parsedBits) || parsedBits <= 0) {
         throw new Error(`Invalid $P${i}B="${bitsRaw}": bit width must be a positive integer`);
       }
-      if (dataType === 'F' && parsedBits !== 32) {
-        throw new Error(`Unsupported $P${i}B="${bitsRaw}" for $DATATYPE=F (expected 32)`);
+      if (chDataType === 'F' && parsedBits !== 32) {
+        throw new Error(`Unsupported $P${i}B="${bitsRaw}" for $P${i}DATATYPE=F (expected 32)`);
       }
-      if (dataType === 'D' && parsedBits !== 64) {
-        throw new Error(`Unsupported $P${i}B="${bitsRaw}" for $DATATYPE=D (expected 64)`);
+      if (chDataType === 'D' && parsedBits !== 64) {
+        throw new Error(`Unsupported $P${i}B="${bitsRaw}" for $P${i}DATATYPE=D (expected 64)`);
       }
-      if (dataType === 'I' && !SUPPORTED_INT_BIT_WIDTHS.has(parsedBits)) {
+      if (chDataType === 'I' && !SUPPORTED_INT_BIT_WIDTHS.has(parsedBits)) {
         throw new Error(
-          `Unsupported $P${i}B="${bitsRaw}" for $DATATYPE=I (supported: 8, 16, 24, 32, 64)`,
+          `Unsupported $P${i}B="${bitsRaw}" for $P${i}DATATYPE=I (supported: 8, 16, 24, 32, 64)`,
         );
       }
       bits = parsedBits;
@@ -851,6 +874,7 @@ function parseSingleFcsDataset(
       label,
       range: Number.isFinite(range) && range > 0 ? range : 262144,
       bits,
+      dataType: chDataType,
       amplification: [f1, f2],
       gain,
       voltage: voltage !== undefined && Number.isFinite(voltage) ? voltage : undefined,
@@ -860,6 +884,17 @@ function parseSingleFcsDataset(
       isScatterOrTime: isScatterOrTimeName(name),
     });
   }
+
+  const allAscii = paramDataTypes.every((t) => t === 'A');
+  const anyAscii = paramDataTypes.some((t) => t === 'A');
+  if (anyAscii && !allAscii) {
+    throw new Error(
+      'Unsupported mixed FCS $PnDATATYPE: cannot combine ASCII ("A") with binary ("F"/"D"/"I") channels',
+    );
+  }
+  const allSameType = paramDataTypes.every((t) => t === paramDataTypes[0]);
+  const effectiveHomogeneousType: FcsDataType | null = allSameType ? paramDataTypes[0] : null;
+  const isBinaryLayout = !allAscii;
 
   let columns: Float32Array[];
   let nonFiniteValueCount = 0;
@@ -879,14 +914,9 @@ function parseSingleFcsDataset(
         ? parseStrictUnsignedInt(rawKwEndData, '$ENDDATA')
         : 0;
 
-    const bytesPerEvent =
-      dataType === 'F'
-        ? par * 4
-        : dataType === 'D'
-          ? par * 8
-          : dataType === 'I'
-            ? paramBitWidths.reduce((acc, b) => acc + b / 8, 0)
-            : 0;
+    const bytesPerEvent = isBinaryLayout
+      ? paramBitWidths.reduce((acc, b) => acc + b / 8, 0)
+      : 0;
     const requiredBinaryBytes = tot === 0 ? 0 : tot * bytesPerEvent;
 
     const datasetUpperBound =
@@ -993,10 +1023,10 @@ function parseSingleFcsDataset(
 
       availBytes = absEndData - absBeginData;
 
-      if (dataType === 'F' || dataType === 'D' || dataType === 'I') {
+      if (isBinaryLayout) {
         if (availBytes < requiredBinaryBytes) {
           throw new Error(
-            `Truncated FCS DATA segment (type ${dataType}): expected ${requiredBinaryBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
+            `Truncated FCS DATA segment (type ${hasMixedDataTypes ? 'mixed' : dataType}): expected ${requiredBinaryBytes} bytes for ${tot} events x ${par} channels, got ${availBytes}`,
           );
         }
         // P1-FC-1: Refuse downward $TOT tampering when explicit $ENDDATA/HEADER endData declares >= 1 extra whole event
@@ -1009,7 +1039,7 @@ function parseSingleFcsDataset(
             `FCS_DATA_SIZE_MISMATCH: Declared DATA segment [${beginData}, ${endData}] spans ${availBytes} bytes, exceeding $TOT=${tot} x ${bytesPerEvent} = ${requiredBinaryBytes} bytes by >= 1 event`,
           );
         }
-      } else if (dataType === 'A') {
+      } else {
         if (availBytes <= 0) {
           throw new Error(
             `Truncated FCS DATA segment (type A): empty DATA segment for ${tot} events`,
@@ -1022,7 +1052,7 @@ function parseSingleFcsDataset(
     columns = Array.from({ length: par }, () => new Float32Array(tot));
 
     if (tot > 0) {
-      if (dataType === 'F') {
+      if (effectiveHomogeneousType === 'F') {
         // Per FCS 3.0/3.1/3.2, $PnG applies ONLY to linear integer ($DATATYPE=I) channels, never float32
         const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
         let off = 0;
@@ -1034,7 +1064,7 @@ function parseSingleFcsDataset(
             off += 4;
           }
         }
-      } else if (dataType === 'D') {
+      } else if (effectiveHomogeneousType === 'D') {
         // Per FCS 3.0/3.1/3.2, $PnG applies ONLY to linear integer ($DATATYPE=I) channels, never float64
         const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
         let off = 0;
@@ -1055,7 +1085,7 @@ function parseSingleFcsDataset(
             }
           }
         }
-      } else if (dataType === 'I') {
+      } else if (effectiveHomogeneousType === 'I') {
         const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
         // Per FCS 3.1 §3.2.25, mask integer ADC data to ceil(log2($PnR)) bits whenever ceil(log2($PnR)) < $PnB
         const masks: Array<bigint | null> = channels.map((ch) => {
@@ -1113,7 +1143,116 @@ function parseSingleFcsDataset(
             }
           }
         }
-      } else if (dataType === 'A') {
+      } else if (isBinaryLayout) {
+        // FCS 3.2 §3.2.21 mixed-type binary dispatch ($PnDATATYPE combining F / D / I channels).
+        // $PnR bitmasking and $PnE / $PnG scaling apply ONLY to integer ('I') channels.
+        const view = new DataView(bytes.buffer, bytes.byteOffset + absBeginData, availBytes);
+        const KIND_F32 = 0;
+        const KIND_F64 = 1;
+        const KIND_U8 = 2;
+        const KIND_U16 = 3;
+        const KIND_U24 = 4;
+        const KIND_U32 = 5;
+        const KIND_U64 = 6;
+        const chKinds = new Uint8Array(par);
+        const masks: Array<bigint | null> = new Array(par).fill(null);
+        const invGains = new Float64Array(par);
+        invGains.fill(1);
+        for (let c = 0; c < par; c++) {
+          const dt = paramDataTypes[c];
+          const bits = paramBitWidths[c];
+          if (dt === 'F') {
+            chKinds[c] = KIND_F32;
+          } else if (dt === 'D') {
+            chKinds[c] = KIND_F64;
+          } else {
+            chKinds[c] =
+              bits === 8
+                ? KIND_U8
+                : bits === 16
+                  ? KIND_U16
+                  : bits === 24
+                    ? KIND_U24
+                    : bits === 32
+                      ? KIND_U32
+                      : KIND_U64;
+            const ch = channels[c];
+            const rounded = Math.round(ch.range);
+            if (Number.isSafeInteger(rounded) && rounded > 1) {
+              const maskBits = ceilLog2BigInt(BigInt(rounded));
+              if (maskBits > 0n && maskBits < BigInt(ch.bits)) {
+                masks[c] = (1n << maskBits) - 1n;
+              }
+            }
+            if (ch.amplification[0] === 0 && ch.gain > 0 && ch.gain !== 1) {
+              invGains[c] = 1 / ch.gain;
+            }
+          }
+        }
+        let off = 0;
+        for (let e = 0; e < tot; e++) {
+          for (let c = 0; c < par; c++) {
+            const kind = chKinds[c];
+            if (kind === KIND_F32) {
+              const v = view.getFloat32(off, isLittleEndian);
+              off += 4;
+              if (!Number.isFinite(v)) nonFiniteValueCount++;
+              columns[c][e] = v;
+            } else if (kind === KIND_F64) {
+              const v64 = view.getFloat64(off, isLittleEndian);
+              off += 8;
+              if (!Number.isFinite(v64)) {
+                nonFiniteValueCount++;
+                columns[c][e] = v64;
+              } else {
+                const v32 = Math.fround(v64);
+                if (!Number.isFinite(v32)) {
+                  float64OverflowCount++;
+                  nonFiniteValueCount++;
+                }
+                columns[c][e] = v32;
+              }
+            } else {
+              const mask = masks[c];
+              let rawVal = 0;
+              if (kind === KIND_U8) {
+                rawVal = view.getUint8(off);
+                off += 1;
+                if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+              } else if (kind === KIND_U16) {
+                rawVal = view.getUint16(off, isLittleEndian);
+                off += 2;
+                if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+              } else if (kind === KIND_U24) {
+                rawVal = isLittleEndian
+                  ? view.getUint8(off) | (view.getUint8(off + 1) << 8) | (view.getUint8(off + 2) << 16)
+                  : (view.getUint8(off) << 16) | (view.getUint8(off + 1) << 8) | view.getUint8(off + 2);
+                off += 3;
+                if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+              } else if (kind === KIND_U32) {
+                rawVal = view.getUint32(off, isLittleEndian);
+                off += 4;
+                if (mask !== null) rawVal = (rawVal & Number(mask)) >>> 0;
+              } else {
+                let bigVal = view.getBigUint64(off, isLittleEndian);
+                off += 8;
+                if (mask !== null) bigVal &= mask;
+                rawVal = Number(bigVal);
+              }
+              const [f1, f2] = channels[c].amplification;
+              if (f1 > 0) {
+                const f2Eff = f2 > 0 ? f2 : 1;
+                const exp = (f1 * rawVal) / channels[c].range;
+                const decoded = exp > 38 ? 3.4e38 : f2Eff * Math.pow(10, exp);
+                columns[c][e] = Number.isFinite(decoded) ? decoded : 3.4e38;
+              } else {
+                const invGain = invGains[c];
+                columns[c][e] = invGain === 1 ? rawVal : rawVal * invGain;
+              }
+            }
+          }
+        }
+      } else {
         const asciiData = decodeAscii(bytes, absBeginData, absEndData);
         const allFixed = paramBitWidths.every((b) => b > 0);
         const invGains = channels.map((ch) =>
@@ -1466,8 +1605,21 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     dataset.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
     dataset.keywords.FLOWCYTO_UNMIXED?.toLowerCase() === 'true' ||
     Boolean(dataset.keywords.FLOWCYTO_BATCH_NORMALIZED);
+  const kwUpperLookup = buildKeywordLookupMap(dataset.keywords);
+  const distinctChannelDataTypes = new Set<string>();
+  for (let i = 0; i < dataset.channels.length; i++) {
+    const ch = dataset.channels[i];
+    const chDt =
+      ch.dataType ??
+      kwUpperLookup.get(`$P${i + 1}DATATYPE`)?.trim().toUpperCase() ??
+      (dataset.dataType ?? 'F');
+    if (chDt) distinctChannelDataTypes.add(chDt);
+  }
+  const hasHeterogeneousChannelTypes = distinctChannelDataTypes.size > 1;
   const defaultDataType: FcsDataType =
-    hasFloatTransform && dataset.dataType !== 'D' ? 'F' : (dataset.dataType ?? 'F');
+    hasHeterogeneousChannelTypes || (hasFloatTransform && dataset.dataType !== 'D')
+      ? 'F'
+      : (dataset.dataType ?? 'F');
   const dataType: FcsDataType = options.dataType ?? defaultDataType;
   const byteOrder: FcsByteOrder = options.byteOrder ?? dataset.byteOrder ?? 'LE';
   let delimiter = options.delimiter ?? dataset.delimiter ?? '/';
@@ -1642,6 +1794,9 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
         deleteKw(`$P${idx}L`);
       }
     }
+
+    // Strip per-channel $PnDATATYPE since writeFcs always emits a homogeneous DATA layout matching $DATATYPE
+    deleteKw(`$P${idx}DATATYPE`);
 
     if (dataType === 'F') {
       setKw(`$P${idx}B`, '32');

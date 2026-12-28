@@ -1,8 +1,8 @@
 use crate::vault::{
-    is_supported_fcs_version, parse_fcs_byte_order, parse_fcs_text_keywords,
-    parse_header_offset_u64, read_bounded_regular_file, resolve_fcs_data_bounds,
-    resolve_stext_bounds, validate_fcs_float32_channels, FcsStreamReader, VaultError,
-    MAX_FCS_PAR, MAX_FCS_TEXT_BYTES,
+    decode_fcs_channel_value, is_supported_fcs_version, parse_fcs_byte_order,
+    parse_fcs_text_keywords, parse_header_offset_u64, read_bounded_regular_file,
+    resolve_fcs_data_bounds_with_stride, resolve_stext_bounds, validate_fcs_binary_channels,
+    FcsStreamReader, VaultError, MAX_FCS_PAR, MAX_FCS_TEXT_BYTES,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -156,9 +156,9 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .get("$DATATYPE")
         .map(|s| s.trim().to_ascii_uppercase())
         .unwrap_or_default();
-    if datatype != "F" {
+    if !matches!(datatype.as_str(), "F" | "D" | "I") {
         return Err(AccelError::InvalidFcs(format!(
-            "Rayon fast path requires $DATATYPE=F (float32), got '{datatype}'"
+            "Rayon fast path requires binary $DATATYPE F/D/I, got '{datatype}'"
         )));
     }
 
@@ -192,9 +192,10 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .map_err(|_| AccelError::InvalidFcs("invalid $TOT".to_string()))?;
 
     let little_endian = parse_fcs_byte_order(&keywords)?;
-    let channels_meta = validate_fcs_float32_channels(&keywords, par)?;
+    let (channel_layouts, stride, all_float32) =
+        validate_fcs_binary_channels(&keywords, par, &datatype)?;
 
-    let (data_start_u64, _data_end_u64, expected_bytes_u64) = resolve_fcs_data_bounds(
+    let (data_start_u64, _data_end_u64, expected_bytes_u64) = resolve_fcs_data_bounds_with_stride(
         header_data_start,
         header_data_end,
         text_start,
@@ -203,6 +204,7 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         &keywords,
         tot,
         par,
+        stride as u64,
         file_len,
     )?;
 
@@ -214,14 +216,14 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         .checked_add(expected_bytes)
         .ok_or_else(|| AccelError::InvalidFcs("DATA offset overflow".to_string()))?;
 
-    let channels: Vec<ChannelInfo> = channels_meta
-        .into_iter()
+    let channels: Vec<ChannelInfo> = channel_layouts
+        .iter()
         .enumerate()
-        .map(|(index, (name, stain, range))| ChannelInfo {
+        .map(|(index, layout)| ChannelInfo {
             index,
-            name,
-            stain,
-            range,
+            name: layout.name.clone(),
+            stain: layout.stain.clone(),
+            range: layout.range,
         })
         .collect();
 
@@ -229,30 +231,84 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
         (0..par).map(|_| Vec::new()).collect()
     } else {
         let data_slice = &bytes[data_start..data_end_exclusive];
-        let stride = par * 4;
         const EVENT_CHUNK: usize = 16_384;
-        if tot <= EVENT_CHUNK {
+        if all_float32 {
+            if tot <= EVENT_CHUNK {
+                let mut cols: Vec<Vec<f32>> = (0..par).map(|_| Vec::with_capacity(tot)).collect();
+                let mut off = 0usize;
+                for _ in 0..tot {
+                    for col in &mut cols {
+                        let raw = [
+                            data_slice[off],
+                            data_slice[off + 1],
+                            data_slice[off + 2],
+                            data_slice[off + 3],
+                        ];
+                        col.push(if little_endian {
+                            f32::from_le_bytes(raw)
+                        } else {
+                            f32::from_be_bytes(raw)
+                        });
+                        off += 4;
+                    }
+                }
+                cols
+            } else {
+                // Chunk-parallel sequential decode (1x DRAM pass instead of par*x strided scans).
+                let num_chunks = tot.div_ceil(EVENT_CHUNK);
+                let chunk_cols: Vec<Vec<Vec<f32>>> = (0..num_chunks)
+                    .into_par_iter()
+                    .map(|chunk_idx| {
+                        let start_ev = chunk_idx * EVENT_CHUNK;
+                        let end_ev = (start_ev + EVENT_CHUNK).min(tot);
+                        let count = end_ev - start_ev;
+                        let mut local: Vec<Vec<f32>> =
+                            (0..par).map(|_| Vec::with_capacity(count)).collect();
+                        let mut off = start_ev * stride;
+                        for _ in 0..count {
+                            for col in &mut local {
+                                let raw = [
+                                    data_slice[off],
+                                    data_slice[off + 1],
+                                    data_slice[off + 2],
+                                    data_slice[off + 3],
+                                ];
+                                col.push(if little_endian {
+                                    f32::from_le_bytes(raw)
+                                } else {
+                                    f32::from_be_bytes(raw)
+                                });
+                                off += 4;
+                            }
+                        }
+                        local
+                    })
+                    .collect();
+
+                let mut cols: Vec<Vec<f32>> = (0..par).map(|_| Vec::with_capacity(tot)).collect();
+                for chunk in chunk_cols {
+                    for (dest, src) in cols.iter_mut().zip(chunk.into_iter()) {
+                        dest.extend_from_slice(&src);
+                    }
+                }
+                cols
+            }
+        } else if tot <= EVENT_CHUNK {
             let mut cols: Vec<Vec<f32>> = (0..par).map(|_| Vec::with_capacity(tot)).collect();
             let mut off = 0usize;
             for _ in 0..tot {
-                for col in &mut cols {
-                    let raw = [
-                        data_slice[off],
-                        data_slice[off + 1],
-                        data_slice[off + 2],
-                        data_slice[off + 3],
-                    ];
-                    col.push(if little_endian {
-                        f32::from_le_bytes(raw)
-                    } else {
-                        f32::from_be_bytes(raw)
-                    });
-                    off += 4;
+                for (col, layout) in cols.iter_mut().zip(channel_layouts.iter()) {
+                    col.push(decode_fcs_channel_value(
+                        data_slice,
+                        off,
+                        layout,
+                        little_endian,
+                    ));
+                    off += layout.byte_width;
                 }
             }
             cols
         } else {
-            // Chunk-parallel sequential decode (1x DRAM pass instead of par*x strided scans).
             let num_chunks = tot.div_ceil(EVENT_CHUNK);
             let chunk_cols: Vec<Vec<Vec<f32>>> = (0..num_chunks)
                 .into_par_iter()
@@ -264,19 +320,14 @@ pub fn parse_fcs31_bytes(bytes: &[u8]) -> Result<ParsedFcs31, AccelError> {
                         (0..par).map(|_| Vec::with_capacity(count)).collect();
                     let mut off = start_ev * stride;
                     for _ in 0..count {
-                        for col in &mut local {
-                            let raw = [
-                                data_slice[off],
-                                data_slice[off + 1],
-                                data_slice[off + 2],
-                                data_slice[off + 3],
-                            ];
-                            col.push(if little_endian {
-                                f32::from_le_bytes(raw)
-                            } else {
-                                f32::from_be_bytes(raw)
-                            });
-                            off += 4;
+                        for (col, layout) in local.iter_mut().zip(channel_layouts.iter()) {
+                            col.push(decode_fcs_channel_value(
+                                data_slice,
+                                off,
+                                layout,
+                                little_endian,
+                            ));
+                            off += layout.byte_width;
                         }
                     }
                     local
@@ -1140,5 +1191,154 @@ mod tests {
             parse_fcs31_bytes(&truncated),
             Err(AccelError::InvalidFcs(_))
         ));
+    }
+
+    #[test]
+    fn parses_fcs32_mixed_pn_datatype_f_i_d_le_and_be_with_mask_and_scaling() {
+        for little_endian in [true, false] {
+            let delimiter = '/';
+            let mut kw: BTreeMap<String, String> = BTreeMap::new();
+            kw.insert("$BEGINANALYSIS".into(), "0".into());
+            kw.insert("$ENDANALYSIS".into(), "0".into());
+            kw.insert("$BEGINSTEXT".into(), "0".into());
+            kw.insert("$ENDSTEXT".into(), "0".into());
+            kw.insert(
+                "$BYTEORD".into(),
+                if little_endian {
+                    "1,2,3,4".into()
+                } else {
+                    "4,3,2,1".into()
+                },
+            );
+            kw.insert("$DATATYPE".into(), "F".into());
+            kw.insert("$MODE".into(), "L".into());
+            kw.insert("$NEXTDATA".into(), "0".into());
+            kw.insert("$PAR".into(), "5".into());
+            kw.insert("$TOT".into(), "3".into());
+
+            // P1: float32 ($PnG=4 MUST be ignored on float32!)
+            kw.insert("$P1N".into(), "FSC-A".into());
+            kw.insert("$P1B".into(), "32".into());
+            kw.insert("$P1E".into(), "0,0".into());
+            kw.insert("$P1R".into(), "262144".into());
+            kw.insert("$P1G".into(), "4".into());
+            kw.insert("$P1DATATYPE".into(), "F".into());
+
+            // P2: uint32 ($PnR=4294967296 -> no mask, linear unscaled)
+            kw.insert("$P2N".into(), "EventLabel".into());
+            kw.insert("$P2B".into(), "32".into());
+            kw.insert("$P2E".into(), "0,0".into());
+            kw.insert("$P2R".into(), "4294967296".into());
+            kw.insert("$P2DATATYPE".into(), "I".into());
+
+            // P3: uint16 with $PnR=1024 (10-bit mask = 0x3FF) and $PnG=2
+            kw.insert("$P3N".into(), "ADC-Gain".into());
+            kw.insert("$P3B".into(), "16".into());
+            kw.insert("$P3E".into(), "0,0".into());
+            kw.insert("$P3R".into(), "1024".into());
+            kw.insert("$P3G".into(), "2".into());
+            kw.insert("$P3DATATYPE".into(), "I".into());
+
+            // P4: uint16 with $PnE=4,1 log amplification ($PnR=1024)
+            kw.insert("$P4N".into(), "FL-Log".into());
+            kw.insert("$P4B".into(), "16".into());
+            kw.insert("$P4E".into(), "4,1".into());
+            kw.insert("$P4R".into(), "1024".into());
+            kw.insert("$P4DATATYPE".into(), "I".into());
+
+            // P5: float64 ($PnG=5 MUST be ignored on float64!)
+            kw.insert("$P5N".into(), "Time-F64".into());
+            kw.insert("$P5B".into(), "64".into());
+            kw.insert("$P5E".into(), "0,0".into());
+            kw.insert("$P5R".into(), "1000000".into());
+            kw.insert("$P5G".into(), "5".into());
+            kw.insert("$P5DATATYPE".into(), "D".into());
+
+            // Stride = 4 + 4 + 2 + 2 + 8 = 20 bytes per event, 3 events = 60 bytes
+            let p1_vals = [1234.5_f32, -42.25_f32, 98765.0_f32];
+            let p2_vals = [1_u32, 402_653_272_u32, 3_186_724_541_u32];
+            // Upper garbage bits (0xFC00) must be masked off to 10-bit 0x03FF before / 2.0
+            let p3_raw = [0xF000_u16 | 100, 0xFC00_u16 | 512, 0x8000_u16 | 1023];
+            let p4_raw = [0_u16, 256_u16, 512_u16]; // 10^(4*raw/1024) => 1, 10, 100
+            let p5_vals = [0.25_f64, 12345.5_f64, -999.125_f64];
+
+            let mut data_bytes = Vec::with_capacity(60);
+            for e in 0..3 {
+                if little_endian {
+                    data_bytes.extend_from_slice(&p1_vals[e].to_le_bytes());
+                    data_bytes.extend_from_slice(&p2_vals[e].to_le_bytes());
+                    data_bytes.extend_from_slice(&p3_raw[e].to_le_bytes());
+                    data_bytes.extend_from_slice(&p4_raw[e].to_le_bytes());
+                    data_bytes.extend_from_slice(&p5_vals[e].to_le_bytes());
+                } else {
+                    data_bytes.extend_from_slice(&p1_vals[e].to_be_bytes());
+                    data_bytes.extend_from_slice(&p2_vals[e].to_be_bytes());
+                    data_bytes.extend_from_slice(&p3_raw[e].to_be_bytes());
+                    data_bytes.extend_from_slice(&p4_raw[e].to_be_bytes());
+                    data_bytes.extend_from_slice(&p5_vals[e].to_be_bytes());
+                }
+            }
+
+            let text_start = 256usize;
+            let mut begin_data = 0usize;
+            let mut end_data = 0usize;
+            let mut text_bytes = Vec::new();
+            for _ in 0..8 {
+                kw.insert("$BEGINDATA".into(), begin_data.to_string());
+                kw.insert("$ENDDATA".into(), end_data.to_string());
+                let mut text = String::from("/");
+                for (k, v) in &kw {
+                    text.push_str(k);
+                    text.push(delimiter);
+                    text.push_str(v);
+                    text.push(delimiter);
+                }
+                text_bytes = text.into_bytes();
+                let text_end = text_start + text_bytes.len() - 1;
+                let next_begin = text_end + 1;
+                let next_end = next_begin + data_bytes.len() - 1;
+                if next_begin == begin_data && next_end == end_data {
+                    break;
+                }
+                begin_data = next_begin;
+                end_data = next_end;
+            }
+            let text_end = text_start + text_bytes.len() - 1;
+            let header = format!(
+                "FCS3.2    {:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
+                text_start, text_end, begin_data, end_data, 0, 0
+            );
+            let mut out = vec![b' '; begin_data + data_bytes.len()];
+            out[..header.len()].copy_from_slice(header.as_bytes());
+            out[text_start..=text_end].copy_from_slice(&text_bytes);
+            out[begin_data..].copy_from_slice(&data_bytes);
+
+            let parsed = parse_fcs31_bytes(&out).unwrap();
+            assert_eq!(parsed.version, "FCS3.2");
+            assert_eq!(parsed.event_count, 3);
+            assert_eq!(parsed.channels.len(), 5);
+            assert_eq!(parsed.columns[0], p1_vals);
+            assert_eq!(
+                parsed.columns[1],
+                vec![1_f32, 402_653_272_u32 as f32, 3_186_724_541_u32 as f32]
+            );
+            assert_eq!(parsed.columns[2], vec![50.0_f32, 256.0_f32, 511.5_f32]);
+            assert!((parsed.columns[3][0] - 1.0_f32).abs() < 1e-5);
+            assert!((parsed.columns[3][1] - 10.0_f32).abs() < 1e-4);
+            assert!((parsed.columns[3][2] - 100.0_f32).abs() < 1e-3);
+            assert_eq!(parsed.columns[4], vec![0.25_f32, 12345.5_f32, -999.125_f32]);
+
+            // Verify FcsStreamReader / summarize_fcs31_file parity on mixed-type FCS 3.2
+            let dir = tempfile::tempdir().unwrap();
+            let fcs_path = dir.path().join("mixed_fcs32.fcs");
+            std::fs::write(&fcs_path, &out).unwrap();
+            let mem_sum = summarize_fcs31(&parsed);
+            let stream_sum = summarize_fcs31_file(&fcs_path).unwrap();
+            for c in 0..5 {
+                assert!((stream_sum.channels[c].mean - mem_sum.channels[c].mean).abs() < 1e-9);
+                assert!((stream_sum.channels[c].min - mem_sum.channels[c].min).abs() < 1e-9);
+                assert!((stream_sum.channels[c].max - mem_sum.channels[c].max).abs() < 1e-9);
+            }
+        }
     }
 }

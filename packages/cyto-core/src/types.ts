@@ -20,6 +20,8 @@ export interface ChannelMeta {
   range: number;
   /** Bit width ($PnB) */
   bits: number;
+  /** Per-channel data type ($PnDATATYPE, FCS 3.2 §3.2.21), falling back to global $DATATYPE */
+  dataType?: FcsDataType;
   /** Amplification type ($PnE) e.g. "0,0" or "4,0.1" */
   amplification: [number, number];
   /** Amplifier gain ($PnG) */

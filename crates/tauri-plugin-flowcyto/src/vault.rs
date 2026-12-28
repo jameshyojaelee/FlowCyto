@@ -143,18 +143,21 @@ pub struct FcsStreamHeader {
     pub keywords: BTreeMap<String, String>,
 }
 
-/// Streaming FCS 3.x float32 reader backed by a buffered file handle so multi-million-event
+/// Streaming FCS 3.x binary listmode reader backed by a buffered file handle so multi-million-event
 /// datasets can be processed incrementally without loading the entire file into RAM.
 pub struct FcsStreamReader {
     reader: BufReader<File>,
     header: FcsStreamHeader,
+    channel_layouts: Vec<FcsChannelLayout>,
+    stride: usize,
+    all_float32: bool,
     events_read: usize,
 }
 
 impl FcsStreamReader {
-    /// Opens an `.fcs` file at `path` for streaming chunked float32 reads, validating regular-file
-    /// metadata, header/TEXT/STEXT bounds, `$MODE=L`, `$DATATYPE=F`, `$PnB=32`, `$BYTEORD`, and
-    /// strict non-zero `$BEGINDATA` resolution.
+    /// Opens an `.fcs` file at `path` for streaming chunked binary reads, validating regular-file
+    /// metadata, header/TEXT/STEXT bounds, `$MODE=L`, `$DATATYPE` (`F`/`D`/`I`) and per-channel
+    /// `$PnDATATYPE` (FCS 3.2 §3.2.21), `$PnB`, `$BYTEORD`, and strict non-zero `$BEGINDATA` resolution.
     pub(crate) fn open_file(path: &Path) -> Result<Self, VaultError> {
         let file = open_regular_file_nofollow(path)?;
         let meta = file.metadata()?;
@@ -233,9 +236,9 @@ impl FcsStreamReader {
             .get("$DATATYPE")
             .map(|s| s.trim().to_ascii_uppercase())
             .unwrap_or_default();
-        if datatype != "F" {
+        if !matches!(datatype.as_str(), "F" | "D" | "I") {
             return Err(VaultError::FcsFormat(format!(
-                "streaming reader supports float32 ($DATATYPE=F), got '{datatype}'"
+                "streaming reader supports binary $DATATYPE F/D/I, got '{datatype}'"
             )));
         }
 
@@ -277,9 +280,10 @@ impl FcsStreamReader {
             .map_err(|_| VaultError::FcsFormat("invalid $TOT".to_string()))?;
 
         let little_endian = parse_fcs_byte_order(&keywords)?;
-        let channels_meta = validate_fcs_float32_channels(&keywords, par)?;
+        let (channel_layouts, stride, all_float32) =
+            validate_fcs_binary_channels(&keywords, par, &datatype)?;
 
-        let (data_start, data_end, _expected_bytes) = resolve_fcs_data_bounds(
+        let (data_start, data_end, _expected_bytes) = resolve_fcs_data_bounds_with_stride(
             header_data_start,
             header_data_end,
             text_start,
@@ -288,16 +292,17 @@ impl FcsStreamReader {
             &keywords,
             tot,
             par,
+            stride as u64,
             file_len,
         )?;
 
         let mut channel_names = Vec::with_capacity(par);
         let mut channel_stains = Vec::with_capacity(par);
         let mut channel_ranges = Vec::with_capacity(par);
-        for (name, stain, range) in channels_meta {
-            channel_names.push(name);
-            channel_stains.push(stain);
-            channel_ranges.push(range);
+        for layout in &channel_layouts {
+            channel_names.push(layout.name.clone());
+            channel_stains.push(layout.stain.clone());
+            channel_ranges.push(layout.range);
         }
 
         if tot > 0 {
@@ -318,6 +323,9 @@ impl FcsStreamReader {
                 data_end,
                 keywords,
             },
+            channel_layouts,
+            stride,
+            all_float32,
             events_read: 0,
         })
     }
@@ -353,11 +361,9 @@ impl FcsStreamReader {
         }
 
         let par = self.header.channel_count;
-        let stride = par
-            .checked_mul(4)
-            .ok_or_else(|| VaultError::FcsFormat("stride byte size overflow".to_string()))?;
+        let stride = self.stride;
         if stride == 0 {
-            return Err(VaultError::FcsFormat("invalid zero channel count".to_string()));
+            return Err(VaultError::FcsFormat("invalid zero channel stride".to_string()));
         }
         let max_events_by_bytes = (MAX_FCS_STREAM_CHUNK_BYTES / stride).max(1);
         let to_read = remaining.min(max_events).min(max_events_by_bytes);
@@ -372,21 +378,30 @@ impl FcsStreamReader {
         let little = self.header.little_endian;
 
         let mut offset = 0usize;
-        for _ in 0..to_read {
-            for col in &mut columns {
-                let raw = [
-                    buf[offset],
-                    buf[offset + 1],
-                    buf[offset + 2],
-                    buf[offset + 3],
-                ];
-                let val = if little {
-                    f32::from_le_bytes(raw)
-                } else {
-                    f32::from_be_bytes(raw)
-                };
-                col.push(val);
-                offset += 4;
+        if self.all_float32 {
+            for _ in 0..to_read {
+                for col in &mut columns {
+                    let raw = [
+                        buf[offset],
+                        buf[offset + 1],
+                        buf[offset + 2],
+                        buf[offset + 3],
+                    ];
+                    let val = if little {
+                        f32::from_le_bytes(raw)
+                    } else {
+                        f32::from_be_bytes(raw)
+                    };
+                    col.push(val);
+                    offset += 4;
+                }
+            }
+        } else {
+            for _ in 0..to_read {
+                for (col, layout) in columns.iter_mut().zip(self.channel_layouts.iter()) {
+                    col.push(decode_fcs_channel_value(&buf, offset, layout, little));
+                    offset += layout.byte_width;
+                }
             }
         }
 
@@ -854,30 +869,231 @@ pub(crate) fn parse_fcs_byte_order(keywords: &BTreeMap<String, String>) -> Resul
         .unwrap_or("1,2,3,4");
     let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     match compact.as_str() {
-        "1,2,3,4" => Ok(true),
-        "4,3,2,1" => Ok(false),
+        "1,2,3,4" | "1,2" | "1,2,3,4,5,6,7,8" | "1" => Ok(true),
+        "4,3,2,1" | "2,1" | "8,7,6,5,4,3,2,1" => Ok(false),
         other => Err(VaultError::FcsFormat(format!(
             "unsupported $BYTEORD: '{other}'"
         ))),
     }
 }
 
-pub(crate) fn validate_fcs_float32_channels(
-    keywords: &BTreeMap<String, String>,
-    par: usize,
-) -> Result<Vec<(String, Option<String>, f64)>, VaultError> {
-    let mut channels = Vec::with_capacity(par);
-    for i in 1..=par {
-        if let Some(bits_raw) = keywords.get(&format!("$P{i}B")) {
-            let bits: usize = bits_raw.trim().parse().map_err(|_| {
-                VaultError::FcsFormat(format!("invalid $P{i}B='{}' for $DATATYPE=F", bits_raw.trim()))
-            })?;
-            if bits != 32 {
-                return Err(VaultError::FcsFormat(format!(
-                    "unsupported $P{i}B='{bits}' for $DATATYPE=F (expected 32)"
-                )));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FcsChannelDataType {
+    Float32,
+    Float64,
+    Uint8,
+    Uint16,
+    Uint24,
+    Uint32,
+    Uint64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FcsChannelLayout {
+    pub name: String,
+    pub stain: Option<String>,
+    pub range: f64,
+    pub data_type: FcsChannelDataType,
+    pub byte_width: usize,
+    pub int_mask: Option<u64>,
+    pub amp_f1: f64,
+    pub amp_f2: f64,
+    pub inv_gain: f64,
+}
+
+#[inline]
+pub(crate) fn decode_fcs_channel_value(
+    buf: &[u8],
+    off: usize,
+    layout: &FcsChannelLayout,
+    little_endian: bool,
+) -> f32 {
+    match layout.data_type {
+        FcsChannelDataType::Float32 => {
+            let raw = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+            if little_endian {
+                f32::from_le_bytes(raw)
+            } else {
+                f32::from_be_bytes(raw)
             }
         }
+        FcsChannelDataType::Float64 => {
+            let raw = [
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ];
+            let v64 = if little_endian {
+                f64::from_le_bytes(raw)
+            } else {
+                f64::from_be_bytes(raw)
+            };
+            v64 as f32
+        }
+        FcsChannelDataType::Uint8
+        | FcsChannelDataType::Uint16
+        | FcsChannelDataType::Uint24
+        | FcsChannelDataType::Uint32
+        | FcsChannelDataType::Uint64 => {
+            let mut raw_u64 = match layout.data_type {
+                FcsChannelDataType::Uint8 => buf[off] as u64,
+                FcsChannelDataType::Uint16 => {
+                    let b = [buf[off], buf[off + 1]];
+                    (if little_endian {
+                        u16::from_le_bytes(b)
+                    } else {
+                        u16::from_be_bytes(b)
+                    }) as u64
+                }
+                FcsChannelDataType::Uint24 => {
+                    if little_endian {
+                        (buf[off] as u64)
+                            | ((buf[off + 1] as u64) << 8)
+                            | ((buf[off + 2] as u64) << 16)
+                    } else {
+                        ((buf[off] as u64) << 16)
+                            | ((buf[off + 1] as u64) << 8)
+                            | (buf[off + 2] as u64)
+                    }
+                }
+                FcsChannelDataType::Uint32 => {
+                    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+                    (if little_endian {
+                        u32::from_le_bytes(b)
+                    } else {
+                        u32::from_be_bytes(b)
+                    }) as u64
+                }
+                FcsChannelDataType::Uint64 => {
+                    let b = [
+                        buf[off],
+                        buf[off + 1],
+                        buf[off + 2],
+                        buf[off + 3],
+                        buf[off + 4],
+                        buf[off + 5],
+                        buf[off + 6],
+                        buf[off + 7],
+                    ];
+                    if little_endian {
+                        u64::from_le_bytes(b)
+                    } else {
+                        u64::from_be_bytes(b)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            if let Some(mask) = layout.int_mask {
+                raw_u64 &= mask;
+            }
+            let raw_f64 = raw_u64 as f64;
+            if layout.amp_f1 > 0.0 {
+                let f2_eff = if layout.amp_f2 > 0.0 {
+                    layout.amp_f2
+                } else {
+                    1.0
+                };
+                let exp = (layout.amp_f1 * raw_f64) / layout.range;
+                if exp > 38.0 {
+                    3.4e38_f32
+                } else {
+                    let decoded = f2_eff * 10.0_f64.powf(exp);
+                    if decoded.is_finite() {
+                        decoded as f32
+                    } else {
+                        3.4e38_f32
+                    }
+                }
+            } else if layout.inv_gain != 1.0 {
+                (raw_f64 * layout.inv_gain) as f32
+            } else {
+                raw_f64 as f32
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_fcs_binary_channels(
+    keywords: &BTreeMap<String, String>,
+    par: usize,
+    global_datatype: &str,
+) -> Result<(Vec<FcsChannelLayout>, usize, bool), VaultError> {
+    let mut channels = Vec::with_capacity(par);
+    let mut stride = 0usize;
+    let mut all_float32 = true;
+
+    for i in 1..=par {
+        let ch_dt = keywords
+            .get(&format!("$P{i}DATATYPE"))
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| global_datatype.to_string());
+
+        if !matches!(ch_dt.as_str(), "F" | "D" | "I") {
+            return Err(VaultError::FcsFormat(format!(
+                "unsupported $P{i}DATATYPE='{ch_dt}' (expected F, D, or I)"
+            )));
+        }
+
+        let default_bits = match ch_dt.as_str() {
+            "D" => 64usize,
+            _ => 32usize,
+        };
+        let bits: usize = match keywords.get(&format!("$P{i}B")) {
+            Some(bits_raw) => bits_raw.trim().parse().map_err(|_| {
+                VaultError::FcsFormat(format!(
+                    "invalid $P{i}B='{}' for $P{i}DATATYPE={ch_dt}",
+                    bits_raw.trim()
+                ))
+            })?,
+            None => default_bits,
+        };
+
+        let (data_type, byte_width) = match ch_dt.as_str() {
+            "F" => {
+                if bits != 32 {
+                    return Err(VaultError::FcsFormat(format!(
+                        "unsupported $P{i}B='{bits}' for $P{i}DATATYPE=F (expected 32)"
+                    )));
+                }
+                (FcsChannelDataType::Float32, 4usize)
+            }
+            "D" => {
+                if bits != 64 {
+                    return Err(VaultError::FcsFormat(format!(
+                        "unsupported $P{i}B='{bits}' for $P{i}DATATYPE=D (expected 64)"
+                    )));
+                }
+                all_float32 = false;
+                (FcsChannelDataType::Float64, 8usize)
+            }
+            "I" => {
+                all_float32 = false;
+                match bits {
+                    8 => (FcsChannelDataType::Uint8, 1usize),
+                    16 => (FcsChannelDataType::Uint16, 2usize),
+                    24 => (FcsChannelDataType::Uint24, 3usize),
+                    32 => (FcsChannelDataType::Uint32, 4usize),
+                    64 => (FcsChannelDataType::Uint64, 8usize),
+                    other => {
+                        return Err(VaultError::FcsFormat(format!(
+                            "unsupported $P{i}B='{other}' for $P{i}DATATYPE=I (supported: 8, 16, 24, 32, 64)"
+                        )));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        stride = stride
+            .checked_add(byte_width)
+            .ok_or_else(|| VaultError::FcsFormat("DATA stride overflow".to_string()))?;
+
         let name = keywords
             .get(&format!("$P{i}N"))
             .map(|s| s.trim())
@@ -894,12 +1110,99 @@ pub(crate) fn validate_fcs_float32_channels(
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|r| r.is_finite() && *r > 0.0)
             .unwrap_or(262_144.0);
-        channels.push((name, stain, range));
+
+        let is_int = ch_dt == "I";
+        let (amp_f1, amp_f2, inv_gain, int_mask) = if is_int {
+            let mut amp_parts = keywords
+                .get(&format!("$P{i}E"))
+                .map(|s| s.as_str())
+                .unwrap_or("0,0")
+                .split(',');
+            let f1_parsed = amp_parts
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let f2_parsed = amp_parts
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let f1 = if f1_parsed.is_finite() && (0.0..=100.0).contains(&f1_parsed) {
+                f1_parsed
+            } else {
+                0.0
+            };
+            let f2 = if f2_parsed.is_finite() && (0.0..=1e12).contains(&f2_parsed) {
+                f2_parsed
+            } else {
+                0.0
+            };
+            let gain_parsed = keywords
+                .get(&format!("$P{i}G"))
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            let gain = if gain_parsed.is_finite() && gain_parsed > 0.0 && gain_parsed <= 1e12 {
+                gain_parsed
+            } else {
+                1.0
+            };
+            let inv_g = if f1 == 0.0 && gain != 1.0 {
+                1.0 / gain
+            } else {
+                1.0
+            };
+            let r_rounded = range.round();
+            let mask = if r_rounded.is_finite()
+                && r_rounded > 1.0
+                && r_rounded <= 9_007_199_254_740_991.0
+            {
+                let r_u64 = r_rounded as u64;
+                let mask_bits = 64 - (r_u64 - 1).leading_zeros();
+                if mask_bits > 0 && (mask_bits as usize) < bits {
+                    Some((1u64 << mask_bits) - 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (f1, f2, inv_g, mask)
+        } else {
+            (0.0, 0.0, 1.0, None)
+        };
+
+        channels.push(FcsChannelLayout {
+            name,
+            stain,
+            range,
+            data_type,
+            byte_width,
+            int_mask,
+            amp_f1,
+            amp_f2,
+            inv_gain,
+        });
     }
-    Ok(channels)
+    Ok((channels, stride, all_float32))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(crate) fn validate_fcs_float32_channels(
+    keywords: &BTreeMap<String, String>,
+    par: usize,
+) -> Result<Vec<(String, Option<String>, f64)>, VaultError> {
+    let (layouts, _, all_f32) = validate_fcs_binary_channels(keywords, par, "F")?;
+    if !all_f32 {
+        return Err(VaultError::FcsFormat(
+            "expected homogeneous float32 ($DATATYPE=F) channels".to_string(),
+        ));
+    }
+    Ok(layouts
+        .into_iter()
+        .map(|l| (l.name, l.stain, l.range))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn resolve_fcs_data_bounds(
     header_data_start: u64,
     header_data_end: u64,
@@ -909,6 +1212,36 @@ pub(crate) fn resolve_fcs_data_bounds(
     keywords: &BTreeMap<String, String>,
     tot: usize,
     par: usize,
+    file_len: u64,
+) -> Result<(u64, u64, u64), VaultError> {
+    let stride = (par as u64)
+        .checked_mul(4)
+        .ok_or_else(|| VaultError::FcsFormat("DATA stride overflow".to_string()))?;
+    resolve_fcs_data_bounds_with_stride(
+        header_data_start,
+        header_data_end,
+        text_start,
+        text_end,
+        stext_bounds,
+        keywords,
+        tot,
+        par,
+        stride,
+        file_len,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_fcs_data_bounds_with_stride(
+    header_data_start: u64,
+    header_data_end: u64,
+    text_start: u64,
+    text_end: u64,
+    stext_bounds: Option<(u64, u64)>,
+    keywords: &BTreeMap<String, String>,
+    tot: usize,
+    par: usize,
+    stride: u64,
     file_len: u64,
 ) -> Result<(u64, u64, u64), VaultError> {
     let parse_kw_offset = |key: &str| -> Result<u64, VaultError> {
@@ -973,9 +1306,6 @@ pub(crate) fn resolve_fcs_data_bounds(
         (kw_data_start, kw_data_end)
     };
 
-    let stride = (par as u64)
-        .checked_mul(4)
-        .ok_or_else(|| VaultError::FcsFormat("DATA stride overflow".to_string()))?;
     let expected_bytes = (tot as u64)
         .checked_mul(stride)
         .ok_or_else(|| VaultError::FcsFormat("DATA size overflow".to_string()))?;

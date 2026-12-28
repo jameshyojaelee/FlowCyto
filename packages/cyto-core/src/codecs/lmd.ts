@@ -135,6 +135,7 @@ export function writeLmd(
       return {
         ...ch,
         bits: 16,
+        dataType: 'I' as const,
         range: targetRange,
         gain: 1,
         amplification: [0, 0] as [number, number],
