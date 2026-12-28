@@ -135,7 +135,10 @@ export function CompensationEditor() {
                   />
                   Autofluorescence Extraction
                 </label>
-                <code>Mean RMS residual {num(s.sample.residual!, 2)}</code>
+                <code>
+                  Mean RMS residual{' '}
+                  {Number.isFinite(s.sample.residual) ? num(s.sample.residual!, 2) : 'n/a'}
+                </code>
               </>
             ) : (
               <>

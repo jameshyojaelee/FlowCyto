@@ -29,6 +29,7 @@ import {
   parseWorkspaceJson,
   publishReportToNotion,
   resolveChannelIndex,
+  resolveWorkspaceSampleGates,
   runTimeSeriesQc,
   serializeWorkspaceJson,
   sha256Hex,
@@ -1992,15 +1993,7 @@ export class FlowCytoMcpEngine {
   }
 
   private findSampleRef(ds: FcsDataset, sampleKey?: string) {
-    if (sampleKey) {
-      const byKey = this.context.workspace.samples.find(
-        (s) => s.id === sampleKey || s.filePath === sampleKey,
-      );
-      if (byKey) return byKey;
-    }
-    return this.context.workspace.samples.find(
-      (s) => s.name === ds.sampleName || s.id === ds.sampleName,
-    );
+    return resolveWorkspaceSampleGates(this.context.workspace, ds, sampleKey).sampleRef;
   }
 
   private selectCompMatrixForDataset(
@@ -2013,6 +2006,18 @@ export class FlowCytoMcpEngine {
         (m) => m.id === sampleRef.compensationId,
       );
       if (bound && canApplyCompMatrix(ds, bound)) return bound;
+    }
+    if (sampleRef?.groupId) {
+      const grp = this.context.workspace.groups.find((g) => g.id === sampleRef.groupId);
+      const grpName = grp?.name.trim().toLowerCase() ?? '';
+      if (grpName && grpName !== 'all samples') {
+        const byGroup = this.context.workspace.compensationMatrices.find(
+          (m) =>
+            canApplyCompMatrix(ds, m) &&
+            (m.name.toLowerCase().includes(grpName) || m.id.toLowerCase().includes(grpName)),
+        );
+        if (byGroup) return byGroup;
+      }
     }
     const mats = this.context.workspace.compensationMatrices;
     for (let i = mats.length - 1; i >= 0; i--) {
@@ -3812,8 +3817,13 @@ export class FlowCytoMcpEngine {
             } else if (toolName === 'verify_reproducibility') {
               const parsedVerify = TOOL_SCHEMAS.verify_reproducibility.parse(args);
               const { key, dataset: rawDs } = this.resolveDatasetEntry(parsedVerify.sampleId);
+              const resolvedSample = resolveWorkspaceSampleGates(
+                this.context.workspace,
+                rawDs,
+                key,
+              );
               const { dataset, compensated, compMatrix, unmixed, unmixingModel } =
-                this.getEvaluatedDataset(rawDs, key);
+                this.getEvaluatedDataset(rawDs, resolvedSample.sampleRef?.id ?? key);
               const relPath = this.samplePaths.get(key);
               let fileBytes: Uint8Array | undefined;
               if (relPath) {
@@ -3826,17 +3836,19 @@ export class FlowCytoMcpEngine {
                   fileBytes = undefined;
                 }
               }
-              const rootMask = parsedVerify.excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
+              const excludeQc = Boolean(parsedVerify.excludeQc);
+              const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
               rawResult = verifyGatingReproducibility({
                 dataset,
                 rawDataset: rawDs,
-                gates: this.context.workspace.gates,
-                transforms: this.context.workspace.transforms,
+                gates: resolvedSample.gates,
+                transforms: resolvedSample.transforms,
                 compensation: compensated && compMatrix ? compMatrix : undefined,
                 unmixing: unmixed && unmixingModel ? unmixingModel : undefined,
                 workspace: this.context.workspace,
                 fileBytes,
                 repeats: parsedVerify.repeats,
+                excludeQc,
                 rootMask,
               });
             } else if (toolName === 'diagnose_panel') {

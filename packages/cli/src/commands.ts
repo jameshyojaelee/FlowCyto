@@ -51,6 +51,7 @@ import {
   publishReportToNotion,
   renderAsciiPlot,
   resolveChannelIndex,
+  resolveWorkspaceSampleGates,
   runCohortStatisticalSuite,
   runFlowSom,
   runLeidenClustering,
@@ -637,18 +638,7 @@ function findWorkspaceSampleRef(
   ds: FcsDataset,
   sampleKey?: string,
 ) {
-  if (sampleKey) {
-    const base = path.basename(sampleKey);
-    const byKey = ws.samples.find(
-      (s) =>
-        s.id === sampleKey ||
-        s.filePath === sampleKey ||
-        (s.filePath && path.basename(s.filePath) === base) ||
-        s.id === base,
-    );
-    if (byKey) return byKey;
-  }
-  return ws.samples.find((s) => s.name === ds.sampleName || s.id === ds.sampleName);
+  return resolveWorkspaceSampleGates(ws, ds, sampleKey).sampleRef;
 }
 
 function selectCompMatrixForDataset(
@@ -660,6 +650,18 @@ function selectCompMatrixForDataset(
   if (sampleRef?.compensationId) {
     const bound = ws.compensationMatrices.find((m) => m.id === sampleRef.compensationId);
     if (bound && canApplyCompMatrix(ds, bound)) return bound;
+  }
+  if (sampleRef?.groupId) {
+    const grp = ws.groups.find((g) => g.id === sampleRef.groupId);
+    const grpName = grp?.name.trim().toLowerCase() ?? '';
+    if (grpName && grpName !== 'all samples') {
+      const byGroup = ws.compensationMatrices.find(
+        (m) =>
+          canApplyCompMatrix(ds, m) &&
+          (m.name.toLowerCase().includes(grpName) || m.id.toLowerCase().includes(grpName)),
+      );
+      if (byGroup) return byGroup;
+    }
   }
   for (let i = ws.compensationMatrices.length - 1; i >= 0; i--) {
     const candidate = ws.compensationMatrices[i];
@@ -2203,13 +2205,15 @@ export async function runCli(argv: string[]): Promise<number> {
         method,
         endmembers: model.endmembers,
         conditionNumber: Number(model.conditionNumber.toFixed(3)),
-        meanRmsResidual: Number(res.meanRmsResidual.toFixed(3)),
+        meanRmsResidual: Number.isFinite(res.meanRmsResidual)
+          ? Number(res.meanRmsResidual.toFixed(3))
+          : null,
         outputFile: outPath ?? null,
       };
       emitOutput(
         parsed,
         payload,
-        `Unmixed ${ds.sampleName} (${method.toUpperCase()}): ${model.endmembers.join(', ')} (RMS=${payload.meanRmsResidual})`,
+        `Unmixed ${ds.sampleName} (${method.toUpperCase()}): ${model.endmembers.join(', ')} (RMS=${payload.meanRmsResidual ?? 'n/a'})`,
       );
       return EXIT_OK;
     }
@@ -4527,10 +4531,11 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const results = files.map((fp) => {
         const { dataset: rawDs, fileBytes } = loadDatasetFileWithBytes(fp);
+        const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, path.basename(fp));
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag,
           hasExplicitWorkspace: hasExistingWs,
-          sampleKey: path.basename(fp),
+          sampleKey: resolvedSample.sampleRef?.id ?? path.basename(fp),
         });
         const ds = prep.dataset;
         const activeComp = !rawFlag && prep.compensated ? prep.compMatrix : undefined;
@@ -4540,17 +4545,22 @@ export async function runCli(argv: string[]): Promise<number> {
           file: path.basename(fp),
           compensated: !rawFlag && ds !== rawDs && prep.compensated,
           unmixed: !rawFlag && prep.unmixed,
+          ...(resolvedSample.matchedSampleKey
+            ? { matchedSampleId: resolvedSample.matchedSampleKey }
+            : {}),
+          usingSampleGates: resolvedSample.usingSampleGates,
           ...verifyGatingReproducibility({
             dataset: ds,
             rawDataset: rawDs,
-            gates: ws.gates,
-            transforms: ws.transforms,
+            gates: resolvedSample.gates,
+            transforms: resolvedSample.transforms,
             compensation: activeComp,
             unmixing: activeUnmix,
             workspace: ws,
             fileBytes,
             sampleName: path.basename(fp),
             repeats,
+            excludeQc,
             rootMask,
           }),
         };
@@ -4563,6 +4573,11 @@ export async function runCli(argv: string[]): Promise<number> {
             `  fileSha256:    ${r.fileSha256 ?? 'n/a'}`,
             `  datasetSha256: ${r.datasetSha256}`,
             `  recipeSha256:  ${r.recipeSha256}`,
+            ...(r.checks.rawBytesReplay
+              ? [
+                  `  rawReplay:     ${r.checks.rawBytesReplay.passed ? 'PASS' : 'FAIL'} · ${r.checks.rawBytesReplay.detail}`,
+                ]
+              : []),
             `  repeat (${r.repeats}x):  ${r.checks.deterministicRepeat.passed ? 'PASS' : 'FAIL'} · ${r.checks.deterministicRepeat.detail}`,
             `  workspaceJSON: ${r.checks.workspaceJsonRoundtrip.passed ? 'PASS' : 'FAIL'} · ${r.checks.workspaceJsonRoundtrip.detail}`,
             `  gatingML 2.0:  ${r.checks.gatingMlRoundtrip.passed ? 'PASS' : 'FAIL'} · ${r.checks.gatingMlRoundtrip.detail}`,

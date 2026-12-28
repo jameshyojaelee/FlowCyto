@@ -1163,15 +1163,30 @@ export function writeGatingMl(
       : '';
 
   const gateBlocks = gates
-    .map((g) =>
-      serializeGatingMlGate(g, '  ', {
+    .map((g) => {
+      const serializeOpts: SerializeGateOptions = {
         transforms,
         mode: 'gatingml',
         transformRefIds,
         ratioRefIds,
         spectrumDetToFluor,
-      }),
-    )
+      };
+      if (g.complement && g.type !== 'boolean') {
+        const innerId = allocUniqueId(`${g.id}_pos`);
+        const innerGate: GateNode = { ...g, id: innerId, complement: undefined };
+        const notGate: BooleanGateNode = {
+          id: g.id,
+          name: g.name,
+          parentId: g.parentId,
+          ...(g.color ? { color: g.color } : {}),
+          type: 'boolean',
+          op: 'NOT',
+          refs: [innerId],
+        };
+        return `${serializeGatingMlGate(innerGate, '  ', serializeOpts)}\n${serializeGatingMlGate(notGate, '  ', serializeOpts)}`;
+      }
+      return serializeGatingMlGate(g, '  ', serializeOpts);
+    })
     .join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>

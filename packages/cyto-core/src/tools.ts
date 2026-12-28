@@ -72,7 +72,7 @@ import {
 } from './gating.js';
 import { runTimeSeriesQc } from './qc.js';
 import { computeMaskDigest, computePopulationStats } from './stats.js';
-import { verifyGatingReproducibility } from './verify.js';
+import { resolveWorkspaceSampleGates, verifyGatingReproducibility } from './verify.js';
 import type {
   CompensationMatrix,
   FcsDataset,
@@ -916,7 +916,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         endmembers: model.endmembers,
         detectors: model.detectors,
         conditionNumber: Number(model.conditionNumber.toFixed(3)),
-        meanRmsResidual: Number(res.meanRmsResidual.toFixed(3)),
+        meanRmsResidual: Number.isFinite(res.meanRmsResidual)
+          ? Number(res.meanRmsResidual.toFixed(3))
+          : Number.NaN,
       };
     },
   },
@@ -1926,15 +1928,21 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
     inputSchema: TOOL_SCHEMAS.verify_reproducibility,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
+      const resolvedSample = resolveWorkspaceSampleGates(
+        ctx.workspace,
+        ds,
+        input.sampleId ?? ctx.activeSampleId,
+      );
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : undefined;
       return verifyGatingReproducibility({
         dataset: ds,
-        gates: ctx.workspace.gates,
-        transforms: ctx.workspace.transforms,
+        gates: resolvedSample.gates,
+        transforms: resolvedSample.transforms,
         compensation: ctx.workspace.compensationMatrices.at(-1),
         unmixing: ctx.workspace.unmixingModels.at(-1),
         workspace: ctx.workspace,
         repeats: input.repeats,
+        excludeQc: Boolean(input.excludeQc),
         rootMask,
       });
     },

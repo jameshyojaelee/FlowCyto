@@ -3087,11 +3087,20 @@ export function unmixSpectral(
     spillover: undefined,
   };
 
+  const meanRmsResidual = validRmsCount > 0 ? sumRms / validRmsCount : Number.NaN;
+  if (validRmsCount === 0) {
+    warnings.push(
+      n === 0
+        ? 'No events to unmix; meanRmsResidual is NaN.'
+        : 'No finite per-event RMS residuals were computed (all events had detector dropouts or unobservable endmembers); meanRmsResidual is NaN.',
+    );
+  }
+
   return {
     dataset: outDataset,
     method,
     rmsResiduals,
-    meanRmsResidual: validRmsCount > 0 ? sumRms / validRmsCount : 0,
+    meanRmsResidual,
     conditionNumber: fullConditionNumber,
     unobservableEventCount,
     warnings,
