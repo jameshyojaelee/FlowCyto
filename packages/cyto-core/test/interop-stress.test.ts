@@ -468,8 +468,8 @@ describe('Interop stress-test regressions (FlowJo v10/v9, Gating-ML 2.0/1.5, Mat
 
       const doc = parseGatingMl(gml2);
 
-      // Hyperlog mapped to Logicle with boundMin/boundMax
-      expect(doc.transforms.tx_hyper?.type).toBe('logicle');
+      // Native Bagwell Hyperlog preserved with boundMin/boundMax
+      expect(doc.transforms.tx_hyper?.type).toBe('hyperlog');
       expect(doc.transforms.tx_hyper?.boundMin).toBeCloseTo(0.05, 6);
       expect(doc.transforms.tx_hyper?.boundMax).toBeCloseTo(0.95, 6);
 
@@ -520,10 +520,11 @@ describe('Interop stress-test regressions (FlowJo v10/v9, Gating-ML 2.0/1.5, Mat
       expect(ratGate.type === 'range' && ratGate.xChannel).toContain('fratio(');
       expect(ratGate.type === 'range' && ratGate.xChannel).not.toBe('X');
 
-      // use-as-complement lowered to NOT helper with complement: true
-      const compHelper = doc.gates.find((g) => g.complement === true);
+      // use-as-complement lowered to a single NOT helper (no double-negation complement: true)
+      const compHelper = doc.gates.find((g) => g.id === 'bool_comp__comp_1');
       expect(compHelper).toBeDefined();
       expect(compHelper?.type === 'boolean' && compHelper.op).toBe('NOT');
+      expect(compHelper?.complement).toBeUndefined();
 
       // Gating-ML 1.5 <data-type:parameter>
       const gml15 = `<?xml version="1.0" encoding="UTF-8"?>
@@ -571,10 +572,12 @@ describe('Interop stress-test regressions (FlowJo v10/v9, Gating-ML 2.0/1.5, Mat
 </gating:Gating-ML>`;
       const parsed = parseGatingMl(xml);
       const ev = evaluateGateDag(ds, parsed.gates);
-      // Event 1: A=80, B=10 -> A AND NOT B = 1 event
+      // Event 1: A=80, B=10 -> A AND NOT B = [0, 1, 0, 0] (1 event)
       expect(ev.counts.get('andNotB')).toBe(1);
-      // NOT(NOT B) === B = 2 events (indices 2, 3)
+      expect(Array.from(ev.masks.get('andNotB')!)).toEqual([0, 1, 0, 0]);
+      // NOT(NOT B) === B = [0, 0, 1, 1] (2 events: indices 2, 3)
       expect(ev.counts.get('notNotB')).toBe(2);
+      expect(Array.from(ev.masks.get('notNotB')!)).toEqual([0, 0, 1, 1]);
     });
   });
 

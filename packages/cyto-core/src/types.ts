@@ -100,6 +100,19 @@ export type TransformSpec =
       A: number;
       boundMin?: number;
       boundMax?: number;
+    }
+  | {
+      type: 'hyperlog';
+      /** Top of scale (default 262144) */
+      T: number;
+      /** Linearization width in decades (> 0, <= M/2) */
+      W: number;
+      /** Asymptotic log decades (> 0) */
+      M: number;
+      /** Additional negative decades (-W <= A <= M - 2W) */
+      A: number;
+      boundMin?: number;
+      boundMax?: number;
     };
 
 export interface AxisTick {
@@ -125,6 +138,8 @@ export interface BaseGateNode {
   complement?: boolean;
   halfOpenMax?: boolean;
   compensationRef?: string;
+  xCompensationRef?: string;
+  yCompensationRef?: string;
   extraDimensions?: Array<{
     channel: string;
     min?: number;
@@ -132,6 +147,7 @@ export interface BaseGateNode {
     transform?: TransformSpec;
     boundMin?: number;
     boundMax?: number;
+    compensationRef?: string;
   }>;
   ndEllipsoid?: {
     channels: string[];
@@ -139,6 +155,7 @@ export interface BaseGateNode {
     covariance: number[][];
     distanceSquare: number;
     transforms?: Array<TransformSpec | undefined>;
+    compensationRefs?: Array<string | undefined>;
   };
   metadata?: {
     confidence?: number;

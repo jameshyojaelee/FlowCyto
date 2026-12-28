@@ -508,6 +508,224 @@ export function getLogicleScale(params: Partial<LogicleParams> = {}): LogicleSca
   return cached;
 }
 
+export interface HyperlogParams {
+  T: number;
+  W: number;
+  M: number;
+  A: number;
+}
+
+export const DEFAULT_HYPERLOG_PARAMS: HyperlogParams = {
+  T: 262144,
+  W: 0.5,
+  M: 4.5,
+  A: 0,
+};
+
+/**
+ * Exact Bagwell (2005) / ISAC Gating-ML 2.0 §6.5 Hyperlog Scale.
+ *
+ * Uses the cancellation-free expm1-centered formulation around x1 = (A + W)/(M + A):
+ *   EH(x1 + u) = p * expm1(b * u) + c * u   for u >= 0,
+ *   EH(x1 - u) = -EH(x1 + u)                for u > 0 (odd reflection around x1),
+ * where p = a * exp(b * x1), mathematically identical to the ISAC Java reference
+ * implementation (Hyperlog.java) to full Float64 precision with Halley cubic-convergence root-finding.
+ */
+export class HyperlogScale {
+  readonly T: number;
+  readonly W: number;
+  readonly M: number;
+  readonly A: number;
+
+  readonly w: number;
+  readonly x2: number;
+  readonly x1: number;
+  readonly x0: number;
+  readonly b: number;
+  readonly a: number;
+  readonly c: number;
+  readonly f: number;
+  /** Centered exponential coefficient p = a * exp(b * x1) */
+  private readonly p: number;
+  /** Value at x0 = x1 + w used for initial guess switching */
+  private readonly inverseX0: number;
+
+  constructor(params: Partial<HyperlogParams> = {}) {
+    const T = params.T ?? DEFAULT_HYPERLOG_PARAMS.T;
+    const W = params.W ?? DEFAULT_HYPERLOG_PARAMS.W;
+    const M = params.M ?? DEFAULT_HYPERLOG_PARAMS.M;
+    const A = params.A ?? DEFAULT_HYPERLOG_PARAMS.A;
+
+    if (!Number.isFinite(T) || !(T > 0)) {
+      throw new Error(`Hyperlog T must be finite and > 0, got ${T}`);
+    }
+    if (!Number.isFinite(M) || !(M > 0)) {
+      throw new Error(`Hyperlog M must be finite and > 0, got ${M}`);
+    }
+    if (!Number.isFinite(W) || !(W > 0)) {
+      throw new Error(`Hyperlog W must be finite and > 0, got ${W}`);
+    }
+    if (!Number.isFinite(A)) {
+      throw new Error(`Hyperlog A must be finite, got ${A}`);
+    }
+    if (2 * W > M) {
+      throw new Error(`Hyperlog 2*W (${2 * W}) must be <= M (${M})`);
+    }
+    if (A < -W || A > M - 2 * W) {
+      throw new Error(`Hyperlog A (${A}) must be in [-W, M - 2*W] = [${-W}, ${M - 2 * W}]`);
+    }
+    const bVal = (M + A) * LN10;
+    if (!Number.isFinite(bVal) || bVal > 350) {
+      throw new Error(
+        `Hyperlog M + A (${M + A}) is too large and would overflow floating-point exponentials`,
+      );
+    }
+
+    this.T = T;
+    this.W = W;
+    this.M = M;
+    this.A = A;
+
+    this.w = W / (M + A);
+    this.x2 = A / (M + A);
+    this.x1 = this.x2 + this.w;
+    this.x0 = this.x2 + 2 * this.w;
+    this.b = bVal;
+
+    const e2bx0 = Math.exp(this.b * this.x0);
+    const c_a = e2bx0 / this.w;
+    const f_a = Math.exp(this.b * this.x1) + c_a * this.x1;
+    this.a = T / (Math.exp(this.b) + c_a - f_a);
+    this.c = c_a * this.a;
+    this.f = f_a * this.a;
+    this.p = this.a * Math.exp(this.b * this.x1);
+    this.inverseX0 = this.p * Math.expm1(this.b * this.w) + this.c * this.w;
+
+    if (
+      !Number.isFinite(this.a) ||
+      !Number.isFinite(this.c) ||
+      !Number.isFinite(this.f) ||
+      !Number.isFinite(this.p) ||
+      !Number.isFinite(this.inverseX0) ||
+      !(this.p * this.b + this.c > 0)
+    ) {
+      throw new Error(
+        `Hyperlog parameters (T=${T}, W=${W}, M=${M}, A=${A}) produced non-finite or degenerate scale coefficients`,
+      );
+    }
+  }
+
+  /**
+   * Exact inverse Hyperlog transform (EH): display scale y -> data value x.
+   * Odd-symmetric around x1 = (A + W)/(M + A).
+   */
+  inverse(y: number): number {
+    if (!Number.isFinite(y)) return y;
+    const u = y - this.x1;
+    if (u === 0) return 0;
+    const neg = u < 0;
+    const au = neg ? -u : u;
+    const mag = this.p * Math.expm1(this.b * au) + this.c * au;
+    return neg ? -mag : mag;
+  }
+
+  /**
+   * Exact forward Hyperlog transform: data value x -> display scale y in ~[0, 1].
+   * Uses Halley's method with bracket safeguard on odd-reflected u = |y - x1| >= 0.
+   */
+  scale(x: number): number {
+    if (!Number.isFinite(x)) return x;
+    if (x === 0) return this.x1;
+
+    const neg = x < 0;
+    const ax = neg ? -x : x;
+    const { p, b, c, w, inverseX0 } = this;
+    const maxU = 600 / b;
+
+    let u: number;
+    if (ax < inverseX0 && inverseX0 > 0) {
+      u = (ax * w) / inverseX0;
+    } else {
+      u = Math.log1p(ax / p) / b;
+    }
+    if (u > maxU) u = maxU;
+    if (u < 0) u = 0;
+
+    let lo = 0;
+    let hi = Infinity;
+    const tol = 1e-14;
+
+    for (let iter = 0; iter < 40; iter++) {
+      const bu = b * u;
+      const eb = Math.exp(bu);
+      const fx = p * (bu < 1e-4 ? Math.expm1(bu) : eb - 1) + c * u - ax;
+
+      if (fx < 0) {
+        lo = Math.max(lo, u);
+      } else if (fx > 0) {
+        hi = Math.min(hi, u);
+      } else {
+        return neg ? this.x1 - u : this.x1 + u;
+      }
+
+      const f1 = p * b * eb + c;
+      const f2 = p * b * b * eb;
+      const denom = f1 - (0.5 * fx * f2) / f1;
+      let step = denom !== 0 && Number.isFinite(denom) ? fx / denom : fx / f1;
+      let nextU = u - step;
+
+      if (!(nextU > lo && nextU < hi)) {
+        if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          nextU = 0.5 * (lo + hi);
+        } else {
+          step = fx / f1;
+          nextU = u - Math.max(-2, Math.min(2, step));
+        }
+      }
+
+      if (nextU > maxU) nextU = maxU;
+      if (nextU < 0) nextU = 0;
+
+      const relChange = Math.abs(nextU - u);
+      u = nextU;
+      const resTol = 1e-13 * (ax + this.T * 1e-15);
+      if (
+        relChange <= 1e-15 * (1 + u) ||
+        (relChange <= tol * (1 + u) && Math.abs(fx) <= resTol)
+      ) {
+        break;
+      }
+    }
+
+    return neg ? this.x1 - u : this.x1 + u;
+  }
+
+  /** Vectorized Float32Array column forward Hyperlog transform. */
+  scaleColumn(src: Float32Array, dst: Float32Array): void {
+    const n = src.length;
+    for (let i = 0; i < n; i++) {
+      dst[i] = this.scale(src[i]);
+    }
+  }
+}
+
+const hyperlogCache = new Map<string, HyperlogScale>();
+
+export function getHyperlogScale(params: Partial<HyperlogParams> = {}): HyperlogScale {
+  const T = params.T ?? DEFAULT_HYPERLOG_PARAMS.T;
+  const W = params.W ?? DEFAULT_HYPERLOG_PARAMS.W;
+  const M = params.M ?? DEFAULT_HYPERLOG_PARAMS.M;
+  const A = params.A ?? DEFAULT_HYPERLOG_PARAMS.A;
+  const key = `${T}:${W}:${M}:${A}`;
+  let cached = hyperlogCache.get(key);
+  if (!cached) {
+    cached = new HyperlogScale({ T, W, M, A });
+    if (hyperlogCache.size > 128) hyperlogCache.clear();
+    hyperlogCache.set(key, cached);
+  }
+  return cached;
+}
+
 function safeArcsinhCofactor(cofactor: number): number {
   return Number.isFinite(cofactor) && cofactor > 0 ? cofactor : 5;
 }
@@ -570,6 +788,9 @@ export function forwardTransformValue(x: number, spec: TransformSpec): number {
     case 'logicle': {
       return getLogicleScale(spec).scale(x);
     }
+    case 'hyperlog': {
+      return getHyperlogScale(spec).scale(x);
+    }
   }
 }
 
@@ -610,6 +831,9 @@ export function inverseTransformValue(y: number, spec: TransformSpec): number {
     }
     case 'logicle': {
       return getLogicleScale(spec).inverse(y);
+    }
+    case 'hyperlog': {
+      return getHyperlogScale(spec).inverse(y);
     }
   }
 }
@@ -708,6 +932,102 @@ export function transformColumn(
       scale.scaleColumn(src, out);
       break;
     }
+    case 'hyperlog': {
+      const scale = getHyperlogScale(spec);
+      scale.scaleColumn(src, out);
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Full-precision Float64 columnar forward transform for analytical gate evaluation
+ * (eliminates Float32 rounding drift at tight gate boundaries such as ISAC Ellipseuh).
+ */
+export function transformColumnF64(
+  src: ArrayLike<number>,
+  spec: TransformSpec,
+  dst?: Float64Array,
+): Float64Array {
+  const n = src.length;
+  const out = dst && dst.length === n ? dst : new Float64Array(n);
+
+  switch (spec.type) {
+    case 'linear': {
+      const min = spec.min ?? 0;
+      const max = spec.max ?? 262144;
+      const gain = getLinearGain(spec);
+      const span = max - min;
+      if (!Number.isFinite(span) || span === 0) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : 0;
+        }
+      } else if (gain === 1) {
+        for (let i = 0; i < n; i++) {
+          out[i] = (src[i] - min) / span;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = (src[i] * gain - min) / span;
+        }
+      }
+      break;
+    }
+    case 'log10': {
+      const { minD, span, floor, degenerate } = resolveLog10Params(spec);
+      if (degenerate) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i]) ? Number.NaN : 0;
+        }
+        break;
+      }
+      for (let i = 0; i < n; i++) {
+        const raw = src[i];
+        if (!Number.isFinite(raw)) {
+          out[i] = raw;
+        } else {
+          const v = raw > floor ? raw : floor;
+          out[i] = (Math.log10(v) - minD) / span;
+        }
+      }
+      break;
+    }
+    case 'arcsinh': {
+      const cf = safeArcsinhCofactor(spec.cofactor);
+      if (spec.min !== undefined && spec.max !== undefined) {
+        const lo = Math.asinh(spec.min / cf);
+        const span = Math.asinh(spec.max / cf) - lo;
+        if (Number.isFinite(span) && span !== 0) {
+          for (let i = 0; i < n; i++) {
+            out[i] = (Math.asinh(src[i] / cf) - lo) / span;
+          }
+        } else {
+          for (let i = 0; i < n; i++) {
+            out[i] = Number.isNaN(src[i]) ? Number.NaN : 0;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = Math.asinh(src[i] / cf);
+        }
+      }
+      break;
+    }
+    case 'logicle': {
+      const scale = getLogicleScale(spec);
+      for (let i = 0; i < n; i++) {
+        out[i] = scale.scale(src[i]);
+      }
+      break;
+    }
+    case 'hyperlog': {
+      const scale = getHyperlogScale(spec);
+      for (let i = 0; i < n; i++) {
+        out[i] = scale.scale(src[i]);
+      }
+      break;
+    }
   }
   return out;
 }
@@ -783,6 +1103,13 @@ export function inverseTransformColumn(
     }
     case 'logicle': {
       const scale = getLogicleScale(spec);
+      for (let i = 0; i < n; i++) {
+        out[i] = scale.inverse(src[i]);
+      }
+      break;
+    }
+    case 'hyperlog': {
+      const scale = getHyperlogScale(spec);
       for (let i = 0; i < n; i++) {
         out[i] = scale.inverse(src[i]);
       }
@@ -1164,10 +1491,10 @@ export function generateAxisTicks(
     return ticks;
   }
 
-  // Logicle: dynamically cover decades up to T (including > 10^6) and visible negative decades
+  // Logicle & Hyperlog: dynamically cover decades up to T (including > 10^6) and visible negative decades
   const maxPosVal = Number.isFinite(spec.T) && spec.T > 0 ? spec.T : 262144;
   const maxExp = Math.max(6, Math.min(12, Math.ceil(Math.log10(maxPosVal))));
-  const scale = getLogicleScale(spec);
+  const scale = spec.type === 'hyperlog' ? getHyperlogScale(spec) : getLogicleScale(spec);
   const minNegVal = Math.abs(Math.min(0, scale.inverse(0)));
   const maxNegExp = Math.max(3, Math.min(12, Math.ceil(Math.log10(Math.max(100, minNegVal)))));
 

@@ -69,6 +69,17 @@ export const TransformSpecSchema = z.discriminatedUnion('type', [
       boundMax: finiteNumber.optional(),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('hyperlog'),
+      T: finiteNumber.positive(),
+      W: finiteNumber.positive(),
+      M: finiteNumber.positive(),
+      A: finiteNumber,
+      boundMin: finiteNumber.optional(),
+      boundMax: finiteNumber.optional(),
+    })
+    .strict(),
 ]);
 
 const BaseGateSchema = z.object({
@@ -82,6 +93,8 @@ const BaseGateSchema = z.object({
   complement: z.boolean().optional(),
   halfOpenMax: z.boolean().optional(),
   compensationRef: z.string().optional(),
+  xCompensationRef: z.string().optional(),
+  yCompensationRef: z.string().optional(),
   extraDimensions: z
     .array(
       z
@@ -92,6 +105,7 @@ const BaseGateSchema = z.object({
           transform: TransformSpecSchema.optional(),
           boundMin: finiteNumber.optional(),
           boundMax: finiteNumber.optional(),
+          compensationRef: z.string().optional(),
         })
         .strict(),
     )
@@ -103,6 +117,7 @@ const BaseGateSchema = z.object({
       covariance: z.array(z.array(finiteNumber)),
       distanceSquare: finiteNumber.positive(),
       transforms: z.array(TransformSpecSchema.optional()).optional(),
+      compensationRefs: z.array(z.string().optional()).optional(),
     })
     .strict()
     .optional(),

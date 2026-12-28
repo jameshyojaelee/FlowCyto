@@ -738,32 +738,8 @@ function migrate(
   return { study: loaded, warnings, current: 0 };
 }
 
-// Evaluate display-space gates against cached transformed columns during pointer drags.
+// Evaluate display-space plots against cached transformed columns during pointer drags.
 const cache = new WeakMap<Data, Map<string, Float32Array>>();
-function shouldApplyTimestepScaling(
-  ds: Data,
-  ch: c.ChannelMeta,
-  rawCol: Float32Array,
-  tx: TransformSpec,
-): boolean {
-  if (
-    !/^(?:time|hdr-?t)$/i.test(ch.name.trim()) ||
-    typeof ds.timestep !== 'number' ||
-    !Number.isFinite(ds.timestep) ||
-    ds.timestep <= 0 ||
-    ds.timestep === 1 ||
-    tx.type !== 'linear' ||
-    typeof tx.max !== 'number' ||
-    tx.max <= 0
-  ) {
-    return false;
-  }
-  let maxVal = -Infinity;
-  for (let i = 0; i < rawCol.length; i++) {
-    if (rawCol[i] > maxVal) maxVal = rawCol[i];
-  }
-  return maxVal > tx.max * 2 && maxVal * ds.timestep <= tx.max * 2;
-}
 function column(ds: Data, name: string, t: TransformSpec, timeScaled = false) {
   const idx = c.resolveChannelIndex(ds, name);
   if (idx < 0) throw Error('Unknown channel: ' + name);
@@ -792,43 +768,7 @@ function evaluate(
   rootMask?: Uint8Array,
   transforms?: Record<string, TransformSpec>,
 ) {
-  const ids = new Set(gates.map((g) => g.id));
-  if (ids.size !== gates.length || ids.has('root') || gates.some((g) => g.parentId && !ids.has(g.parentId)))
-    throw Error('Invalid gate IDs or parents');
-  const columns: Float32Array[] = [],
-    channels: c.ChannelMeta[] = [];
-  const names = new Map<string, string>();
-  function mapped(name: string, raw: boolean, spec?: TransformSpec) {
-    const idx = c.resolveChannelIndex(data, name),
-      ch = data.channels[idx];
-    if (!ch) throw Error('Unknown channel: ' + name);
-    const wsTx =
-      transforms && Object.hasOwn(transforms, ch.name)
-        ? transforms[ch.name]
-        : transforms && Object.hasOwn(transforms, name)
-          ? transforms[name]
-          : undefined;
-    const explicitOrWs = spec ?? wsTx;
-    const tx = explicitOrWs ?? c.defaultTransformForChannel(ch, data.modality);
-    const timeScaled =
-      !raw && !!explicitOrWs && shouldApplyTimestepScaling(data, ch, data.columns[idx], tx);
-    const key = idx + ':' + (raw ? 'raw' : (timeScaled ? 'ts:' : '') + JSON.stringify(tx));
-    if (!names.has(key)) {
-      const alias = 'axis_' + channels.length;
-      names.set(key, alias);
-      channels.push({ ...ch, index: channels.length + 1, name: alias, stain: alias, label: alias });
-      columns.push(raw ? data.columns[idx] : column(data, name, tx, timeScaled));
-    }
-    return names.get(key)!;
-  }
-  const projected = gates.map((g) => {
-    if (g.type === 'boolean') return g;
-    const raw = g.coordinateSpace === 'raw';
-    const xChannel = mapped(g.xChannel, raw, g.xTransform);
-    const yChannel = g.type === 'range' ? undefined : mapped(g.yChannel, raw, g.yTransform);
-    return { ...g, xChannel, ...(yChannel ? { yChannel } : {}), coordinateSpace: 'raw' as const };
-  });
-  return c.evaluateGateDag({ ...data, channels, columns }, projected, { rootMask });
+  return c.evaluateGateDag(data, gates, { rootMask, transforms });
 }
 function plot(ds: Data, v: View, mask?: Uint8Array, selected?: Uint8Array, bins = 256) {
   const x = column(ds, v.x, v.tx),

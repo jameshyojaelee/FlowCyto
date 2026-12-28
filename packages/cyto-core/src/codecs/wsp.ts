@@ -92,6 +92,9 @@ function serializeWspTransforms(
         const widthBasis = logicleWToFlowJoWidth(spec.T, spec.W, spec.M);
         return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${widthBasis}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
       }
+      case 'hyperlog': {
+        return `${indent}  <transforms:hyperlog transforms:T="${spec.T}" transforms:W="${spec.W}" transforms:M="${spec.M}" transforms:A="${spec.A}">${paramXml}</transforms:hyperlog>`;
+      }
       case 'arcsinh': {
         const T = spec.max ?? 10000;
         const M = fasinhCofactorToM(T, spec.cofactor);
@@ -323,6 +326,22 @@ function parseWspTransforms(txRoot: XmlNode | undefined): Record<string, Transfo
       out[ch] = {
         type: 'logicle',
         ...norm,
+      };
+    } else if (tag === 'hyperlog') {
+      const norm = normalizeLogicleParams(
+        Number.parseFloat(getAttr(child, 'T') ?? getAttr(child, 'maxRange') ?? '262144'),
+        Number.parseFloat(getAttr(child, 'W') ?? getAttr(child, 'width') ?? '0.5'),
+        Number.parseFloat(getAttr(child, 'M') ?? getAttr(child, 'pos') ?? '4.5'),
+        Number.parseFloat(getAttr(child, 'A') ?? getAttr(child, 'neg') ?? '0'),
+      );
+      const safeW = norm.W > 0 ? norm.W : Math.min(0.5, norm.M / 2);
+      const safeA = Math.max(-safeW, Math.min(norm.M - 2 * safeW, norm.A));
+      out[ch] = {
+        type: 'hyperlog',
+        T: norm.T,
+        W: safeW,
+        M: norm.M,
+        A: safeA,
       };
     } else if (tag === 'fasinh' || tag === 'arcsinh') {
       const rawT = Number.parseFloat(getAttr(child, 'T') ?? '10000');

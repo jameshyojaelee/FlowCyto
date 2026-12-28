@@ -386,7 +386,7 @@ export function CytoPlot({
         if (lowFrac > 0.01) min = Math.min(min * 2, min - Math.max(50, range * 0.05));
         return { ...spec, min, max };
       }
-      if (spec.type === 'logicle') {
+      if (spec.type === 'logicle' || spec.type === 'hyperlog') {
         let T = spec.T;
         let W = spec.W;
         let A = spec.A;

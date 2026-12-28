@@ -1,19 +1,51 @@
 import type { GatingTemplatePack } from '@flowcyto/cyto-data';
 import { bin1D } from './binning.js';
+import { applyCompensation } from './compensation.js';
 import {
   defaultTransformForChannel,
   forwardTransformValue,
   inverseTransformValue,
   transformColumn,
+  transformColumnF64,
 } from './transforms.js';
 import type {
   ChannelMeta,
+  CompensationMatrix,
   FcsDataset,
   FmoValidationResult,
   GateNode,
   ProposedGate,
+  SpilloverMatrixData,
   TransformSpec,
 } from './types.js';
+
+export type CompensationMatrixInput =
+  | CompensationMatrix
+  | SpilloverMatrixData
+  | {
+      id: string;
+      name?: string;
+      spillover: SpilloverMatrixData;
+      fluorochromeToDetector?: Record<string, string>;
+    };
+
+export interface EvaluateGateDagOptions {
+  transforms?: Record<string, TransformSpec>;
+  rootMask?: Uint8Array | null;
+  /**
+   * Optional custom compensation / spectrum matrices (e.g., from `parseGatingMl().spilloverMatrices`
+   * or `workspace.compensationMatrices`) keyed by matrix ID or passed as an array of entries with `id`.
+   * Automatically dispatched when a gate or dimension specifies `compensationRef` (or `"FCS"`).
+   */
+  compensationMatrices?:
+    | Record<string, SpilloverMatrixData | CompensationMatrix>
+    | ReadonlyArray<CompensationMatrixInput>;
+  /**
+   * Optional explicit uncompensated dataset to use for dimensions with `compensationRef === 'uncompensated'`
+   * when `dataset` itself is already compensated.
+   */
+  uncompensatedDataset?: FcsDataset;
+}
 
 export interface GateEvaluationResult {
   order: string[];
@@ -30,6 +62,7 @@ type GateExtraDim = {
   transform?: TransformSpec;
   boundMin?: number;
   boundMax?: number;
+  compensationRef?: string;
 };
 
 type GateNdEllipsoid = {
@@ -38,12 +71,15 @@ type GateNdEllipsoid = {
   covariance: number[][];
   distanceSquare: number;
   transforms?: Array<TransformSpec | undefined>;
+  compensationRefs?: Array<string | undefined>;
 };
 
 type GateExt = GateNode & {
   complement?: boolean;
   halfOpenMax?: boolean;
   compensationRef?: string;
+  xCompensationRef?: string;
+  yCompensationRef?: string;
   extraDimensions?: GateExtraDim[];
   ndEllipsoid?: GateNdEllipsoid;
   refComplements?: boolean[];
@@ -390,13 +426,16 @@ function evaluateSingleGate(
     channelName: string,
     space: 'display' | 'raw',
     explicitTransform?: TransformSpec,
-  ) => Float32Array,
+    compRef?: string,
+  ) => Float32Array | Float64Array,
 ): { mask: Uint8Array; count: number } {
   const out = new Uint8Array(n);
   let count = 0;
   const ext = gate as GateExt;
   const space = gate.coordinateSpace ?? 'display';
   const halfOpen = ext.halfOpenMax === true;
+  const xCompRef = ext.xCompensationRef ?? ext.compensationRef;
+  const yCompRef = ext.yCompensationRef ?? ext.compensationRef;
 
   if (gate.type === 'boolean') {
     const refMasks = gate.refs.map((r) => {
@@ -470,9 +509,15 @@ function evaluateSingleGate(
     ) {
       const inv = invertSquareMatrix(nd.covariance);
       if (inv) {
-        const cols = nd.channels.map((chName, idx) =>
-          getColumn(chName, space, nd.transforms?.[idx]),
-        );
+        const cols = nd.channels.map((chName, idx) => {
+          const dimCompRef = nd.compensationRefs?.[idx] ?? ext.compensationRef;
+          const dimSpace: 'display' | 'raw' = nd.transforms
+            ? nd.transforms[idx]
+              ? 'display'
+              : 'raw'
+            : space;
+          return getColumn(chName, dimSpace, nd.transforms?.[idx], dimCompRef);
+        });
         const dx = new Float64Array(d);
         const distSq = nd.distanceSquare;
         for (let i = 0; i < n; i++) {
@@ -505,7 +550,7 @@ function evaluateSingleGate(
       }
     }
   } else if (gate.type === 'range') {
-    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform, xCompRef);
     const lo = Math.min(gate.min, gate.max);
     const hi = Math.max(gate.min, gate.max);
     if (!Number.isNaN(lo) && !Number.isNaN(hi)) {
@@ -521,8 +566,8 @@ function evaluateSingleGate(
       }
     }
   } else if (gate.type === 'rectangle') {
-    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform, xCompRef);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform, yCompRef);
     const xLo = Math.min(gate.xMin, gate.xMax);
     const xHi = Math.max(gate.xMin, gate.xMax);
     const yLo = Math.min(gate.yMin, gate.yMax);
@@ -552,8 +597,8 @@ function evaluateSingleGate(
       }
     }
   } else if (gate.type === 'polygon') {
-    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform, xCompRef);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform, yCompRef);
     const nv = gate.vertices.length;
     if (nv >= 3) {
       const vx = new Float64Array(nv);
@@ -591,8 +636,8 @@ function evaluateSingleGate(
       }
     }
   } else if (gate.type === 'ellipse') {
-    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform, xCompRef);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform, yCompRef);
     if (
       Number.isFinite(gate.cx) &&
       Number.isFinite(gate.cy) &&
@@ -625,8 +670,8 @@ function evaluateSingleGate(
       }
     }
   } else if (gate.type === 'quadrant') {
-    const xCol = getColumn(gate.xChannel, space, gate.xTransform);
-    const yCol = getColumn(gate.yChannel, space, gate.yTransform);
+    const xCol = getColumn(gate.xChannel, space, gate.xTransform, xCompRef);
+    const yCol = getColumn(gate.yChannel, space, gate.yTransform, yCompRef);
     const cx = gate.cx;
     const cy = gate.cy;
     const reg = gate.region ?? 'Q2';
@@ -654,9 +699,15 @@ function evaluateSingleGate(
 
   // Apply 3rd/4th+ dimension bounds and boundMin/boundMax clipping when present (ISAC Gating-ML 2.0)
   if (gate.type !== 'boolean' && ext.extraDimensions && ext.extraDimensions.length > 0 && count > 0) {
+    const hasExplicit2DTx = Boolean(gate.xTransform || gate.yTransform);
     const extraSpecs = ext.extraDimensions.map((dim) => {
-      const dimSpace: 'display' | 'raw' = dim.transform ? 'display' : space;
-      const col = getColumn(dim.channel, dimSpace, dim.transform);
+      const dimSpace: 'display' | 'raw' = dim.transform
+        ? 'display'
+        : hasExplicit2DTx
+          ? 'raw'
+          : space;
+      const dimCompRef = dim.compensationRef ?? ext.compensationRef;
+      const col = getColumn(dim.channel, dimSpace, dim.transform, dimCompRef);
       const dMin = dim.min !== undefined ? dim.min : -Infinity;
       const dMax = dim.max !== undefined ? dim.max : Infinity;
       const bMin =
@@ -704,38 +755,240 @@ function evaluateSingleGate(
   return { mask: out, count };
 }
 
+interface ParsedFratioSpec {
+  numerator: string;
+  denominator: string;
+  A: number;
+  B: number;
+  C: number;
+  boundMin?: number;
+  boundMax?: number;
+}
+
+/** Parse a virtual ISAC Gating-ML 2.0 §8.1 ratio channel string `fratio(num,den,A,B,C[,boundMin,boundMax])`. */
+function parseFratioChannelSpec(channelName: string): ParsedFratioSpec | null {
+  const trimmed = channelName.trim();
+  if (!trimmed.startsWith('fratio(') || !trimmed.endsWith(')')) return null;
+  const inner = trimmed.slice(7, -1);
+  const parts = inner.split(',');
+  if (parts.length !== 5 && parts.length !== 7) return null;
+  const numerator = parts[0].trim();
+  const denominator = parts[1].trim();
+  const A = Number.parseFloat(parts[2]);
+  const B = Number.parseFloat(parts[3]);
+  const C = Number.parseFloat(parts[4]);
+  if (!numerator || !denominator || !Number.isFinite(A) || !Number.isFinite(B) || !Number.isFinite(C)) {
+    return null;
+  }
+  let boundMin: number | undefined;
+  let boundMax: number | undefined;
+  if (parts.length === 7) {
+    const bMinStr = parts[5].trim();
+    const bMaxStr = parts[6].trim();
+    if (bMinStr.length > 0) {
+      const v = Number.parseFloat(bMinStr);
+      if (Number.isFinite(v)) boundMin = v;
+    }
+    if (bMaxStr.length > 0) {
+      const v = Number.parseFloat(bMaxStr);
+      if (Number.isFinite(v)) boundMax = v;
+    }
+  }
+  return { numerator, denominator, A, B, C, boundMin, boundMax };
+}
+
 function createColumnAccessor(
   dataset: FcsDataset,
-  transforms?: Record<string, TransformSpec>,
-): (channelName: string, space: 'display' | 'raw', explicitTransform?: TransformSpec) => Float32Array {
-  const txCache = new Map<string, Float32Array>();
+  options: EvaluateGateDagOptions = {},
+): (
+  channelName: string,
+  space: 'display' | 'raw',
+  explicitTransform?: TransformSpec,
+  compRef?: string,
+) => Float32Array | Float64Array {
+  const transforms = options.transforms;
+  const baseUncompDs = options.uncompensatedDataset ?? dataset;
+
+  const compEntries = new Map<
+    string,
+    {
+      matrix: CompensationMatrix | SpilloverMatrixData;
+      fluorToDet?: Record<string, string>;
+    }
+  >();
+  if (options.compensationMatrices) {
+    if (Array.isArray(options.compensationMatrices)) {
+      for (const entry of options.compensationMatrices) {
+        if (!entry || typeof entry !== 'object') continue;
+        if ('id' in entry && typeof entry.id === 'string' && entry.id.length > 0) {
+          if ('spillover' in entry && entry.spillover && !Array.isArray(entry.spillover)) {
+            compEntries.set(entry.id, {
+              matrix: entry.spillover,
+              fluorToDet: 'fluorochromeToDetector' in entry ? entry.fluorochromeToDetector : undefined,
+            });
+          } else if ('spillover' in entry && Array.isArray(entry.spillover)) {
+            compEntries.set(entry.id, { matrix: entry as CompensationMatrix });
+          }
+        }
+      }
+    } else {
+      for (const [id, val] of Object.entries(options.compensationMatrices)) {
+        if (!val) continue;
+        if ('spillover' in val && val.spillover && !Array.isArray(val.spillover)) {
+          compEntries.set(id, {
+            matrix: val.spillover,
+            fluorToDet: 'fluorochromeToDetector' in val ? val.fluorochromeToDetector : undefined,
+          });
+        } else {
+          compEntries.set(id, { matrix: val as CompensationMatrix | SpilloverMatrixData });
+        }
+      }
+    }
+  }
+
+  const compDsCache = new Map<string, FcsDataset>();
+  const txCache = new Map<string, Float64Array>();
+
+  const resolveDataset = (
+    compRef?: string,
+  ): { ds: FcsDataset; dsKey: string; fluorToDet?: Record<string, string> } => {
+    if (!compRef) {
+      return { ds: dataset, dsKey: '__default__' };
+    }
+    const trimmed = compRef.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'uncompensated') {
+      return { ds: baseUncompDs, dsKey: 'uncompensated' };
+    }
+    if (trimmed === 'FCS') {
+      let cached = compDsCache.get('FCS');
+      if (!cached) {
+        cached = baseUncompDs.spillover
+          ? applyCompensation(baseUncompDs, baseUncompDs.spillover)
+          : dataset;
+        compDsCache.set('FCS', cached);
+      }
+      return { ds: cached, dsKey: 'FCS' };
+    }
+    const entry = compEntries.get(trimmed);
+    if (entry) {
+      let cached = compDsCache.get(trimmed);
+      if (!cached) {
+        cached = applyCompensation(baseUncompDs, entry.matrix);
+        compDsCache.set(trimmed, cached);
+      }
+      return { ds: cached, dsKey: `comp:${trimmed}`, fluorToDet: entry.fluorToDet };
+    }
+    // Preserve backward compatibility when caller pre-compensated `dataset` without passing `compensationMatrices`
+    return { ds: dataset, dsKey: '__default__' };
+  };
+
+  const applyBounds = (arr: Float64Array, tx: TransformSpecExt): Float64Array => {
+    const hasBoundMin = typeof tx.boundMin === 'number' && Number.isFinite(tx.boundMin);
+    const hasBoundMax = typeof tx.boundMax === 'number' && Number.isFinite(tx.boundMax);
+    if (hasBoundMin || hasBoundMax) {
+      const bMin = hasBoundMin ? tx.boundMin! : -Infinity;
+      const bMax = hasBoundMax ? tx.boundMax! : Infinity;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (Number.isNaN(v)) continue;
+        if (v < bMin) arr[i] = bMin;
+        else if (v > bMax) arr[i] = bMax;
+      }
+    }
+    return arr;
+  };
+
   return (
     channelName: string,
     space: 'display' | 'raw',
     explicitTransform?: TransformSpec,
-  ): Float32Array => {
-    const idx = resolveChannelIndex(dataset, channelName);
-    if (idx < 0) {
-      throw new Error(`Channel "${channelName}" not found in dataset "${dataset.sampleName}"`);
+    compRef?: string,
+  ): Float32Array | Float64Array => {
+    const { ds: targetDs, dsKey, fluorToDet } = resolveDataset(compRef);
+    const mapAlias = (name: string): string =>
+      fluorToDet && Object.prototype.hasOwnProperty.call(fluorToDet, name) ? fluorToDet[name] : name;
+
+    const ratioSpec = parseFratioChannelSpec(channelName);
+    if (ratioSpec) {
+      const rawRatioKey = `${dsKey}:fratio:${channelName}`;
+      let rawRatio = txCache.get(rawRatioKey);
+      if (!rawRatio) {
+        const numName = mapAlias(ratioSpec.numerator);
+        const denName = mapAlias(ratioSpec.denominator);
+        const numIdx = resolveChannelIndex(targetDs, numName);
+        if (numIdx < 0) {
+          throw new Error(
+            `Ratio numerator channel "${numName}" not found in dataset "${targetDs.sampleName}"`,
+          );
+        }
+        const denIdx = resolveChannelIndex(targetDs, denName);
+        if (denIdx < 0) {
+          throw new Error(
+            `Ratio denominator channel "${denName}" not found in dataset "${targetDs.sampleName}"`,
+          );
+        }
+        const numCol = targetDs.columns[numIdx];
+        const denCol = targetDs.columns[denIdx];
+        const n = targetDs.eventCount;
+        const out = new Float64Array(n);
+        const { A, B, C, boundMin, boundMax } = ratioSpec;
+        const hasMin = boundMin !== undefined && Number.isFinite(boundMin);
+        const hasMax = boundMax !== undefined && Number.isFinite(boundMax);
+        const bMin = hasMin ? boundMin! : -Infinity;
+        const bMax = hasMax ? boundMax! : Infinity;
+        for (let i = 0; i < n; i++) {
+          const xv = numCol[i];
+          const yv = denCol[i];
+          const denom = yv - C;
+          if (!Number.isFinite(xv) || !Number.isFinite(yv) || denom === 0) {
+            out[i] = Number.NaN;
+            continue;
+          }
+          let val = (A * (xv - B)) / denom;
+          if (hasMin && val < bMin) val = bMin;
+          if (hasMax && val > bMax) val = bMax;
+          out[i] = val;
+        }
+        rawRatio = out;
+        txCache.set(rawRatioKey, rawRatio);
+      }
+      if (space === 'raw') return rawRatio;
+
+      const tx: TransformSpecExt | undefined =
+        explicitTransform ?? getOwn(transforms, channelName);
+      if (!tx) return rawRatio;
+      const cacheKey = `${rawRatioKey}:${JSON.stringify(tx)}`;
+      let cached = txCache.get(cacheKey);
+      if (!cached) {
+        cached = applyBounds(transformColumnF64(rawRatio, tx), tx);
+        txCache.set(cacheKey, cached);
+      }
+      return cached;
     }
-    const rawCol = dataset.columns[idx];
+
+    const resolvedName = mapAlias(channelName);
+    const idx = resolveChannelIndex(targetDs, resolvedName);
+    if (idx < 0) {
+      throw new Error(`Channel "${channelName}" not found in dataset "${targetDs.sampleName}"`);
+    }
+    const rawCol = targetDs.columns[idx];
     if (space === 'raw') return rawCol;
 
-    const ch: ChannelMeta = dataset.channels[idx];
+    const ch: ChannelMeta = targetDs.channels[idx];
     const tx: TransformSpecExt =
       explicitTransform ??
       getOwn(transforms, ch.name) ??
       getOwn(transforms, channelName) ??
-      defaultTransformForChannel(ch, dataset.modality);
+      defaultTransformForChannel(ch, targetDs.modality);
     // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds
-    let sourceCol = rawCol;
+    let sourceCol: ArrayLike<number> = rawCol;
     let timeScaled = false;
     if (
       /^(?:time|hdr-?t)$/i.test(ch.name.trim()) &&
-      typeof dataset.timestep === 'number' &&
-      Number.isFinite(dataset.timestep) &&
-      dataset.timestep > 0 &&
-      dataset.timestep !== 1 &&
+      typeof targetDs.timestep === 'number' &&
+      Number.isFinite(targetDs.timestep) &&
+      targetDs.timestep > 0 &&
+      targetDs.timestep !== 1 &&
       explicitTransform?.type === 'linear' &&
       typeof explicitTransform.max === 'number' &&
       explicitTransform.max > 0
@@ -744,29 +997,18 @@ function createColumnAccessor(
       for (let i = 0; i < rawCol.length; i++) {
         if (rawCol[i] > maxVal) maxVal = rawCol[i];
       }
-      if (maxVal > explicitTransform.max * 2 && maxVal * dataset.timestep <= explicitTransform.max * 2) {
-        sourceCol = new Float32Array(rawCol.length);
-        const ts = dataset.timestep;
-        for (let i = 0; i < rawCol.length; i++) sourceCol[i] = rawCol[i] * ts;
+      if (maxVal > explicitTransform.max * 2 && maxVal * targetDs.timestep <= explicitTransform.max * 2) {
+        const scaled = new Float64Array(rawCol.length);
+        const ts = targetDs.timestep;
+        for (let i = 0; i < rawCol.length; i++) scaled[i] = rawCol[i] * ts;
+        sourceCol = scaled;
         timeScaled = true;
       }
     }
-    const cacheKey = `${idx}:${timeScaled ? 'ts:' : ''}${JSON.stringify(tx)}`;
+    const cacheKey = `${dsKey}:${idx}:${timeScaled ? 'ts:' : ''}${JSON.stringify(tx)}`;
     let cached = txCache.get(cacheKey);
     if (!cached) {
-      cached = transformColumn(sourceCol, tx);
-      const hasBoundMin = typeof tx.boundMin === 'number' && Number.isFinite(tx.boundMin);
-      const hasBoundMax = typeof tx.boundMax === 'number' && Number.isFinite(tx.boundMax);
-      if (hasBoundMin || hasBoundMax) {
-        const bMin = hasBoundMin ? tx.boundMin! : -Infinity;
-        const bMax = hasBoundMax ? tx.boundMax! : Infinity;
-        for (let i = 0; i < cached.length; i++) {
-          const v = cached[i];
-          if (Number.isNaN(v)) continue;
-          if (v < bMin) cached[i] = bMin;
-          else if (v > bMax) cached[i] = bMax;
-        }
-      }
+      cached = applyBounds(transformColumnF64(sourceCol, tx), tx);
       txCache.set(cacheKey, cached);
     }
     return cached;
@@ -775,15 +1017,13 @@ function createColumnAccessor(
 
 /**
  * Evaluate a complete hierarchical gating DAG against a columnar FcsDataset.
- * Uses transformed Float32Array column caching and compact Uint8Array event masks.
+ * Uses transformed Float32Array column caching, automatic per-dimension compensation dispatch,
+ * virtual `fratio(...)` channel evaluation, and compact Uint8Array event masks.
  */
 export function evaluateGateDag(
   dataset: FcsDataset,
   gates: readonly GateNode[],
-  options: {
-    transforms?: Record<string, TransformSpec>;
-    rootMask?: Uint8Array | null;
-  } = {},
+  options: EvaluateGateDagOptions = {},
 ): GateEvaluationResult {
   const n = dataset.eventCount;
   const sorted = topologicalSortGates(gates);
@@ -803,7 +1043,7 @@ export function evaluateGateDag(
   }
   counts.set('root', rootCount);
 
-  const getColumn = createColumnAccessor(dataset, options.transforms);
+  const getColumn = createColumnAccessor(dataset, options);
 
   for (const gate of sorted) {
     let parentMask: Uint8Array | null;
@@ -1040,7 +1280,7 @@ export function detectBimodalThreshold(
   // when compensated zero-mean negative noise N(0, sigma) has sigma wider than the linear width near 0,
   // dy/dx peaks at 0 and splits the symmetric negative cloud into mirror lobes around raw 0 (-c*sigma vs +c*sigma).
   let isSymmetricZeroPinch = false;
-  if (tx.type === 'logicle' || tx.type === 'arcsinh') {
+  if (tx.type === 'logicle' || tx.type === 'hyperlog' || tx.type === 'arcsinh') {
     const rawLow = inverseTransformValue(lowPeak, tx);
     const rawHigh = inverseTransformValue(highPeak, tx);
     if (Number.isFinite(rawLow) && Number.isFinite(rawHigh)) {

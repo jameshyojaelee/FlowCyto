@@ -95,7 +95,7 @@ function transformScaleTop(spec: c.TransformSpec): number | undefined {
   if (spec.type === 'linear' || spec.type === 'arcsinh') {
     return typeof spec.max === 'number' && Number.isFinite(spec.max) && spec.max > 0 ? spec.max : undefined;
   }
-  if (spec.type === 'logicle') {
+  if (spec.type === 'logicle' || spec.type === 'hyperlog') {
     return typeof spec.T === 'number' && Number.isFinite(spec.T) && spec.T > 0 ? spec.T : undefined;
   }
   if (spec.type === 'log10') {
@@ -129,7 +129,7 @@ export function adaptViewForSample(
       if (ratio > 1.5) {
         if (currentSpec.type === targetDefault.type) return targetDefault;
         if (currentSpec.type === 'linear') return { ...currentSpec, min: 0, max: targetTop };
-        if (currentSpec.type === 'logicle') return { ...currentSpec, T: targetTop };
+        if (currentSpec.type === 'logicle' || currentSpec.type === 'hyperlog') return { ...currentSpec, T: targetTop };
         if (currentSpec.type === 'arcsinh') return { ...currentSpec, max: targetTop };
         if (currentSpec.type === 'log10') return { ...currentSpec, maxDecade: Math.log10(Math.max(10, targetTop)) };
         return targetDefault;

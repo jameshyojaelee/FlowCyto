@@ -202,7 +202,7 @@ export const WORKSPACE_TOOL_SCHEMAS: Record<WorkspaceMcpToolName, Record<string,
 };
 
 const TRANSFORM_SPEC_JSON_SCHEMA: Record<string, unknown> = {
-  description: 'TransformSpec (linear | log10 | arcsinh | logicle)',
+  description: 'TransformSpec (linear | log10 | arcsinh | logicle | hyperlog)',
   oneOf: [
     {
       type: 'object',

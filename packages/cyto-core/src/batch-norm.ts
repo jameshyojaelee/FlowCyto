@@ -3,6 +3,7 @@ import { resolveChannelIndex } from './gating.js';
 import {
   defaultTransformForChannel,
   forwardTransformValue,
+  getHyperlogScale,
   getLogicleScale,
   inverseTransformValue,
 } from './transforms.js';
@@ -279,6 +280,14 @@ function compileTransform(spec: TransformSpec): ScalarTransform {
       floorRaw: -Infinity,
     };
   }
+  if (spec.type === 'hyperlog') {
+    const scale = getHyperlogScale(spec);
+    return {
+      forward: (v) => scale.scale(v),
+      inverse: (v) => scale.inverse(v),
+      floorRaw: -Infinity,
+    };
+  }
   const forward = (v: number): number => forwardTransformValue(v, spec);
   const inverse = (v: number): number => inverseTransformValue(v, spec);
   return {
@@ -306,6 +315,12 @@ function assertInvertibleTransform(channel: string, spec: TransformSpec): void {
   } else if (ok && spec.type === 'logicle') {
     try {
       getLogicleScale(spec);
+    } catch {
+      ok = false;
+    }
+  } else if (ok && spec.type === 'hyperlog') {
+    try {
+      getHyperlogScale(spec);
     } catch {
       ok = false;
     }

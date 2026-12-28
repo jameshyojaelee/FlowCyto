@@ -30,8 +30,9 @@ export function isValidTransform(spec: TransformSpec): boolean {
         !(min < max)
       )
         return false;
-    } else if (spec.type === 'logicle') {
+    } else if (spec.type === 'logicle' || spec.type === 'hyperlog') {
       const { T, W, M, A } = spec;
+      const minWOk = spec.type === 'hyperlog' ? W > 0 : W >= 0;
       if (
         !Number.isFinite(T) ||
         !(T > 0) ||
@@ -39,7 +40,7 @@ export function isValidTransform(spec: TransformSpec): boolean {
         !Number.isFinite(M) ||
         !(M > 0) ||
         !Number.isFinite(W) ||
-        W < 0 ||
+        !minWOk ||
         !Number.isFinite(A)
       )
         return false;
@@ -90,6 +91,7 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
     linear: { type: 'linear', min: 0, max: range },
     log10: { type: 'log10', minDecade: 0, maxDecade: Math.max(1, Number(Math.log10(range).toFixed(2))) },
     logicle: { type: 'logicle', W: 0.5, T: range, M: 4.5, A: 0 },
+    hyperlog: { type: 'hyperlog', W: 0.5, T: range, M: 4.5, A: 0 },
     arcsinh: { type: 'arcsinh', cofactor: 5, min: -5, max: range },
   };
   function field(name: string, value: number, min?: number, max?: number) {
@@ -218,9 +220,15 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
       </label>
     );
   }
-  const shortLabel = { linear: 'Lin', log10: 'Log', logicle: 'Logicle', arcsinh: 'Asinh' }[spec.type];
+  const shortLabel = {
+    linear: 'Lin',
+    log10: 'Log',
+    logicle: 'Logicle',
+    hyperlog: 'Hyperlog',
+    arcsinh: 'Asinh',
+  }[spec.type];
   const maxLogicleW =
-    spec.type === 'logicle'
+    spec.type === 'logicle' || spec.type === 'hyperlog'
       ? Math.max(0.05, Math.floor((Math.min(spec.M / 2, (spec.M - spec.A) / 2) - 0.05) * 100) / 100)
       : 1;
   return (
@@ -262,12 +270,20 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
             <option value="linear">Linear</option>
             <option value="log10">Log10</option>
             <option value="logicle">Logicle</option>
+            <option value="hyperlog">Hyperlog</option>
             <option value="arcsinh">Arcsinh</option>
           </select>
         </label>
-        {spec.type === 'logicle' && (
+        {(spec.type === 'logicle' || spec.type === 'hyperlog') && (
           <>
-            {rangeField('W', spec.W, Math.max(0, -spec.A), maxLogicleW, 0.05, maxLogicleW)}
+            {rangeField(
+              'W',
+              spec.W,
+              Math.max(spec.type === 'hyperlog' ? 0.05 : 0, -spec.A),
+              maxLogicleW,
+              0.05,
+              maxLogicleW,
+            )}
             {field('T', spec.T, 1e-8, 1e12)}
             {field('M', spec.M, Math.max(0.5, Number((2 * spec.W + 0.1).toFixed(2))), 12)}
             {field('A', spec.A, -spec.W, Math.max(-spec.W, Number((spec.M - 2 * spec.W - 0.05).toFixed(2))))}
