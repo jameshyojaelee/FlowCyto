@@ -1,3 +1,4 @@
+import { forwardTransformValue } from '../transforms.js';
 import type {
   BooleanGateNode,
   GateNode,
@@ -6,6 +7,7 @@ import type {
   WorkspaceGroup,
 } from '../types.js';
 import {
+  covarianceToEllipse,
   fasinhAToMin,
   fasinhCofactorToM,
   fasinhMinToA,
@@ -412,8 +414,200 @@ interface PopulationParseContext {
   innerIdAlias: Map<string, string>;
   pendingBoolNodes: Array<{ gate: BooleanGateNode; rawRefs: string[]; parentPath: string }>;
   transforms?: Record<string, TransformSpec>;
+  compensationRef?: string;
   warnings?: string[];
   unsupportedV9Tags?: Set<string>;
+}
+
+function normalizeFlowJoV9ChannelName(raw: string): { name: string; isCompensated: boolean } {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 3 && trimmed.startsWith('<') && trimmed.endsWith('>')) {
+    return { name: trimmed.slice(1, -1).trim(), isCompensated: true };
+  }
+  return { name: trimmed, isCompensated: false };
+}
+
+function isFlowJoV9Negated(node: XmlNode | undefined): boolean {
+  if (!node) return false;
+  const neg = (getAttr(node, 'negated') ?? '').trim().toLowerCase();
+  if (neg === '1' || neg === 'true') return true;
+  const evIn = (getAttr(node, 'eventsInside') ?? '').trim();
+  return evIn === '0';
+}
+
+/**
+ * Convert FlowJo v9 biexponential parameters (`biexponentialDecades`, `biexponentialNegDecades`,
+ * `biexponentialWidth`, `maxRange`) into FlowCyto's exact Logicle TransformSpec.
+ * Per FlowJo v9/CytoML calibration tables: W = log10(-widthBasis) / 2.
+ */
+function normalizeFlowJoV9BiexParams(
+  maxRange: number,
+  widthBasis: number,
+  posDecades: number,
+  negDecades: number,
+): Extract<TransformSpec, { type: 'logicle' }> {
+  const T = Number.isFinite(maxRange) && maxRange > 0 ? maxRange : 262144;
+  const M = Math.max(1e-9, Math.min(150, Number.isFinite(posDecades) && posDecades > 0 ? posDecades : 4.5));
+  const maxW = Math.max(0, M / 2 - 1e-6);
+  let W: number;
+  if (!Number.isFinite(widthBasis)) {
+    W = Math.min(0.5, maxW);
+  } else if (widthBasis < 0) {
+    const absW = Math.abs(widthBasis);
+    W = absW > 1 ? Math.max(0, Math.min(maxW, Math.log10(absW) / 2)) : 0;
+  } else {
+    W = Math.max(0, Math.min(maxW, widthBasis));
+  }
+  const minA = W === 0 ? 0 : -W;
+  const maxA = Math.max(minA, Math.min(M - 2 * W, 150 - M));
+  const A = Math.max(minA, Math.min(maxA, Number.isFinite(negDecades) ? negDecades : 0));
+  return { type: 'logicle', T, W, M, A };
+}
+
+interface FlowJoV9CalibrationRegistry {
+  /** Keyed by "<CompMatrixName>|<ChannelName>" (exact comp+channel) */
+  byMatrixAndChannel: Map<string, TransformSpec>;
+  /** Keyed by "<ChannelName>" (unqualified channel table) */
+  byChannel: Map<string, TransformSpec>;
+  /** Fallback default biexponential transform (InputParameterTransform or <Preferences>) */
+  defaultBiex?: TransformSpec;
+}
+
+function parseFlowJoV9CalibrationTables(root: XmlNode): FlowJoV9CalibrationRegistry {
+  const byMatrixAndChannel = new Map<string, TransformSpec>();
+  const byChannel = new Map<string, TransformSpec>();
+  let defaultBiex: TransformSpec | undefined;
+
+  const calTablesNode = findChild(root, 'CalibrationTables');
+  if (calTablesNode) {
+    for (const tableNode of findChildren(calTablesNode, 'Table')) {
+      const tName = (getAttr(tableNode, 'name') ?? '').trim();
+      const posAttr = getAttr(tableNode, 'biexponentialDecades');
+      const wbAttr = getAttr(tableNode, 'biexponentialWidth');
+      if (posAttr === undefined || wbAttr === undefined) continue;
+      const pos = Number.parseFloat(posAttr);
+      const neg = Number.parseFloat(getAttr(tableNode, 'biexponentialNegDecades') ?? '0');
+      const wb = Number.parseFloat(wbAttr);
+      if (!Number.isFinite(pos) || !Number.isFinite(wb)) continue;
+
+      // Extract maxRange from the final calibration table value when available (matching CytoML)
+      let maxRange = 262144;
+      const trimmedText = tableNode.text.trim();
+      if (trimmedText.length > 0) {
+        const lastComma = trimmedText.lastIndexOf(',');
+        const lastVal = Number.parseFloat(
+          lastComma >= 0 ? trimmedText.slice(lastComma + 1).trim() : trimmedText,
+        );
+        if (Number.isFinite(lastVal) && lastVal > 0) {
+          maxRange = lastVal;
+        }
+      }
+      const spec = normalizeFlowJoV9BiexParams(maxRange, wb, pos, neg);
+
+      // Parse "<CompMatrixName> <<ChannelName>>" (e.g. "C2 T-cell CYTlyo <B710-A>")
+      const matChMatch = /^(.*?)\s*<([^<>]+)>$/.exec(tName);
+      if (matChMatch) {
+        const matName = matChMatch[1].trim();
+        const chName = matChMatch[2].trim();
+        if (matName && chName) {
+          byMatrixAndChannel.set(`${matName}|${chName}`, spec);
+        } else if (chName) {
+          byChannel.set(chName, spec);
+        }
+      } else if (/^InputParameterTransform/i.test(tName)) {
+        if (!defaultBiex) defaultBiex = spec;
+      } else if (tName) {
+        byChannel.set(tName, spec);
+      }
+    }
+  }
+
+  // Fallback to workspace <Preferences> custom biexponential defaults if present
+  if (!defaultBiex) {
+    const prefsNode = findChild(root, 'Preferences');
+    if (prefsNode) {
+      const posAttr =
+        getAttr(prefsNode, 'DT_32BitCustomDecades') ?? getAttr(prefsNode, 'DT_32BitFPDecades');
+      const wbAttr = getAttr(prefsNode, 'DT_32BitCustomWidth');
+      if (posAttr !== undefined && wbAttr !== undefined) {
+        const pos = Number.parseFloat(posAttr);
+        const neg = Number.parseFloat(
+          getAttr(prefsNode, 'DT_32BitCustomExtra') ?? getAttr(prefsNode, 'DT_32BitFPExtra') ?? '0',
+        );
+        const wb = Number.parseFloat(wbAttr);
+        if (Number.isFinite(pos) && Number.isFinite(wb)) {
+          defaultBiex = normalizeFlowJoV9BiexParams(262144, wb, pos, neg);
+        }
+      }
+    }
+  }
+
+  return { byMatrixAndChannel, byChannel, defaultBiex };
+}
+
+function buildFlowJoV9SampleTransforms(
+  sNode: XmlNode,
+  compMatrixName: string | undefined,
+  registry: FlowJoV9CalibrationRegistry,
+  existingTransforms: Record<string, TransformSpec>,
+): Record<string, TransformSpec> {
+  const out: Record<string, TransformSpec> = Object.create(null);
+  for (const [k, v] of Object.entries(existingTransforms)) {
+    out[k] = v;
+  }
+
+  const lookupBiex = (chName: string, fallbackMax: number): TransformSpec | undefined => {
+    if (compMatrixName) {
+      const exact = registry.byMatrixAndChannel.get(`${compMatrixName}|${chName}`);
+      if (exact) return exact;
+    }
+    const direct = registry.byChannel.get(chName);
+    if (direct) return direct;
+    if (registry.defaultBiex) {
+      if (registry.defaultBiex.type === 'logicle' && fallbackMax > 0 && fallbackMax !== 262144) {
+        return { ...registry.defaultBiex, T: fallbackMax };
+      }
+      return registry.defaultBiex;
+    }
+    return undefined;
+  };
+
+  for (const paramNode of findChildren(sNode, 'Parameter')) {
+    const rawName = (getAttr(paramNode, 'name') ?? '').trim();
+    if (!rawName) continue;
+    const { name: chName } = normalizeFlowJoV9ChannelName(rawName);
+    if (!chName || Object.prototype.hasOwnProperty.call(out, chName)) continue;
+
+    const logAttr = (getAttr(paramNode, 'log') ?? '0').trim();
+    const lowVal = Number.parseFloat(getAttr(paramNode, 'lowValue') ?? '0');
+    const highVal = Number.parseFloat(getAttr(paramNode, 'highValue') ?? '262144');
+    const safeMin = Number.isFinite(lowVal) ? lowVal : 0;
+    const safeMax = Number.isFinite(highVal) && highVal > safeMin ? highVal : Math.max(safeMin + 1, 262144);
+
+    if (logAttr === '1' || logAttr.toLowerCase() === 'true') {
+      const biex = lookupBiex(chName, safeMax);
+      if (biex) {
+        out[chName] = biex;
+      }
+    } else {
+      out[chName] = { type: 'linear', min: safeMin, max: safeMax };
+    }
+  }
+
+  // Also register any matrix-specific CalibrationTables for channels not listed in <Parameter>
+  if (compMatrixName) {
+    const prefix = `${compMatrixName}|`;
+    for (const [key, spec] of registry.byMatrixAndChannel.entries()) {
+      if (key.startsWith(prefix)) {
+        const chName = key.slice(prefix.length);
+        if (chName && !Object.prototype.hasOwnProperty.call(out, chName)) {
+          out[chName] = spec;
+        }
+      }
+    }
+  }
+
+  return out;
 }
 
 function registerName(ctx: PopulationParseContext, name: string, id: string): void {
@@ -511,15 +705,17 @@ function tryParseFlowJoV9Gate(
   const gateWrap = findChild(popNode, 'Gate');
   const searchNodes = gateWrap ? [gateWrap, popNode] : [popNode];
 
-  const extractV9Axes = (el: XmlNode): [string, string] => {
+  const extractV9Axes = (el: XmlNode, parentGateEl?: XmlNode): [string, string] => {
     let xCh =
       getAttr(el, 'xAxisName') ??
       getAttr(el, 'xParam') ??
+      (parentGateEl ? getAttr(parentGateEl, 'xAxisName') ?? getAttr(parentGateEl, 'xParam') : undefined) ??
       getAttr(popNode, 'xAxisName') ??
       '';
     let yCh =
       getAttr(el, 'yAxisName') ??
       getAttr(el, 'yParam') ??
+      (parentGateEl ? getAttr(parentGateEl, 'yAxisName') ?? getAttr(parentGateEl, 'yParam') : undefined) ??
       getAttr(popNode, 'yAxisName') ??
       '';
     if (!xCh || !yCh) {
@@ -529,21 +725,27 @@ function tryParseFlowJoV9Gate(
       }
     }
     if (!xCh || !yCh) {
-      const graphEl = findChild(el, 'Graph') ?? findChild(popNode, 'Graph');
-      if (graphEl) {
-        const axes = findChildren(graphEl, 'Axis');
-        if (!xCh && axes[0]) xCh = getAttr(axes[0], 'name') ?? '';
-        if (!yCh && axes[1]) yCh = getAttr(axes[1], 'name') ?? '';
-      }
-    }
-    if (!xCh || !yCh) {
-      const paramNames = findChild(el, 'ParameterNames') ?? findChild(popNode, 'ParameterNames');
+      const paramNames =
+        findChild(el, 'ParameterNames') ??
+        (parentGateEl ? findChild(parentGateEl, 'ParameterNames') : undefined) ??
+        findChild(popNode, 'ParameterNames');
       if (paramNames) {
         const strs = findDescendants(paramNames, 'String')
           .map((s) => s.text.trim())
           .filter(Boolean);
         if (!xCh && strs[0]) xCh = strs[0];
         if (!yCh && strs[1]) yCh = strs[1];
+      }
+    }
+    if (!xCh || !yCh) {
+      const graphEl =
+        findChild(el, 'Graph') ??
+        (parentGateEl ? findChild(parentGateEl, 'Graph') : undefined) ??
+        findChild(popNode, 'Graph');
+      if (graphEl) {
+        const axes = findChildren(graphEl, 'Axis');
+        if (!xCh && axes[0]) xCh = getAttr(axes[0], 'name') ?? '';
+        if (!yCh && axes[1]) yCh = getAttr(axes[1], 'name') ?? '';
       }
     }
     if (!xCh || !yCh) {
@@ -560,41 +762,248 @@ function tryParseFlowJoV9Gate(
     return [xCh.trim(), yCh.trim()];
   };
 
-  for (const container of searchNodes) {
-    // 1. FlowJo v9 <PolygonGate> / <Polygon>
-    const polyEl = findChild(container, 'PolygonGate') ?? findChild(container, 'Polygon');
-    if (polyEl) {
-      const [xCh, yCh] = extractV9Axes(polyEl);
-      const vertexNodes = [
-        ...findChildren(polyEl, 'Vertex'),
-        ...findDescendants(polyEl, 'Vertex'),
-      ];
-      // Deduplicate vertex nodes while preserving order
-      const seenVerts = new Set<XmlNode>();
-      const vertices: Array<[number, number]> = [];
-      for (const vn of vertexNodes) {
-        if (seenVerts.has(vn)) continue;
-        seenVerts.add(vn);
-        const xAttr = getAttr(vn, 'x');
-        const yAttr = getAttr(vn, 'y');
-        if (xAttr !== undefined && yAttr !== undefined) {
-          const x = Number.parseFloat(xAttr);
-          const y = Number.parseFloat(yAttr);
+  const extractV9Vertices = (node: XmlNode): Array<[number, number]> => {
+    const vertexNodes = [...findChildren(node, 'Vertex'), ...findDescendants(node, 'Vertex')];
+    const seenVerts = new Set<XmlNode>();
+    const vertices: Array<[number, number]> = [];
+    for (const vn of vertexNodes) {
+      if (seenVerts.has(vn)) continue;
+      seenVerts.add(vn);
+      const xAttr = getAttr(vn, 'x');
+      const yAttr = getAttr(vn, 'y');
+      if (xAttr !== undefined && yAttr !== undefined) {
+        const x = Number.parseFloat(xAttr);
+        const y = Number.parseFloat(yAttr);
+        if (Number.isFinite(x) && Number.isFinite(y)) vertices.push([x, y]);
+      } else {
+        const coords = findChildren(vn, 'Coordinate');
+        if (coords.length >= 2) {
+          const x = Number.parseFloat(getAttr(coords[0], 'value') ?? '');
+          const y = Number.parseFloat(getAttr(coords[1], 'value') ?? '');
           if (Number.isFinite(x) && Number.isFinite(y)) vertices.push([x, y]);
-        } else {
-          const coords = findChildren(vn, 'Coordinate');
-          if (coords.length >= 2) {
-            const x = Number.parseFloat(getAttr(coords[0], 'value') ?? '');
-            const y = Number.parseFloat(getAttr(coords[1], 'value') ?? '');
-            if (Number.isFinite(x) && Number.isFinite(y)) vertices.push([x, y]);
-          }
         }
       }
-      if (xCh && yCh && vertices.length >= 3) {
+    }
+    return vertices;
+  };
+
+  const lookupSampleTx = (chName: string): TransformSpec | undefined => {
+    if (!ctx.transforms) return undefined;
+    if (Object.prototype.hasOwnProperty.call(ctx.transforms, chName)) return ctx.transforms[chName];
+    return undefined;
+  };
+
+  const isAxisAlignedRect4 = (verts: readonly [number, number][]): {
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+  } | null => {
+    if (verts.length !== 4) return null;
+    const xs = verts.map((v) => v[0]);
+    const ys = verts.map((v) => v[1]);
+    const xMin = Math.min(...xs);
+    const xMax = Math.max(...xs);
+    const yMin = Math.min(...ys);
+    const yMax = Math.max(...ys);
+    const xTol = Math.max(1e-6, (xMax - xMin) * 1e-6);
+    const yTol = Math.max(1e-6, (yMax - yMin) * 1e-6);
+    for (const [vx, vy] of verts) {
+      const onX = Math.abs(vx - xMin) <= xTol || Math.abs(vx - xMax) <= xTol;
+      const onY = Math.abs(vy - yMin) <= yTol || Math.abs(vy - yMax) <= yTol;
+      if (!onX || !onY) return null;
+    }
+    return { xMin, xMax, yMin, yMax };
+  };
+
+  const buildV9EllipseFromAntipodalVertices = (
+    verts: readonly [number, number][],
+    xCh: string,
+    yCh: string,
+    id: string,
+    negated: boolean,
+    compRef: string | undefined,
+  ): GateNode | null => {
+    if (verts.length !== 4) return null;
+    const xTx = lookupSampleTx(xCh);
+    const yTx = lookupSampleTx(yCh);
+    const useDisplay =
+      (xTx !== undefined && xTx.type !== 'linear') ||
+      (yTx !== undefined && yTx.type !== 'linear');
+
+    const effXTx: TransformSpec | undefined = useDisplay
+      ? (xTx ?? { type: 'linear', min: 0, max: 262144 })
+      : undefined;
+    const effYTx: TransformSpec | undefined = useDisplay
+      ? (yTx ?? { type: 'linear', min: 0, max: 262144 })
+      : undefined;
+
+    const pts: Array<[number, number]> = verts.map(([vx, vy]) => [
+      effXTx ? forwardTransformValue(vx, effXTx) : vx,
+      effYTx ? forwardTransformValue(vy, effYTx) : vy,
+    ]);
+    if (pts.some(([px, py]) => !Number.isFinite(px) || !Number.isFinite(py))) return null;
+
+    // FlowJo v9 stores 4 antipodal axis endpoints: (p0, p1) = axis 1, (p2, p3) = axis 2.
+    // The quadratic form C = a*a^T + b*b^T is affine-invariant across axis scale rescalings.
+    const cx = 0.25 * (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]);
+    const cy = 0.25 * (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]);
+    const ax = 0.5 * (pts[1][0] - pts[0][0]);
+    const ay = 0.5 * (pts[1][1] - pts[0][1]);
+    const bx = 0.5 * (pts[3][0] - pts[2][0]);
+    const by = 0.5 * (pts[3][1] - pts[2][1]);
+    const c00 = ax * ax + bx * bx;
+    const c01 = ax * ay + bx * by;
+    const c11 = ay * ay + by * by;
+    if (!(c00 > 0) || !(c11 > 0) || !(c00 * c11 - c01 * c01 > 0)) return null;
+
+    const { rx, ry, angleRad } = covarianceToEllipse(c00, c01, c11, 1);
+    return {
+      id,
+      name: popName,
+      parentId: parentGateId,
+      type: 'ellipse',
+      xChannel: xCh,
+      yChannel: yCh,
+      cx,
+      cy,
+      rx,
+      ry,
+      angleRad,
+      coordinateSpace: useDisplay ? 'display' : 'raw',
+      ...(effXTx ? { xTransform: effXTx } : {}),
+      ...(effYTx ? { yTransform: effYTx } : {}),
+      ...(negated ? { complement: true } : {}),
+      ...(compRef ? { compensationRef: compRef } : {}),
+      metadata: { proposedBy: 'wsp' },
+    };
+  };
+
+  for (const container of searchNodes) {
+    // 1. FlowJo v9 <PolygonGate> wrapper (contains <Ellipse>, <PolyRect>, or <Polygon>) OR direct <PolyRect>/<Polygon>
+    const polyGateEl = findChild(container, 'PolygonGate');
+    const directPolyRectEl = !polyGateEl ? findChild(container, 'PolyRect') : undefined;
+    const directPolyEl = !polyGateEl && !directPolyRectEl ? findChild(container, 'Polygon') : undefined;
+    const polyRoot = polyGateEl ?? directPolyRectEl ?? directPolyEl;
+
+    if (polyRoot) {
+      const innerEllipse = polyGateEl ? findChild(polyGateEl, 'Ellipse') : undefined;
+      const innerPolyRect = polyGateEl ? findChild(polyGateEl, 'PolyRect') : directPolyRectEl;
+      const innerPoly = polyGateEl ? findChild(polyGateEl, 'Polygon') : directPolyEl;
+      const shapeEl = innerEllipse ?? innerPolyRect ?? innerPoly ?? polyRoot;
+
+      const negated =
+        isFlowJoV9Negated(popNode) ||
+        isFlowJoV9Negated(gateWrap) ||
+        isFlowJoV9Negated(polyGateEl) ||
+        isFlowJoV9Negated(shapeEl);
+
+      const [rawXCh, rawYCh] = extractV9Axes(shapeEl, polyGateEl);
+      const normX = normalizeFlowJoV9ChannelName(rawXCh);
+      const normY = normalizeFlowJoV9ChannelName(rawYCh);
+      const xCh = normX.name;
+      const yCh = normY.name;
+      const compRef =
+        normX.isCompensated || normY.isCompensated
+          ? (ctx.compensationRef ?? 'FCS')
+          : undefined;
+      const vertices = extractV9Vertices(shapeEl);
+
+      // 1a. FlowJo v9 <PolygonGate><Ellipse><Polygon> (4 antipodal ellipse endpoints)
+      if (innerEllipse && xCh && yCh && vertices.length === 4) {
         const id = ensureUniqueGateId(
-          getAttr(polyEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_poly_${ctx.out.length + 1}`,
+          getAttr(innerEllipse, 'id') ??
+            getAttr(polyRoot, 'id') ??
+            getAttr(popNode, 'id') ??
+            `fj9_ell_${ctx.out.length + 1}`,
           ctx.usedIds,
         );
+        const ellGate = buildV9EllipseFromAntipodalVertices(
+          vertices,
+          xCh,
+          yCh,
+          id,
+          negated,
+          compRef,
+        );
+        if (ellGate) return [ellGate];
+      }
+
+      // 1b. FlowJo v9 <PolyRect> axis-aligned rectangle (monotone-transform invariant in raw space)
+      if (innerPolyRect && xCh && yCh && vertices.length === 4) {
+        const rectBounds = isAxisAlignedRect4(vertices);
+        if (rectBounds) {
+          const id = ensureUniqueGateId(
+            getAttr(innerPolyRect, 'id') ??
+              getAttr(polyRoot, 'id') ??
+              getAttr(popNode, 'id') ??
+              `fj9_rect_${ctx.out.length + 1}`,
+            ctx.usedIds,
+          );
+          return [
+            {
+              id,
+              name: popName,
+              parentId: parentGateId,
+              type: 'rectangle',
+              xChannel: xCh,
+              yChannel: yCh,
+              xMin: rectBounds.xMin,
+              xMax: rectBounds.xMax,
+              yMin: rectBounds.yMin,
+              yMax: rectBounds.yMax,
+              coordinateSpace: 'raw',
+              ...(negated ? { complement: true } : {}),
+              ...(compRef ? { compensationRef: compRef } : {}),
+              metadata: { proposedBy: 'wsp' },
+            },
+          ];
+        }
+      }
+
+      // 1c. General FlowJo v9 <Polygon> (display-space if nonlinear axis transform is present, else raw)
+      if (xCh && yCh && vertices.length >= 3) {
+        const id = ensureUniqueGateId(
+          getAttr(shapeEl, 'id') ??
+            getAttr(polyRoot, 'id') ??
+            getAttr(popNode, 'id') ??
+            `fj9_poly_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        const xTx = lookupSampleTx(xCh);
+        const yTx = lookupSampleTx(yCh);
+        const useDisplay =
+          (xTx !== undefined && xTx.type !== 'linear') ||
+          (yTx !== undefined && yTx.type !== 'linear');
+
+        if (useDisplay) {
+          const effXTx: TransformSpec = xTx ?? { type: 'linear', min: 0, max: 262144 };
+          const effYTx: TransformSpec = yTx ?? { type: 'linear', min: 0, max: 262144 };
+          const dispVerts: Array<[number, number]> = vertices.map(([vx, vy]) => [
+            forwardTransformValue(vx, effXTx),
+            forwardTransformValue(vy, effYTx),
+          ]);
+          if (dispVerts.every(([px, py]) => Number.isFinite(px) && Number.isFinite(py))) {
+            return [
+              {
+                id,
+                name: popName,
+                parentId: parentGateId,
+                type: 'polygon',
+                xChannel: xCh,
+                yChannel: yCh,
+                vertices: dispVerts,
+                coordinateSpace: 'display',
+                xTransform: effXTx,
+                yTransform: effYTx,
+                ...(negated ? { complement: true } : {}),
+                ...(compRef ? { compensationRef: compRef } : {}),
+                metadata: { proposedBy: 'wsp' },
+              },
+            ];
+          }
+        }
+
         return [
           {
             id,
@@ -605,18 +1014,25 @@ function tryParseFlowJoV9Gate(
             yChannel: yCh,
             vertices,
             coordinateSpace: 'raw',
+            ...(negated ? { complement: true } : {}),
+            ...(compRef ? { compensationRef: compRef } : {}),
             metadata: { proposedBy: 'wsp' },
           },
         ];
       }
-      ctx.unsupportedV9Tags?.add(polyEl.localName);
+      ctx.unsupportedV9Tags?.add(polyRoot.localName);
       return [];
     }
 
     // 2. FlowJo v9 <Range> / <RangeGate>
     const rangeEl = findChild(container, 'Range') ?? findChild(container, 'RangeGate');
     if (rangeEl) {
-      const [xCh] = extractV9Axes(rangeEl);
+      const [rawXCh] = extractV9Axes(rangeEl);
+      const normX = normalizeFlowJoV9ChannelName(rawXCh);
+      const xCh = normX.name;
+      const negated =
+        isFlowJoV9Negated(popNode) || isFlowJoV9Negated(gateWrap) || isFlowJoV9Negated(rangeEl);
+      const compRef = normX.isCompensated ? (ctx.compensationRef ?? 'FCS') : undefined;
       const minRaw = getAttr(rangeEl, 'min') ?? getAttr(rangeEl, 'low');
       const maxRaw = getAttr(rangeEl, 'max') ?? getAttr(rangeEl, 'high');
       const min = minRaw !== undefined ? Number.parseFloat(minRaw) : -Infinity;
@@ -636,6 +1052,8 @@ function tryParseFlowJoV9Gate(
             min: Math.min(min, max),
             max: Math.max(min, max),
             coordinateSpace: 'raw',
+            ...(negated ? { complement: true } : {}),
+            ...(compRef ? { compensationRef: compRef } : {}),
             metadata: { proposedBy: 'wsp' },
           },
         ];
@@ -647,7 +1065,15 @@ function tryParseFlowJoV9Gate(
     // 3. FlowJo v9 <Rect> / <Rectangle> / <RectangleGate> (attribute-based)
     const rectEl = findChild(container, 'Rect') ?? findChild(container, 'Rectangle');
     if (rectEl) {
-      const [xCh, yCh] = extractV9Axes(rectEl);
+      const [rawXCh, rawYCh] = extractV9Axes(rectEl);
+      const normX = normalizeFlowJoV9ChannelName(rawXCh);
+      const normY = normalizeFlowJoV9ChannelName(rawYCh);
+      const xCh = normX.name;
+      const yCh = normY.name;
+      const negated =
+        isFlowJoV9Negated(popNode) || isFlowJoV9Negated(gateWrap) || isFlowJoV9Negated(rectEl);
+      const compRef =
+        normX.isCompensated || normY.isCompensated ? (ctx.compensationRef ?? 'FCS') : undefined;
       const xMin = Number.parseFloat(getAttr(rectEl, 'left') ?? getAttr(rectEl, 'xMin') ?? '');
       const xMax = Number.parseFloat(getAttr(rectEl, 'right') ?? getAttr(rectEl, 'xMax') ?? '');
       const yMin = Number.parseFloat(getAttr(rectEl, 'bottom') ?? getAttr(rectEl, 'yMin') ?? '');
@@ -670,6 +1096,8 @@ function tryParseFlowJoV9Gate(
             yMin: Math.min(yMin, yMax),
             yMax: Math.max(yMin, yMax),
             coordinateSpace: 'raw',
+            ...(negated ? { complement: true } : {}),
+            ...(compRef ? { compensationRef: compRef } : {}),
             metadata: { proposedBy: 'wsp' },
           },
         ];
@@ -678,10 +1106,34 @@ function tryParseFlowJoV9Gate(
       return [];
     }
 
-    // 4. FlowJo v9 <Ellipse> / <EllipseGate>
+    // 4. FlowJo v9 <Ellipse> / <EllipseGate> (antipodal 4-vertex OR attribute-based)
     const ellEl = findChild(container, 'Ellipse') ?? findChild(container, 'EllipseGate');
     if (ellEl) {
-      const [xCh, yCh] = extractV9Axes(ellEl);
+      const [rawXCh, rawYCh] = extractV9Axes(ellEl);
+      const normX = normalizeFlowJoV9ChannelName(rawXCh);
+      const normY = normalizeFlowJoV9ChannelName(rawYCh);
+      const xCh = normX.name;
+      const yCh = normY.name;
+      const negated =
+        isFlowJoV9Negated(popNode) || isFlowJoV9Negated(gateWrap) || isFlowJoV9Negated(ellEl);
+      const compRef =
+        normX.isCompensated || normY.isCompensated ? (ctx.compensationRef ?? 'FCS') : undefined;
+      const vertices = extractV9Vertices(ellEl);
+      if (xCh && yCh && vertices.length === 4) {
+        const id = ensureUniqueGateId(
+          getAttr(ellEl, 'id') ?? getAttr(popNode, 'id') ?? `fj9_ell_${ctx.out.length + 1}`,
+          ctx.usedIds,
+        );
+        const ellGate = buildV9EllipseFromAntipodalVertices(
+          vertices,
+          xCh,
+          yCh,
+          id,
+          negated,
+          compRef,
+        );
+        if (ellGate) return [ellGate];
+      }
       const cx = Number.parseFloat(getAttr(ellEl, 'centerX') ?? getAttr(ellEl, 'x') ?? '');
       const cy = Number.parseFloat(getAttr(ellEl, 'centerY') ?? getAttr(ellEl, 'y') ?? '');
       const rx = Number.parseFloat(getAttr(ellEl, 'radiusX') ?? getAttr(ellEl, 'a') ?? '');
@@ -706,6 +1158,8 @@ function tryParseFlowJoV9Gate(
             ry,
             angleRad: Number.isFinite(angleDeg) ? (angleDeg * Math.PI) / 180 : 0,
             coordinateSpace: 'raw',
+            ...(negated ? { complement: true } : {}),
+            ...(compRef ? { compensationRef: compRef } : {}),
             metadata: { proposedBy: 'wsp' },
           },
         ];
@@ -1050,15 +1504,35 @@ export function parseWsp(xml: string): WspWorkspaceData {
       if (parsed) registerSpilloverMatrix(parsed);
     }
   }
-  for (const v9MatNode of findDescendants(root, 'CompensationMatrix')) {
+  const v9RootCompEntries: Array<{
+    registeredId: string;
+    name: string;
+    spillover: SpilloverMatrixData;
+  }> = [];
+  const v9CompMatricesNode = findChild(root, 'CompensationMatrices');
+  const v9MatrixNodes = v9CompMatricesNode
+    ? findChildren(v9CompMatricesNode, 'CompensationMatrix')
+    : findDescendants(root, 'CompensationMatrix');
+  for (const v9MatNode of v9MatrixNodes) {
     const parsed = parseFlowJoV9CompensationMatrixNode(v9MatNode);
-    if (parsed) registerSpilloverMatrix(parsed);
+    if (parsed) {
+      const registeredId = registerSpilloverMatrix(parsed);
+      v9RootCompEntries.push({
+        registeredId,
+        name: parsed.name,
+        spillover: parsed.spillover,
+      });
+    }
   }
   const unsupportedV9Tags = new Set<string>();
   const isFlowJoV9 =
     version === '2.0' ||
     /^9\./.test(getAttr(root, 'flowJoVersion') ?? '') ||
-    findDescendants(root, 'CompensationMatrix').length > 0;
+    v9RootCompEntries.length > 0 ||
+    findChild(root, 'CalibrationTables') !== undefined;
+  const v9CalibrationRegistry = isFlowJoV9
+    ? parseFlowJoV9CalibrationTables(root)
+    : undefined;
 
   // Parse FlowJo <Groups>/<GroupNode> membership and group-level template gates
   const groups: WorkspaceGroup[] = [];
@@ -1125,31 +1599,77 @@ export function parseWsp(xml: string): WspWorkspaceData {
       `Sample_${i + 1}`;
     const uri = (dataSet && getAttr(dataSet, 'uri')) ?? name;
 
+    // Extract FlowJo sample keywords ($TIMESTEP, FJ_CompMatrixName) first so FlowJo v9
+    // compensation matrices & calibration tables resolve before parsing sample gates.
+    const keywordsNode = findChild(sNode, 'Keywords');
+    let sampleTimestep: number | undefined;
+    let fjCompMatrixName: string | undefined;
+    if (keywordsNode) {
+      for (const kw of findChildren(keywordsNode, 'Keyword')) {
+        const kwName = (getAttr(kw, 'name') ?? '').trim();
+        const kwUpper = kwName.toUpperCase();
+        if (kwUpper === '$TIMESTEP') {
+          const val = Number.parseFloat(getAttr(kw, 'value') ?? '');
+          if (Number.isFinite(val) && val > 0 && val !== 1) sampleTimestep = val;
+        } else if (kwUpper === 'FJ_COMPMATRIXNAME') {
+          const val = (getAttr(kw, 'value') ?? '').trim();
+          if (val) fjCompMatrixName = val;
+        }
+      }
+    }
+
     const spillNode = findChild(sNode, 'spilloverMatrix');
     const v9SpillNode = !spillNode ? findChild(sNode, 'CompensationMatrix') : undefined;
-    const parsedSpill = spillNode
+    let parsedSpill = spillNode
       ? parseSpilloverMatrixNode(spillNode)
       : v9SpillNode
         ? parseFlowJoV9CompensationMatrixNode(v9SpillNode)
         : undefined;
-    const spilloverMatrixId = parsedSpill ? registerSpilloverMatrix(parsedSpill, sampleId) : undefined;
-    const txNode = findChild(sNode, 'Transformations');
-    const transforms = parseWspTransforms(txNode);
+    let spilloverMatrixId = parsedSpill ? registerSpilloverMatrix(parsedSpill, sampleId) : undefined;
+    let resolvedCompMatrixName = parsedSpill?.name ?? fjCompMatrixName;
 
-    // Extract FlowJo sample $TIMESTEP keyword and FlowJo <transforms:linear gain="..."> on Time.
-    // FlowJo stores Time gates & Time linear axes scaled by linear.gain (or $TIMESTEP fallback).
-    const keywordsNode = findChild(sNode, 'Keywords');
-    let sampleTimestep: number | undefined;
-    if (keywordsNode) {
-      for (const kw of findChildren(keywordsNode, 'Keyword')) {
-        const kwName = (getAttr(kw, 'name') ?? '').trim().toUpperCase();
-        if (kwName === '$TIMESTEP') {
-          const val = Number.parseFloat(getAttr(kw, 'value') ?? '');
-          if (Number.isFinite(val) && val > 0 && val !== 1) sampleTimestep = val;
-          break;
+    // Resolve FlowJo v9 root <CompensationMatrices> binding via FJ_CompMatrixName or 1-based compensationID
+    if (!spilloverMatrixId && v9RootCompEntries.length > 0) {
+      let matchedEntry = fjCompMatrixName
+        ? v9RootCompEntries.find((e) => e.name === fjCompMatrixName)
+        : undefined;
+      if (!matchedEntry) {
+        const compIdAttr = (getAttr(sNode, 'compensationID') ?? '').trim();
+        if (compIdAttr) {
+          matchedEntry = v9RootCompEntries.find(
+            (e) => e.registeredId === compIdAttr || e.name === compIdAttr,
+          );
+          if (!matchedEntry && /^\d+$/.test(compIdAttr)) {
+            const idx1 = Number.parseInt(compIdAttr, 10);
+            if (idx1 >= 1 && idx1 <= v9RootCompEntries.length) {
+              matchedEntry = v9RootCompEntries[idx1 - 1];
+            }
+          }
         }
       }
+      if (matchedEntry) {
+        spilloverMatrixId = matchedEntry.registeredId;
+        parsedSpill = {
+          id: matchedEntry.registeredId,
+          name: matchedEntry.name,
+          spillover: matchedEntry.spillover,
+        };
+        resolvedCompMatrixName = matchedEntry.name;
+      }
     }
+
+    const txNode = findChild(sNode, 'Transformations');
+    const parsedV10Transforms = parseWspTransforms(txNode);
+    const transforms =
+      isFlowJoV9 && v9CalibrationRegistry
+        ? buildFlowJoV9SampleTransforms(
+            sNode,
+            resolvedCompMatrixName,
+            v9CalibrationRegistry,
+            parsedV10Transforms,
+          )
+        : parsedV10Transforms;
+
     let timeLinearGain: number | undefined;
     for (const [k, tx] of Object.entries(transforms)) {
       if (/^(?:time|hdr-?t)$/i.test(k.trim()) && tx.type === 'linear' && tx.gain !== undefined && tx.gain > 0 && tx.gain !== 1) {
@@ -1183,6 +1703,7 @@ export function parseWsp(xml: string): WspWorkspaceData {
         innerIdAlias: new Map(),
         pendingBoolNodes: [],
         transforms,
+        compensationRef: spilloverMatrixId,
         warnings,
         unsupportedV9Tags,
       };

@@ -120,7 +120,11 @@ function invertSquareMatrix(mat: readonly (readonly number[])[]): number[][] | n
 const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Unmixed-)/i;
 
 function stripCompPrefix(name: string): string {
-  return name.trim().replace(COMP_PREFIX_RE, '');
+  let s = name.trim();
+  if (s.length >= 3 && s.startsWith('<') && s.endsWith('>')) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(COMP_PREFIX_RE, '');
 }
 
 /**

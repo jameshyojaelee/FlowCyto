@@ -17,10 +17,6 @@ interface LogicleLut {
   posMaxBits: number;
   posMaxX: number;
   posTable: Float64Array;
-  negBaseSlot: number;
-  negMaxBits: number;
-  negMaxAbsX: number;
-  negTable: Float64Array;
 }
 
 function getLinearGain(spec: Extract<TransformSpec, { type: 'linear' }>): number {
@@ -179,46 +175,49 @@ export class LogicleScale {
 
   /**
    * Exact inverse transform: display scale y -> data value x.
-   * Uses expm1 centered at x1 to eliminate cancellation near zero.
+   * Uses Moore & Parks (2012) / Gating-ML 2.0 §6.5 odd reflection around x1
+   * with expm1 formulation to eliminate cancellation near zero.
    */
   inverse(y: number): number {
     if (!Number.isFinite(y)) return y;
     const u = y - this.x1;
     if (u === 0) return 0;
-    return this.p * Math.expm1(this.b * u) - this.q * Math.expm1(-this.d * u);
+    const neg = u < 0;
+    const au = neg ? -u : u;
+    const mag = this.p * Math.expm1(this.b * au) - this.q * Math.expm1(-this.d * au);
+    return neg ? -mag : mag;
   }
 
   /**
    * Exact forward transform via Halley's method with bracket safeguard (used for LUT construction,
-   * extreme parameters, and out-of-range inputs).
+   * extreme parameters, and out-of-range inputs). Exploits odd reflection S(x1 - u) = -S(x1 + u).
    */
   private exactScale(x: number, initialU?: number): number {
     if (!Number.isFinite(x)) return x;
     if (x === 0) return this.x1;
 
+    const neg = x < 0;
+    const ax = neg ? -x : x;
     const { p, q, b, d, slopeAtZero } = this;
     const maxU = 600 / b;
-    const minU = d > 1e-12 ? -600 / d : -1e12;
 
-    // Smooth initial guess for u = y - x1
+    // Smooth initial guess for u = |y - x1| > 0
     let u: number;
-    if (initialU !== undefined && Number.isFinite(initialU)) {
+    if (initialU !== undefined && Number.isFinite(initialU) && initialU > 0) {
       u = initialU;
     } else {
-      const linearU = x / slopeAtZero;
-      if (Math.abs(linearU) < 0.05) {
+      const linearU = ax / slopeAtZero;
+      if (linearU < 0.05) {
         u = linearU;
-      } else if (x > 0) {
-        u = Math.log1p(x / p) / b;
       } else {
-        u = -Math.log1p(-x / q) / d;
+        u = Math.log1p(ax / p) / b;
       }
     }
     if (u > maxU) u = maxU;
-    if (u < minU) u = minU;
+    if (u < 0) u = 0;
 
-    // Halley's iteration with bracket safeguard
-    let lo = -Infinity;
+    // Halley's iteration with bracket safeguard on u > 0
+    let lo = 0;
     let hi = Infinity;
     const tol = 1e-14;
 
@@ -228,16 +227,16 @@ export class LogicleScale {
       const eb = Math.exp(bu);
       const ed = Math.exp(du);
       const fx =
-        p * (Math.abs(bu) < 1e-4 ? Math.expm1(bu) : eb - 1) -
-        q * (Math.abs(du) < 1e-4 ? Math.expm1(du) : ed - 1) -
-        x;
+        p * (bu < 1e-4 ? Math.expm1(bu) : eb - 1) -
+        q * (-du < 1e-4 ? Math.expm1(du) : ed - 1) -
+        ax;
 
       if (fx < 0) {
         lo = Math.max(lo, u);
       } else if (fx > 0) {
         hi = Math.min(hi, u);
       } else {
-        return this.x1 + u;
+        return neg ? this.x1 - u : this.x1 + u;
       }
 
       const f1 = p * b * eb + q * d * ed;
@@ -250,33 +249,32 @@ export class LogicleScale {
         if (Number.isFinite(lo) && Number.isFinite(hi)) {
           nextU = 0.5 * (lo + hi);
         } else {
-          // Pure damped Newton step
           step = fx / f1;
           nextU = u - Math.max(-2, Math.min(2, step));
         }
       }
 
       if (nextU > maxU) nextU = maxU;
-      if (nextU < minU) nextU = minU;
+      if (nextU < 0) nextU = 0;
 
       const relChange = Math.abs(nextU - u);
       u = nextU;
-      const resTol = 1e-13 * (Math.abs(x) + this.T * 1e-15);
+      const resTol = 1e-13 * (ax + this.T * 1e-15);
       if (
-        relChange <= 1e-15 * (1 + Math.abs(u)) ||
-        (relChange <= tol * (1 + Math.abs(u)) && Math.abs(fx) <= resTol)
+        relChange <= 1e-15 * (1 + u) ||
+        (relChange <= tol * (1 + u) && Math.abs(fx) <= resTol)
       ) {
         break;
       }
     }
 
-    return this.x1 + u;
+    return neg ? this.x1 - u : this.x1 + u;
   }
 
   /**
-   * Lazily build direct-indexed piecewise cubic Hermite LUT:
-   * - Linear zone [-xLin, +xLin]: 512 uniform segments
-   * - Positive & negative log zones: IEEE-754 Float32 exponent + top 6 mantissa bits (64 bins/octave)
+   * Lazily build direct-indexed piecewise cubic Hermite LUT on x >= 0 (odd-reflected for x < 0):
+   * - Linear zone [0, +xLin]: 512 uniform segments
+   * - Positive log zone [xLin, posMaxX): IEEE-754 Float32 exponent + top 6 mantissa bits (64 bins/octave)
    * Achieves < 1e-9 accuracy in y with zero transcendentals or binary search per lookup.
    */
   private getLut(): LogicleLut | null {
@@ -287,29 +285,20 @@ export class LogicleScale {
     const e0 = Math.ceil(Math.log2(rawLin));
     const posTarget = Math.max(this.T * 16, Math.pow(2, e0 + 4));
     const ePosMax = Math.min(110, Math.max(e0 + 4, Math.ceil(Math.log2(Math.min(1e30, posTarget)))));
-    const negInv = Math.abs(this.inverse(-0.5));
-    const negTarget = Math.max(
-      Number.isFinite(negInv) ? Math.min(1e20, negInv * 4) : this.T,
-      Math.pow(2, e0 + 4),
-    );
-    const eNegMax = Math.min(110, Math.max(e0 + 4, Math.ceil(Math.log2(Math.min(1e20, negTarget)))));
 
     if (
       !Number.isFinite(e0) ||
       !Number.isFinite(ePosMax) ||
-      !Number.isFinite(eNegMax) ||
       e0 < -80 ||
       e0 > 60 ||
       ePosMax <= e0 ||
-      eNegMax <= e0 ||
-      ePosMax - e0 > 64 ||
-      eNegMax - e0 > 64
+      ePosMax - e0 > 64
     ) {
       this.lut = null;
       return null;
     }
 
-    const derivY = (y: number): number => {
+    const derivYPos = (y: number): number => {
       const u = y - x1;
       const sp = p * b * Math.exp(b * u) + q * d * Math.exp(-d * u);
       return sp > 0 && Number.isFinite(sp) ? 1 / sp : 0;
@@ -317,17 +306,17 @@ export class LogicleScale {
 
     const xLin = Math.pow(2, e0);
     const linBits = (e0 + 127) << 23;
-    const linStep = (2 * xLin) / LUT_LIN_N;
+    const linStep = xLin / LUT_LIN_N;
     const invLinStep = 1 / linStep;
 
-    // 1. Build linear zone cubic Hermite table on [-xLin, +xLin]
+    // 1. Build linear zone cubic Hermite table on [0, xLin]
     const linTable = new Float64Array(LUT_LIN_N * 4);
-    let prevY = this.exactScale(-xLin);
-    let prevDy = derivY(prevY);
+    let prevY = x1;
+    let prevDy = 1 / slopeAtZero;
     for (let k = 0; k < LUT_LIN_N; k++) {
-      const xNext = k + 1 === LUT_LIN_N ? xLin : -xLin + (k + 1) * linStep;
+      const xNext = k + 1 === LUT_LIN_N ? xLin : (k + 1) * linStep;
       const nextY = this.exactScale(xNext, prevY - x1);
-      const nextDy = derivY(nextY);
+      const nextDy = derivYPos(nextY);
       const m0 = linStep * prevDy;
       const m1 = linStep * nextDy;
       const dY = nextY - prevY;
@@ -347,14 +336,14 @@ export class LogicleScale {
     const posMaxX = Math.pow(2, ePosMax);
     const posTable = new Float64Array(posSegs * 4);
     prevY = this.exactScale(xLin, prevY - x1);
-    prevDy = derivY(prevY);
+    prevDy = derivYPos(prevY);
     for (let s = 0; s < posSegs; s++) {
       const oct = e0 + (s >>> 6);
       const mHi = s & 63;
       const step = Math.pow(2, oct - 6);
       const xNext = Math.pow(2, oct) + (mHi + 1) * step;
       const nextY = this.exactScale(xNext, prevY - x1);
-      const nextDy = derivY(nextY);
+      const nextDy = derivYPos(nextY);
       const m0 = step * prevDy;
       const m1 = step * nextDy;
       const dY = nextY - prevY;
@@ -363,33 +352,6 @@ export class LogicleScale {
       posTable[off + 1] = m0;
       posTable[off + 2] = 3 * dY - 2 * m0 - m1;
       posTable[off + 3] = m0 + m1 - 2 * dY;
-      prevY = nextY;
-      prevDy = nextDy;
-    }
-
-    // 3. Build negative IEEE-754 octave table on (-2^eNegMax, -2^e0]
-    const negSegs = (eNegMax - e0) * 64;
-    const negBaseSlot = posBaseSlot;
-    const negMaxBits = (eNegMax + 127) << 23;
-    const negMaxAbsX = Math.pow(2, eNegMax);
-    const negTable = new Float64Array(negSegs * 4);
-    prevY = this.exactScale(-xLin);
-    prevDy = derivY(prevY);
-    for (let s = 0; s < negSegs; s++) {
-      const oct = e0 + (s >>> 6);
-      const mHi = s & 63;
-      const step = Math.pow(2, oct - 6);
-      const aNext = Math.pow(2, oct) + (mHi + 1) * step;
-      const nextY = this.exactScale(-aNext, prevY - x1);
-      const nextDy = derivY(nextY);
-      const m0 = -step * prevDy;
-      const m1 = -step * nextDy;
-      const dY = nextY - prevY;
-      const off = s * 4;
-      negTable[off] = prevY;
-      negTable[off + 1] = m0;
-      negTable[off + 2] = 3 * dY - 2 * m0 - m1;
-      negTable[off + 3] = m0 + m1 - 2 * dY;
       prevY = nextY;
       prevDy = nextDy;
     }
@@ -403,10 +365,6 @@ export class LogicleScale {
       posMaxBits,
       posMaxX,
       posTable,
-      negBaseSlot,
-      negMaxBits,
-      negMaxAbsX,
-      negTable,
     };
     return this.lut;
   }
@@ -414,18 +372,19 @@ export class LogicleScale {
   /**
    * Exact forward transform: data value x -> display scale y in ~[0, 1].
    * Uses the precomputed cubic Hermite LUT + single Halley cubic polish step
-   * to achieve full Float64 (< 1e-13) roundtrip precision at a fraction of the cost.
+   * with Moore & Parks (2012) odd reflection around x1 for x < 0.
    */
   scale(x: number): number {
     if (!Number.isFinite(x)) return x;
     if (x === 0) return this.x1;
 
+    const neg = x < 0;
+    const absX = neg ? -x : x;
     const lut = this.getLut();
     if (lut) {
       let y0 = Number.NaN;
-      const absX = x < 0 ? -x : x;
       if (absX < lut.xLin) {
-        const uIdx = (x + lut.xLin) * lut.invLinStep;
+        const uIdx = absX * lut.invLinStep;
         let idx = uIdx | 0;
         if (idx >= LUT_LIN_N) idx = LUT_LIN_N - 1;
         else if (idx < 0) idx = 0;
@@ -433,8 +392,8 @@ export class LogicleScale {
         const off = idx * 4;
         const tbl = lut.linTable;
         y0 = tbl[off] + t * (tbl[off + 1] + t * (tbl[off + 2] + t * tbl[off + 3]));
-      } else if (x > 0 && x < lut.posMaxX) {
-        LUT_SCRATCH_F32[0] = x;
+      } else if (absX < lut.posMaxX) {
+        LUT_SCRATCH_F32[0] = absX;
         const bits = LUT_SCRATCH_U32[0];
         if (bits >= lut.linBits && bits < lut.posMaxBits) {
           const slot = (bits >>> LUT_M_SHIFT) - lut.posBaseSlot;
@@ -443,20 +402,10 @@ export class LogicleScale {
           const tbl = lut.posTable;
           y0 = tbl[off] + t * (tbl[off + 1] + t * (tbl[off + 2] + t * tbl[off + 3]));
         }
-      } else if (x < 0 && absX < lut.negMaxAbsX) {
-        LUT_SCRATCH_F32[0] = absX;
-        const bits = LUT_SCRATCH_U32[0];
-        if (bits >= lut.linBits && bits < lut.negMaxBits) {
-          const slot = (bits >>> LUT_M_SHIFT) - lut.negBaseSlot;
-          const t = (bits & LUT_M_MASK) * INV_131072;
-          const off = slot * 4;
-          const tbl = lut.negTable;
-          y0 = tbl[off] + t * (tbl[off + 1] + t * (tbl[off + 2] + t * tbl[off + 3]));
-        }
       }
 
       if (Number.isFinite(y0)) {
-        // One cubic-convergence Halley polish step lifts <1e-7 LUT guess to <1e-15 Float64 exactness
+        // One cubic-convergence Halley polish step on positive u = y0 - x1 >= 0
         const u = y0 - this.x1;
         const { p, q, b, d } = this;
         const bu = b * u;
@@ -464,15 +413,16 @@ export class LogicleScale {
         const eb = Math.exp(bu);
         const ed = Math.exp(du);
         const fx =
-          p * (Math.abs(bu) < 1e-4 ? Math.expm1(bu) : eb - 1) -
-          q * (Math.abs(du) < 1e-4 ? Math.expm1(du) : ed - 1) -
-          x;
+          p * (bu < 1e-4 ? Math.expm1(bu) : eb - 1) -
+          q * (-du < 1e-4 ? Math.expm1(du) : ed - 1) -
+          absX;
         const f1 = p * b * eb + q * d * ed;
         const f2 = p * b * b * eb - q * d * d * ed;
         const denom = f1 - (0.5 * fx * f2) / f1;
         const step = denom !== 0 && Number.isFinite(denom) ? fx / denom : fx / f1;
         if (Number.isFinite(step) && Math.abs(step) <= 1e-4) {
-          return this.x1 + (u - step);
+          const uPolished = u - step;
+          return neg ? this.x1 - uPolished : this.x1 + uPolished;
         }
         return this.exactScale(x, u);
       }
@@ -495,54 +445,45 @@ export class LogicleScale {
 
     const u32 = new Uint32Array(src.buffer, src.byteOffset, n);
     const {
-      xLin,
       invLinStep,
       linBits,
       linTable,
       posBaseSlot,
       posMaxBits,
       posTable,
-      negBaseSlot,
-      negMaxBits,
-      negTable,
     } = lut;
     const x1 = this.x1;
+    const twoX1 = 2 * x1;
 
     for (let i = 0; i < n; i++) {
       const bits = u32[i];
       const absBits = bits & 0x7fffffff;
+      const isNeg = (bits & 0x80000000) !== 0;
       if (absBits < linBits) {
         if (absBits === 0) {
           dst[i] = x1;
         } else {
-          const uIdx = (src[i] + xLin) * invLinStep;
+          const v = src[i];
+          const absV = v < 0 ? -v : v;
+          const uIdx = absV * invLinStep;
           let idx = uIdx | 0;
           if (idx >= LUT_LIN_N) idx = LUT_LIN_N - 1;
           else if (idx < 0) idx = 0;
           const t = uIdx - idx;
           const off = idx * 4;
-          dst[i] =
+          const yPos =
             linTable[off] +
             t * (linTable[off + 1] + t * (linTable[off + 2] + t * linTable[off + 3]));
+          dst[i] = isNeg ? twoX1 - yPos : yPos;
         }
-      } else if ((bits & 0x80000000) === 0) {
-        if (absBits < posMaxBits) {
-          const slot = (absBits >>> LUT_M_SHIFT) - posBaseSlot;
-          const t = (absBits & LUT_M_MASK) * INV_131072;
-          const off = slot * 4;
-          dst[i] =
-            posTable[off] +
-            t * (posTable[off + 1] + t * (posTable[off + 2] + t * posTable[off + 3]));
-        } else {
-          dst[i] = this.exactScale(src[i]);
-        }
-      } else if (absBits < negMaxBits) {
-        const slot = (absBits >>> LUT_M_SHIFT) - negBaseSlot;
+      } else if (absBits < posMaxBits) {
+        const slot = (absBits >>> LUT_M_SHIFT) - posBaseSlot;
         const t = (absBits & LUT_M_MASK) * INV_131072;
         const off = slot * 4;
-        dst[i] =
-          negTable[off] +
-          t * (negTable[off + 1] + t * (negTable[off + 2] + t * negTable[off + 3]));
+        const yPos =
+          posTable[off] +
+          t * (posTable[off + 1] + t * (posTable[off + 2] + t * posTable[off + 3]));
+        dst[i] = isNeg ? twoX1 - yPos : yPos;
       } else {
         dst[i] = this.exactScale(src[i]);
       }
