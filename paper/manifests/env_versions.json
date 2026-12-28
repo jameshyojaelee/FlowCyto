@@ -1,0 +1,274 @@
+{
+  "generated_at_utc": "2026-12-28T18:20:33.765142+00:00",
+  "host": "ne1dc6-006.nygenome.org",
+  "binaries": {
+    "node": "/gpfs/commons/home/jameslee/.local/share/t3-node/bin/node",
+    "npm": "/nfs/sw/easybuild/software/nodejs/20.13.1-GCCcore-13.3.0/bin/npm",
+    "python": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/bin/python",
+    "Rscript": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/bin/Rscript",
+    "cargo": "/gpfs/commons/home/jameslee/.cargo/bin/cargo",
+    "rustc": "/gpfs/commons/home/jameslee/.cargo/bin/rustc",
+    "flowcyto_cli": "/scratch/jameslee/projects/FlowCyto/packages/cli/dist/index.js"
+  },
+  "flowcyto": {
+    "repo_path": "/scratch/jameslee/projects/FlowCyto",
+    "commit": "61d4305fc29cfa6795c941803c913831db8a0feb",
+    "expected_commit": "61d4305fc29cfa6795c941803c913831db8a0feb",
+    "commit_matches": true,
+    "clean_worktree": true,
+    "package_version": "0.1.17",
+    "cli_help_exit_code": 0,
+    "rust_accel_crate": "/scratch/jameslee/projects/FlowCyto/crates/tauri-plugin-flowcyto",
+    "rust_accel_source": "/scratch/jameslee/projects/FlowCyto/crates/tauri-plugin-flowcyto/src/accel.rs"
+  },
+  "toolchains": {
+    "node": "v20.13.1",
+    "npm": "10.5.2",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python": "3.12.16",
+    "R": "4.5.2",
+    "R_version_string": "R version 4.5.2 (2025-10-31)",
+    "Bioconductor": "3.22"
+  },
+  "python_env": {
+    "prefix": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref",
+    "pip_freeze_file": "/scratch/jameslee/paper-data/flowcyto/envs/py_pip_freeze.txt",
+    "packages": {
+      "flowkit": {
+        "installed_and_imported": true,
+        "version": "1.3.2",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/flowkit/__init__.py"
+      },
+      "flowio": {
+        "installed_and_imported": true,
+        "version": "1.4.0",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/flowio/__init__.py"
+      },
+      "pyreflow": {
+        "installed_and_imported": true,
+        "version": "0.1.1",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/pyreflow/__init__.py",
+        "source": "https://github.com/usnistgov/fireflow.git@8e4a795b2ecad0cdfe805d6ab046f83d3d46153d#subdirectory=pyreflow",
+        "note": "Built from NIST usnistgov/fireflow Rust repo via maturin; PyPI 'pyreflow' is an unrelated PDF converter."
+      },
+      "scipy": {
+        "installed_and_imported": true,
+        "version": "1.18.1",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/scipy/__init__.py"
+      },
+      "numpy": {
+        "installed_and_imported": true,
+        "version": "2.5.5",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/numpy/__init__.py"
+      },
+      "pandas": {
+        "installed_and_imported": true,
+        "version": "2.3.3",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/pandas/__init__.py"
+      },
+      "lxml": {
+        "installed_and_imported": true,
+        "version": "6.2.1",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/lxml/__init__.py"
+      },
+      "requests": {
+        "installed_and_imported": true,
+        "version": "2.34.2",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/requests/__init__.py"
+      },
+      "xmlschema": {
+        "installed_and_imported": true,
+        "version": "4.3.2",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/xmlschema/__init__.py"
+      },
+      "flowutils": {
+        "installed_and_imported": true,
+        "version": "1.2.2",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/flowutils/__init__.py"
+      },
+      "polars": {
+        "installed_and_imported": true,
+        "version": "1.44.2",
+        "module_path": "/scratch/jameslee/paper-data/flowcyto/envs/py-ref/lib/python3.12/site-packages/polars/__init__.py"
+      }
+    },
+    "pyreflow_top_level_exports": [
+      "BigLittleF32DataSchema",
+      "BigLittleF64DataSchema",
+      "BivariateRegion2_0",
+      "BivariateRegion3_0",
+      "BivariateRegion3_2",
+      "BuildInfo",
+      "ConfigError",
+      "ConversionError",
+      "CoreDataset2_0",
+      "CoreDataset3_0",
+      "CoreDataset3_1",
+      "CoreDataset3_2",
+      "CoreTEXT2_0",
+      "CoreTEXT3_0",
+      "CoreTEXT3_1",
+      "CoreTEXT3_2",
+      "DataLossError",
+      "DelimAsciiDataSchema",
+      "EventDataError",
+      "ExtraKeywordError",
+      "FileLayoutError",
+      "FixedAsciiDataSchema",
+      "GatedMeasurement",
+      "InvalidKeywordValueError",
+      "MixedDataSchema"
+    ]
+  },
+  "r_env": {
+    "prefix": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref",
+    "session_info_file": "/scratch/jameslee/paper-data/flowcyto/envs/r_session_info.txt",
+    "packages": {
+      "flowCore": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "2.22.1",
+        "error": null
+      },
+      "flowWorkspace": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "4.22.1",
+        "error": null
+      },
+      "CytoML": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "2.22.0",
+        "error": null
+      },
+      "gatingMLData": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "2.38.0",
+        "error": null,
+        "source": "https://bioconductor.org/packages/3.16/data/experiment/src/contrib/gatingMLData_2.38.0.tar.gz (Bioconductor 3.16 archive)"
+      },
+      "flowWorkspaceData": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "3.22.0",
+        "error": null
+      },
+      "flowUtils": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "1.59.0",
+        "error": null,
+        "source": "https://bioconductor.org/packages/3.15/bioc/src/contrib/flowUtils_1.59.0.tar.gz (Bioconductor 3.15 archive)"
+      },
+      "PeacoQC": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "1.20.0",
+        "error": null
+      },
+      "flowAI": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "1.40.0",
+        "error": null
+      },
+      "CytoNorm": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "2.0.13",
+        "error": null,
+        "source": "github:saeyslab/CytoNorm@515a4e9 (remotes::install_github)"
+      },
+      "FlowSOM": {
+        "priority": 1,
+        "installed_and_loaded": true,
+        "version": "2.18.0",
+        "error": null
+      },
+      "CATALYST": {
+        "priority": 2,
+        "installed_and_loaded": true,
+        "version": "1.34.1",
+        "error": null
+      },
+      "diffcyt": {
+        "priority": 2,
+        "installed_and_loaded": true,
+        "version": "1.30.0",
+        "error": null
+      },
+      "HDCytoData": {
+        "priority": 2,
+        "installed_and_loaded": true,
+        "version": "1.30.0",
+        "error": null
+      },
+      "flowFit": {
+        "priority": 2,
+        "installed_and_loaded": false,
+        "version": null,
+        "error": "there is no package called \u2018flowFit\u2019"
+      },
+      "flowFitExampleData": {
+        "priority": 2,
+        "installed_and_loaded": true,
+        "version": "1.26.0",
+        "error": null,
+        "source": "https://bioconductor.org/packages/3.12/data/experiment/src/contrib/flowFitExampleData_1.26.0.tar.gz (Bioconductor 3.12 archive)"
+      },
+      "flowPloidyData": {
+        "priority": 2,
+        "installed_and_loaded": true,
+        "version": "1.36.0",
+        "error": null
+      }
+    },
+    "bioconductor_data_packages": {
+      "gatingMLData": {
+        "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/gatingMLData",
+        "total_files": 768,
+        "extdata_files": 749,
+        "fcs_files": 14,
+        "xml_or_wsp_files": 38
+      },
+      "flowWorkspaceData": {
+        "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData",
+        "total_files": 57,
+        "extdata_files": 38,
+        "fcs_files": 5,
+        "xml_or_wsp_files": 3
+      },
+      "flowPloidyData": {
+        "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData",
+        "total_files": 40,
+        "extdata_files": 16,
+        "lmd_files": 14,
+        "fcs_files": 0,
+        "xml_or_wsp_files": 0
+      },
+      "flowFitExampleData": {
+        "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowFitExampleData",
+        "total_files": 28,
+        "extdata_files": 0,
+        "rda_data_files": 2,
+        "fcs_files": 0,
+        "xml_or_wsp_files": 0
+      }
+    }
+  },
+  "failed_packages": [
+    {
+      "ecosystem": "R/Bioconductor",
+      "package": "flowFit",
+      "priority": 2,
+      "attempted_sources": [
+        "Bioconductor 3.22 (not available; deprecated and removed after Bioconductor 3.11)",
+        "https://bioconductor.org/packages/3.11/bioc/src/contrib/flowFit_1.25.0.tar.gz"
+      ],
+      "reason": "Lazy-load build failure under flowCore 2.22.1 (R 4.5.2): \"Error: object 'Data' is not exported by 'namespace:flowCore'\". flowCore >= 2.0 removed the legacy workFlow/Data S4 API that flowFit 1.25.0 imports in NAMESPACE. Note: flowFitExampleData 1.26.0 installed cleanly with its 2 .rda example datasets (PKH26data.rda, QuahAndParish.rda) intact."
+    }
+  ]
+}
