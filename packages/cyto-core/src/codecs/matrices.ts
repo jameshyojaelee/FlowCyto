@@ -1,4 +1,8 @@
-import { buildCompensationMatrix, buildSpectralUnmixingModel } from '../compensation.js';
+import {
+  buildCompensationMatrix,
+  buildSpectralUnmixingModel,
+  isAutofluorescenceName,
+} from '../compensation.js';
 import type {
   CompensationMatrix,
   FlowCytoWorkspace,
@@ -81,21 +85,59 @@ function splitDelimitedLine(line: string, sep: string): string[] {
   return out;
 }
 
+function hasOutsideQuote(s: string, ch: string): boolean {
+  let inQ = false;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '"') inQ = !inQ;
+    else if (!inQ && s[i] === ch) return true;
+  }
+  return false;
+}
+
+const STRICT_MATRIX_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const EURO_DECIMAL_COMMA_RE = /^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/;
+
+function parseStrictMatrixCell(
+  raw: string,
+  allowDecimalComma: boolean,
+): { value: number; isPct: boolean } | null {
+  let t = raw.trim();
+  const isPct = t.endsWith('%');
+  if (isPct) t = t.slice(0, -1).trim();
+  if (allowDecimalComma && EURO_DECIMAL_COMMA_RE.test(t)) {
+    t = t.replace(',', '.');
+  }
+  if (!STRICT_MATRIX_NUM_RE.test(t)) return null;
+  const v = Number(t);
+  if (!Number.isFinite(v)) return null;
+  return { value: isPct ? v / 100 : v, isPct };
+}
+
 function detectDelimiter(lines: readonly string[], format?: MatrixFormat): string {
   if (format === 'tsv') return '\t';
-  const sample = lines.slice(0, 3).join('\n');
-  // Respect explicit TSV content even if format was unspecified
-  if (!format && sample.includes('\t') && !sample.includes(',')) return '\t';
-  const first = lines[0] ?? '';
-  const second = lines[1] ?? '';
-  const hasOutsideQuote = (s: string, ch: string): boolean => {
-    let inQ = false;
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === '"') inQ = !inQ;
-      else if (!inQ && s[i] === ch) return true;
+  const sampleLines = lines.slice(0, Math.min(5, lines.length));
+  const first = sampleLines[0] ?? '';
+  const second = sampleLines[1] ?? '';
+
+  // Prefer a delimiter that produces consistent >= 2 column counts across sampled lines
+  // (handles TSV with unquoted commas in headers AND European semicolon CSV with decimal commas).
+  if (sampleLines.length >= 2) {
+    for (const candidate of ['\t', ';', ','] as const) {
+      if (!hasOutsideQuote(first, candidate)) continue;
+      const hdrCols = splitDelimitedLine(first, candidate).length;
+      if (hdrCols < 2) continue;
+      const consistent = sampleLines.slice(1).every((line) => {
+        const cols = splitDelimitedLine(line, candidate).length;
+        return cols === hdrCols || cols === hdrCols + 1;
+      });
+      if (consistent) return candidate;
     }
-    return false;
-  };
+  }
+
+  const sample = sampleLines.join('\n');
+  if (!format && sample.includes('\t') && !sample.includes(',')) return '\t';
+  if (hasOutsideQuote(first, '\t') && hasOutsideQuote(second, '\t')) return '\t';
+  if (hasOutsideQuote(first, ';') && hasOutsideQuote(second, ';')) return ';';
   if (hasOutsideQuote(first, ',') || hasOutsideQuote(second, ',')) return ',';
   if (hasOutsideQuote(first, '\t') || hasOutsideQuote(second, '\t')) return '\t';
   if (hasOutsideQuote(first, ';') || hasOutsideQuote(second, ';')) return ';';
@@ -297,10 +339,15 @@ export function parseCompensationMatrixText(
   const header = splitDelimitedLine(tableLines[0], sep);
   // Check if first column is row labels (e.g., Cytobank / OMIQ / labeled CSV / R write.table)
   const firstRow = splitDelimitedLine(tableLines[1] ?? '', sep);
+  const allowDecimalComma = sep !== ',';
+  const firstCellTrimmed = (firstRow[0] ?? '').trim();
   const hasRowLabels =
     header[0] === '' ||
-    /^(channel|fluorophore|detector|parameter|name|spillover|matrix)/i.test(header[0]) ||
-    !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
+    header.length === firstRow.length - 1 ||
+    /^(channel|fluorophore|fluorochrome|marker|endmember|detector|parameter|name|spillover|spectrum|matrix|wavelength|nm|band|filter|bin|sensor|laser|label|row|id)/i.test(
+      header[0].trim(),
+    ) ||
+    parseStrictMatrixCell(firstCellTrimmed, allowDecimalComma) === null;
 
   let channels: string[];
   if (hasRowLabels) {
@@ -344,14 +391,24 @@ export function parseCompensationMatrixText(
         // Common blank/'-' placeholder in exported tables
         return r === cIdx ? 1 : 0;
       }
-      const isPct = t.endsWith('%');
-      const v = Number.parseFloat(isPct ? t.slice(0, -1) : t);
-      if (!Number.isFinite(v)) {
+      const parsedCell = parseStrictMatrixCell(t, allowDecimalComma);
+      if (!parsedCell) {
         throw new Error(`Invalid non-numeric compensation matrix entry "${s}" at row ${r}, col ${cIdx}`);
       }
-      return isPct ? v / 100 : v;
+      return parsedCell.value;
     });
     parsedRows.push({ label: rowLabel, values: row });
+  }
+
+  // Reject square N x N spectral matrices that contain an Autofluorescence row or column
+  // so migrateWorkspace routes them to unmixingModels instead of broken square compensation.
+  if (
+    channels.some((ch) => isAutofluorescenceName(ch)) ||
+    (hasRowLabels && parsedRows.some((p) => isAutofluorescenceName(p.label)))
+  ) {
+    throw new Error(
+      `Square ${n}x${n} spectral matrix containing Autofluorescence cannot be parsed as a conventional compensation matrix; use parseSpectralMatrixText() instead.`,
+    );
   }
 
   // Align rows by row label when row headers are present so reordered rows NEVER corrupt the matrix!
@@ -477,13 +534,13 @@ export function parseSpectralMatrixText(
       if (rawLines.length === 0) {
         const stripped = line.replace(/^\s*#+\s*/, '');
         const sepHint =
-          format === 'tsv'
+          format === 'tsv' || hasOutsideQuote(stripped, '\t')
             ? '\t'
-            : stripped.includes(';') && !stripped.includes(',')
+            : hasOutsideQuote(stripped, ';') && !hasOutsideQuote(stripped, ',')
               ? ';'
               : ',';
         const cells = splitDelimitedLine(stripped, sepHint).filter((c) => c.length > 0);
-        if (cells.length >= 2 && cells.some((c) => !Number.isFinite(Number.parseFloat(c)))) {
+        if (cells.length >= 2 && cells.some((c) => parseStrictMatrixCell(c, sepHint !== ',') === null)) {
           rawLines.push(stripped);
         }
       }
@@ -512,12 +569,14 @@ export function parseSpectralMatrixText(
 
   const header = splitDelimitedLine(tableLines[0], sep);
   const firstRow = splitDelimitedLine(tableLines[1], sep);
+  const allowDecimalComma = sep !== ',';
   const hasRowLabels =
     header[0] === '' ||
-    /^(channel|fluorophore|fluorochrome|marker|endmember|detector|parameter|name|spillover|spectrum|matrix)/i.test(
-      header[0],
+    header.length === firstRow.length - 1 ||
+    /^(channel|fluorophore|fluorochrome|marker|endmember|detector|parameter|name|spillover|spectrum|matrix|wavelength|nm|band|filter|bin|sensor|laser|label|row|id)/i.test(
+      header[0].trim(),
     ) ||
-    !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test((firstRow[0] ?? '').trim());
+    parseStrictMatrixCell((firstRow[0] ?? '').trim(), allowDecimalComma) === null;
 
   let colLabels: string[];
   if (hasRowLabels) {
@@ -556,15 +615,14 @@ export function parseSpectralMatrixText(
     const rowVals = numCells.map((s, cIdx) => {
       const t = s.trim();
       if (t === '' || t === '-') return 0;
-      const isPct = t.endsWith('%');
-      if (isPct) sawPercentSign = true;
-      const v = Number.parseFloat(isPct ? t.slice(0, -1) : t);
-      if (!Number.isFinite(v)) {
+      const parsedCell = parseStrictMatrixCell(t, allowDecimalComma);
+      if (!parsedCell) {
         throw new Error(
           `Invalid non-numeric spectral matrix entry "${s}" at row ${r}, col ${cIdx}`,
         );
       }
-      const scaled = isPct ? v / 100 : v;
+      if (parsedCell.isPct) sawPercentSign = true;
+      const scaled = parsedCell.value;
       if (Math.abs(scaled) > maxAbsVal) maxAbsVal = Math.abs(scaled);
       return scaled;
     });
@@ -597,12 +655,30 @@ export function parseSpectralMatrixText(
     endmembers = colLabels;
     signatures = values;
   } else {
-    // Square N x N passed explicitly to parseSpectralMatrixText -> treat rows as endmembers, cols as detectors
-    detectors = colLabels;
-    endmembers = rowLabels;
-    signatures = Array.from({ length: nCols }, (_, d) =>
-      Array.from({ length: nRows }, (_, f) => values[f][d]),
+    // Square N x N spectral matrix: infer orientation from corner header label & AF endmember placement
+    const corner = (header[0] ?? '').trim();
+    const cornerSaysDetectorRows = /^(?:detector|wavelength|nm|band|filter|bin|sensor|laser)/i.test(
+      corner,
     );
+    const cornerSaysEndmemberRows = /^(?:endmember|fluorophore|fluorochrome|marker|dye|stain|probe)/i.test(
+      corner,
+    );
+    const colsHaveAf = colLabels.some((lbl) => isAutofluorescenceName(lbl));
+    const rowsHaveAf = rowLabels.some((lbl) => isAutofluorescenceName(lbl));
+    const rowsAreDetectors =
+      (cornerSaysDetectorRows && !rowsHaveAf) ||
+      (colsHaveAf && !rowsHaveAf && !cornerSaysEndmemberRows);
+    if (rowsAreDetectors) {
+      detectors = rowLabels;
+      endmembers = colLabels;
+      signatures = values;
+    } else {
+      detectors = colLabels;
+      endmembers = rowLabels;
+      signatures = Array.from({ length: nCols }, (_, d) =>
+        Array.from({ length: nRows }, (_, f) => values[f][d]),
+      );
+    }
   }
 
   return buildSpectralUnmixingModel({
@@ -925,12 +1001,15 @@ export function migrateWorkspace(options: {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/rectangular/i.test(msg)) {
+      if (/rectangular|spectral matrix/i.test(msg)) {
         const spectralModel = parseSpectralMatrixText(trimmed, fmt, {
           id: 'migrated_spectral_1',
           name: `${fileName} Spectral Matrix`,
         });
         workspace.unmixingModels.push(spectralModel);
+        if (spectralModel.warnings && spectralModel.warnings.length > 0) {
+          warnings.push(...spectralModel.warnings);
+        }
       } else {
         throw err;
       }

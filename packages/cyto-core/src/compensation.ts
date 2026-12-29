@@ -2557,22 +2557,105 @@ function computeQrPseudoinverse(Mflat: Float64Array, D: number, F: number): Floa
   return P;
 }
 
-const AUTOFLUORESCENCE_ENDMEMBER_RE =
-  /(?:^|[\s_\-/(\[])(?:autofluorescence|auto[-_\s]?fluor(?:escence)?|unstained)(?:$|[\s_\-/)*\]])/i;
+const AUTOFLUORESCENCE_WORD_RE =
+  /(?:^|[\s_\-,/(\[])(?:autofluorescence|auto[-_\s]?fluor(?:escence)?|autofl|unstained)(?:$|[\s_\-,/)*\]])/i;
 
 /**
- * Identify autofluorescence / unstained endmember labels while avoiding false positives
- * on Alexa Fluor dyes such as AF488, AF594, AF647, AF700, or AF750.
+ * Identify autofluorescence / unstained endmember labels (including multi-AF descriptors such as
+ * `"Autofluorescence, Cells"`, `"AF - Lymphocytes"`, `"Lymphocyte AF"`, `"AF*-A (SW-unmix)"`,
+ * `"Comp-AF-A"`, `"Unmixed-AF1"`, `"AutoFl"`) while avoiding false positives on Alexa Fluor dyes
+ * (`AF488`, `AF594`, `AF647`, `AF700`, `AF750`) and gene/protein markers (`AF4`, `AF6-A`, `AF9`, `AF10`).
  */
 export function isAutofluorescenceName(name: string): boolean {
   const cleaned = name
     .trim()
     .replace(/\s*\(SW-unmix\)\s*$/i, '')
-    .replace(/-[AHW]$/i, '')
+    .replace(/^(?:FJComp-|Comp[-_]|Unmixed[-_])/i, '')
+    .replace(/\*?-[AHW]$/i, '')
+    .replace(/\*+$/, '')
     .trim();
   if (!cleaned) return false;
-  if (AUTOFLUORESCENCE_ENDMEMBER_RE.test(cleaned)) return true;
-  return /^af(?:[\s_-]?\d{1,2})?$/i.test(cleaned);
+  if (AUTOFLUORESCENCE_WORD_RE.test(cleaned)) return true;
+  // Exact "AF", numbered multi-AF ("AF1".."AF3", "AF-1".."AF_3"), or qualified "AF - Lymphocytes" / "AF_Myeloid" / "AF (Lymphocytes)"
+  if (/^af$/i.test(cleaned)) return true;
+  if (/^af(?:[\s_-]?[1-3])$/i.test(cleaned)) return true;
+  if (/^af(?:\s*[-_]\s*[a-z(].*|\s*\([^)]*\))$/i.test(cleaned)) return true;
+  // Trailing standalone AF token (e.g. "Lymphocyte AF", "Myeloid AF", "Tissue AF")
+  if (/(?:^|[\s_\-,/(])af(?:[\s_-]?[1-3])?$/i.test(cleaned)) return true;
+  return false;
+}
+
+/**
+ * Convert an already-inverted rectangular unmixing matrix `W` of shape `[endmembers][detectors]`
+ * (`x = W * y`, e.g. ISAC Gating-ML 2.0 `matrix-inverted-already="true"`) into its forward
+ * right-pseudoinverse mixing signature matrix `M = W^+` of shape `[detectors][endmembers]`
+ * so that `M^+ = W` and `unmixSpectral` applies `W * y` without double-inverting.
+ */
+export function invertRectangularUnmixingMatrix(
+  unmixingMatrix: readonly (readonly number[])[],
+): number[][] {
+  const F = unmixingMatrix.length;
+  if (F === 0) {
+    throw new Error('Cannot invert empty rectangular unmixing matrix');
+  }
+  const D = unmixingMatrix[0]?.length ?? 0;
+  if (D === 0 || unmixingMatrix.some((row) => !row || row.length !== D)) {
+    throw new Error('Rectangular unmixing matrix has inconsistent row lengths');
+  }
+  if (F > D) {
+    throw new Error(
+      `Rectangular unmixing matrix is underdetermined: ${F} endmembers exceed ${D} detectors`,
+    );
+  }
+  // A = W^T has shape D x F. Its left pseudoinverse Q = A^+ has shape F x D,
+  // and M = Q^T = (W^T)^{+T} = W^+ has shape D x F with M^+ = W.
+  const Aflat = new Float64Array(D * F);
+  for (let f = 0; f < F; f++) {
+    for (let d = 0; d < D; d++) {
+      const v = unmixingMatrix[f][d];
+      if (!Number.isFinite(v)) {
+        throw new Error(`Non-finite entry in pre-inverted unmixing matrix at [${f}, ${d}]`);
+      }
+      Aflat[d * F + f] = v;
+    }
+  }
+  const Q = computeQrPseudoinverse(Aflat, D, F); // shape F x D
+  return Array.from({ length: D }, (_, d) =>
+    Array.from({ length: F }, (_, f) => Q[f * D + d]),
+  );
+}
+
+/**
+ * Detect substantial negative entries in a putative forward emission signature matrix `M`
+ * (`> 20%` negative entries or `min < -0.15`), which strongly indicates a pre-inverted
+ * unmixing weight matrix `W = M^+` passed where forward emission spectra were expected.
+ */
+export function checkSpectralSignaturePolarityWarning(
+  signatures: readonly (readonly number[])[],
+): string | undefined {
+  let total = 0;
+  let negCount = 0;
+  let minVal = Infinity;
+  let maxAbs = 0;
+  for (let d = 0; d < signatures.length; d++) {
+    const row = signatures[d];
+    for (let f = 0; f < row.length; f++) {
+      const v = row[f];
+      if (!Number.isFinite(v)) continue;
+      total++;
+      if (v < 0) negCount++;
+      if (v < minVal) minVal = v;
+      const av = Math.abs(v);
+      if (av > maxAbs) maxAbs = av;
+    }
+  }
+  if (total === 0 || negCount === 0) return undefined;
+  const negFrac = negCount / total;
+  const relMin = maxAbs > 0 ? minVal / maxAbs : minVal;
+  if (negFrac > 0.2 || minVal < -0.15 || relMin < -0.15) {
+    return `Spectral signature matrix contains ${negCount}/${total} (${(negFrac * 100).toFixed(1)}%) negative entries (min=${minVal.toFixed(4)}), suggesting a pre-inverted unmixing matrix rather than forward emission signatures; verify matrix orientation or set matrix-inverted-already="true" to avoid double-inversion.`;
+  }
+  return undefined;
 }
 
 /**
@@ -2605,6 +2688,26 @@ export function buildSpectralUnmixingModel(options: {
       `Spectral unmixing model is underdetermined: ${F} endmembers exceed ${D} detectors`,
     );
   }
+  const seenDetectors = new Set<string>();
+  for (const det of detectors) {
+    if (!det) {
+      throw new Error('Spectral unmixing model contains an empty detector name');
+    }
+    if (seenDetectors.has(det)) {
+      throw new Error(`Spectral unmixing model contains duplicate detector name "${det}"`);
+    }
+    seenDetectors.add(det);
+  }
+  const seenEndmembers = new Set<string>();
+  for (const em of endmembers) {
+    if (!em) {
+      throw new Error('Spectral unmixing model contains an empty endmember name');
+    }
+    if (seenEndmembers.has(em)) {
+      throw new Error(`Spectral unmixing model contains duplicate endmember name "${em}"`);
+    }
+    seenEndmembers.add(em);
+  }
   if (options.signatures.length !== D || options.signatures.some((row) => !row || row.length !== F)) {
     throw new Error(
       `Spectral signature matrix shape mismatch: expected ${D}x${F} (detectors x endmembers)`,
@@ -2630,9 +2733,16 @@ export function buildSpectralUnmixingModel(options: {
     }
   }
   const includeAutofluorescence = afIndices.length > 0;
-  const autofluorescenceSignature = includeAutofluorescence
-    ? signatures.map((row) => row[afIndices[0]])
+  const autofluorescenceSignatures = includeAutofluorescence
+    ? afIndices.map((idx) => signatures.map((row) => row[idx]))
     : undefined;
+  const autofluorescenceSignature = autofluorescenceSignatures?.[0];
+
+  const modelWarnings: string[] = [];
+  const polarityWarning = checkSpectralSignaturePolarityWarning(signatures);
+  if (polarityWarning) {
+    modelWarnings.push(polarityWarning);
+  }
 
   const rawCond = matrixConditionNumber(signatures);
   const conditionNumber = Number.isFinite(rawCond) ? rawCond : 1e15;
@@ -2646,8 +2756,10 @@ export function buildSpectralUnmixingModel(options: {
     signatures,
     includeAutofluorescence,
     ...(autofluorescenceSignature ? { autofluorescenceSignature } : {}),
+    ...(autofluorescenceSignatures ? { autofluorescenceSignatures } : {}),
     conditionNumber,
     method: options.method ?? 'ols',
+    ...(modelWarnings.length > 0 ? { warnings: modelWarnings } : {}),
   };
 }
 
@@ -2757,6 +2869,15 @@ export function unmixSpectral(
   }
 
   const warnings: string[] = [];
+  if (model.warnings && model.warnings.length > 0) {
+    for (const w of model.warnings) {
+      if (!warnings.includes(w)) warnings.push(w);
+    }
+  }
+  const polarityWarn = checkSpectralSignaturePolarityWarning(signatures);
+  if (polarityWarn && !warnings.includes(polarityWarn)) {
+    warnings.push(polarityWarn);
+  }
   if (fullConditionNumber > SPILLOVER_CONDITION_WARN_THRESHOLD) {
     warnings.push(
       `Spectral signature matrix has elevated condition number (${fullConditionNumber.toFixed(1)} > ${SPILLOVER_CONDITION_WARN_THRESHOLD}); expect increased spillover spreading error.`,
@@ -3159,16 +3280,31 @@ export function unmixSpectral(
     );
   }
 
-  // Construct new dataset keeping non-detector channels (e.g. FSC-A, SSC-A, Time) + unmixed endmembers
+  // Construct new dataset keeping non-detector channels (e.g. FSC-A, SSC-A, Time) + unmixed endmembers.
+  // Replace/drop any pre-existing non-detector channels whose $PnN name collides with newly unmixed
+  // endmembers (e.g. BD FACSDiscover S8 hardware-unmixed channels) so $PnN names stay 100% unique
+  // and resolveChannelIndex always resolves the freshly unmixed columns.
+  const endmemberNamesLower = new Set(endmembers.map((e) => e.trim().toLowerCase()));
+  const replacedChannelNames: string[] = [];
   const outChannels: ChannelMeta[] = [];
   const outColumns: Float32Array[] = [];
 
   for (let i = 0; i < dataset.channels.length; i++) {
-    if (!detIdxSet.has(i)) {
-      outChannels.push({ ...dataset.channels[i], index: outChannels.length + 1 });
-      outColumns.push(dataset.columns[i]);
+    if (detIdxSet.has(i)) continue;
+    const ch = dataset.channels[i];
+    if (endmemberNamesLower.has(ch.name.trim().toLowerCase())) {
+      replacedChannelNames.push(ch.name);
+      continue;
     }
+    outChannels.push({ ...ch, index: outChannels.length + 1 });
+    outColumns.push(dataset.columns[i]);
   }
+  if (replacedChannelNames.length > 0) {
+    warnings.push(
+      `Replaced ${replacedChannelNames.length} pre-existing channel(s) colliding with unmixed endmember names (${replacedChannelNames.join(', ')}) to prevent duplicate-channel shadowing.`,
+    );
+  }
+
   let refRange = 0;
   for (let d = 0; d < detChannelIndices.length; d++) {
     const chRange = dataset.channels[detChannelIndices[d]]?.range;
@@ -3184,6 +3320,7 @@ export function unmixSpectral(
       label: name,
       range: refRange,
       bits: 32,
+      dataType: 'F',
       amplification: [0, 0],
       gain: 1,
       isScatterOrTime: false,
@@ -3191,8 +3328,8 @@ export function unmixSpectral(
     outColumns.push(unmixedCols[f]);
   }
 
-  // Strip all stale per-parameter ($P{k}*) and spillover/analysis keywords so re-export
-  // never inherits old detector gains, amplification, voltages, or spillover matrices
+  // Strip all stale per-parameter ($P{k}*), spillover, unmixing, BDSPECTRAL*, and analysis keywords
+  // so re-export never inherits old detector gains, spillover, or a stale spectralModel
   const outKeywords: Record<string, string> = {};
   for (const [key, val] of Object.entries(dataset.keywords)) {
     const upper = key.toUpperCase();
@@ -3201,6 +3338,9 @@ export function unmixSpectral(
       upper === '$SPILL' ||
       upper === '$SPILLOVER' ||
       upper === 'SPILL' ||
+      upper === '$UNMIXING' ||
+      upper === 'UNMIXING' ||
+      upper.startsWith('BDSPECTRAL') ||
       upper === '$BEGINANALYSIS' ||
       upper === '$ENDANALYSIS'
     ) {
@@ -3219,11 +3359,13 @@ export function unmixSpectral(
 
   const outDataset: FcsDataset = {
     ...dataset,
+    version: dataset.version === 'FCS2.0' ? 'FCS3.1' : dataset.version,
     dataType: dataset.dataType === 'D' ? 'D' : 'F',
     channels: outChannels,
     columns: outColumns,
     keywords: outKeywords,
     spillover: undefined,
+    spectralModel: undefined,
   };
 
   const meanRmsResidual = validRmsCount > 0 ? sumRms / validRmsCount : Number.NaN;

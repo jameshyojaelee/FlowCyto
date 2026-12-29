@@ -345,18 +345,84 @@ export const FlowCytoWorkspaceSchema = z.object({
     }),
   ),
   unmixingModels: z.array(
-    z.object({
-      id: z.string(),
-      name: z.string(),
-      detectors: z.array(z.string()),
-      endmembers: z.array(z.string()),
-      fluorophores: z.array(z.string()).optional(),
-      signatures: z.array(z.array(finiteNumber)),
-      includeAutofluorescence: z.boolean(),
-      autofluorescenceSignature: z.array(finiteNumber).optional(),
-      conditionNumber: finiteConditionNumber,
-      method: z.enum(['ols', 'wls', 'nnls']),
-    }),
+    z
+      .object({
+        id: z.string(),
+        name: z.string(),
+        detectors: z.array(z.string()),
+        endmembers: z.array(z.string()),
+        fluorophores: z.array(z.string()).optional(),
+        signatures: z.array(z.array(finiteNumber)),
+        includeAutofluorescence: z.boolean(),
+        autofluorescenceSignature: z.array(finiteNumber).optional(),
+        autofluorescenceSignatures: z.array(z.array(finiteNumber)).optional(),
+        conditionNumber: finiteConditionNumber,
+        method: z.enum(['ols', 'wls', 'nnls']),
+        warnings: z.array(z.string()).optional(),
+      })
+      .superRefine((m, ctx) => {
+        const D = m.detectors.length;
+        const F = m.endmembers.length;
+        if (D === 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['detectors'],
+            message: 'Spectral unmixing model must have at least one detector',
+          });
+        }
+        if (F === 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['endmembers'],
+            message: 'Spectral unmixing model must have at least one endmember',
+          });
+        }
+        if (F > D) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['endmembers'],
+            message: `Spectral unmixing model is underdetermined (${F} endmembers > ${D} detectors)`,
+          });
+        }
+        if (new Set(m.detectors).size !== D) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['detectors'],
+            message: 'Spectral unmixing model contains duplicate detector names',
+          });
+        }
+        if (new Set(m.endmembers).size !== F) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['endmembers'],
+            message: 'Spectral unmixing model contains duplicate endmember names',
+          });
+        }
+        if (m.signatures.length !== D || m.signatures.some((row) => row.length !== F)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['signatures'],
+            message: `Spectral signatures shape must be ${D}x${F} (detectors x endmembers)`,
+          });
+        }
+        if (m.autofluorescenceSignature && m.autofluorescenceSignature.length !== D) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['autofluorescenceSignature'],
+            message: `autofluorescenceSignature length (${m.autofluorescenceSignature.length}) must match detectors (${D})`,
+          });
+        }
+        if (
+          m.autofluorescenceSignatures &&
+          m.autofluorescenceSignatures.some((sig) => sig.length !== D)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['autofluorescenceSignatures'],
+            message: `Every entry in autofluorescenceSignatures must match detectors length (${D})`,
+          });
+        }
+      }),
   ),
   layouts: z.array(
     z.object({

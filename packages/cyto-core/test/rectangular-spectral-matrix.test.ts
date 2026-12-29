@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildSpectralUnmixingModel,
+  createEmptyWorkspace,
+  invertMatrix,
+  isAutofluorescenceName,
   migrateWorkspace,
   parseCompensationMatrixText,
   parseFcs,
@@ -7,7 +11,9 @@ import {
   parseSpectralMatrixText,
   parseSpectralSpilloverKeyword,
   parseSpilloverKeyword,
+  parseWorkspaceJson,
   parseWsp,
+  resolveChannelIndex,
   unmixSpectral,
   writeFcs,
   type ChannelMeta,
@@ -406,12 +412,19 @@ ${specXml}
       },
     };
     const reparsedS8 = parseFcs(writeFcs(s8Ds, { version: 'FCS3.1' }));
+    expect(reparsedS8.spillover).toBeUndefined();
+    expect(reparsedS8.keywords.SPILL).toBeDefined();
     expect(reparsedS8.spectralModel).toBeDefined();
     expect(reparsedS8.spectralModel!.detectors).toEqual(detectors);
     expect(reparsedS8.spectralModel!.endmembers).toEqual(endmembers);
     expect(reparsedS8.spectralModel!.fluorophores).toEqual(markers);
     expect(reparsedS8.spectralModel!.includeAutofluorescence).toBe(true);
     expect(reparsedS8.spectralModel!.autofluorescenceSignature).toHaveLength(78);
+    // Re-exporting an un-unmixed BD S8 file still preserves spectralModel across writeFcs -> parseFcs
+    const roundtrippedS8 = parseFcs(writeFcs(reparsedS8, { version: 'FCS3.1' }));
+    expect(roundtrippedS8.spillover).toBeUndefined();
+    expect(roundtrippedS8.spectralModel).toBeDefined();
+    expect(roundtrippedS8.spectralModel!.endmembers).toEqual(endmembers);
   });
 
   it('recovers all 6 fluorescent markers and Autofluorescence via end-to-end OLS unmixing (r > 0.999) on a 78-detector dataset', () => {
@@ -505,5 +518,449 @@ ${specXml}
       const r = pearsonR(trueAbundances[f], unmixed.dataset.columns[chIdx]);
       expect(r).toBeGreaterThan(0.999);
     }
+  });
+
+  it('P0-R11-1: prevents double-pseudoinverse on Gating-ML matrix-inverted-already="true" and warns on negative-weight unmixing matrices', () => {
+    const { detectors, endmembers, endmemberByDetector } = createFacsDiscoverS8Fixture();
+    const D = detectors.length;
+    const F = endmembers.length;
+    // M has shape D x F
+    const M = Array.from({ length: D }, (_, d) =>
+      Array.from({ length: F }, (_, f) => endmemberByDetector[f][d]),
+    );
+    // Compute exact left pseudoinverse W = (M^T M)^{-1} M^T (shape F x D)
+    const MtM = Array.from({ length: F }, (_, i) =>
+      Array.from({ length: F }, (_, j) => {
+        let s = 0;
+        for (let d = 0; d < D; d++) s += M[d][i] * M[d][j];
+        return s;
+      }),
+    );
+    const MtMinv = invertMatrix(MtM);
+    const W = Array.from({ length: F }, (_, f) =>
+      Array.from({ length: D }, (_, d) => {
+        let s = 0;
+        for (let k = 0; k < F; k++) s += MtMinv[f][k] * M[d][k];
+        return s;
+      }),
+    );
+
+    // 1. Gating-ML 2.0 <transforms:spectrumMatrix matrix-inverted-already="true"> (and "1")
+    const fluorXml = endmembers
+      .map((e) => `      <data-type:fcs-dimension data-type:name="${e}"/>`)
+      .join('\n');
+    const detXml = detectors
+      .map((d) => `      <data-type:fcs-dimension data-type:name="${d}"/>`)
+      .join('\n');
+    const invSpecXml = W.map(
+      (row) =>
+        `    <transforms:spectrum>\n${row
+          .map((v) => `      <transforms:coefficient transforms:value="${v}"/>`)
+          .join('\n')}\n    </transforms:spectrum>`,
+    ).join('\n');
+
+    for (const invFlag of ['true', '1'] as const) {
+      const gmlInv = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <transforms:spectrumMatrix transforms:id="s8_preinv" transforms:matrix-inverted-already="${invFlag}">
+    <transforms:fluorochromes>
+${fluorXml}
+    </transforms:fluorochromes>
+    <transforms:detectors>
+${detXml}
+    </transforms:detectors>
+${invSpecXml}
+  </transforms:spectrumMatrix>
+</gating:Gating-ML>`;
+
+      const parsedInv = parseGatingMl(gmlInv);
+      expect(parsedInv.unmixingModels).toHaveLength(1);
+      const recoveredModel = parsedInv.unmixingModels![0];
+      expect(recoveredModel.warnings).toBeUndefined();
+
+      // Forward unmixing on synthetic Y = M * X must match true abundances to r > 0.99999
+      const nEvents = 200;
+      const X = endmembers.map((_, f) =>
+        Float32Array.from({ length: nEvents }, (__, e) =>
+          f === 2 ? (e % 2 === 0 ? 50000 : 500) : ((e * (f + 3)) % 17) * 400,
+        ),
+      );
+      const detCols = detectors.map((_, d) => {
+        const col = new Float32Array(nEvents);
+        for (let e = 0; e < nEvents; e++) {
+          let s = 0;
+          for (let f = 0; f < F; f++) s += M[d][f] * X[f][e];
+          col[e] = s;
+        }
+        return col;
+      });
+      const ds: FcsDataset = {
+        version: 'FCS3.1',
+        keywords: {},
+        channels: detectors.map((name, i) => ({
+          index: i + 1,
+          name,
+          stain: '',
+          label: name,
+          range: 262144,
+          bits: 32,
+          amplification: [0, 0],
+          gain: 1,
+          isScatterOrTime: false,
+        })),
+        columns: detCols,
+        eventCount: nEvents,
+        modality: 'spectral',
+        byteOrder: 'LE',
+        dataType: 'F',
+        delimiter: '/',
+        sampleName: 'preinv_check.fcs',
+      };
+
+      const res = unmixSpectral(ds, recoveredModel, 'ols');
+      expect(res.warnings).toHaveLength(0);
+      for (let f = 0; f < F; f++) {
+        const cIdx = resolveChannelIndex(res.dataset, endmembers[f]);
+        expect(pearsonR(X[f], res.dataset.columns[cIdx])).toBeGreaterThan(0.99999);
+      }
+    }
+
+    // 2. Passing raw pre-inverted W without matrix-inverted-already via CSV / $UNMIXING emits an explicit warning
+    const csvW = [
+      ['Endmember', ...detectors].join(','),
+      ...endmembers.map((em, f) => [em, ...W[f]].join(',')),
+    ].join('\n');
+    const modelFromCsvW = parseSpectralMatrixText(csvW, 'csv');
+    expect(modelFromCsvW.warnings?.length).toBeGreaterThan(0);
+    expect(modelFromCsvW.warnings![0]).toMatch(/pre-inverted/i);
+
+    const kwUnmixingW = [
+      String(F),
+      ...endmembers,
+      String(D),
+      ...detectors,
+      ...W.flat().map(String),
+    ].join(',');
+    const modelFromKwW = parseSpectralSpilloverKeyword(kwUnmixingW, '$UNMIXING');
+    expect(modelFromKwW?.warnings?.length).toBeGreaterThan(0);
+    expect(modelFromKwW!.warnings![0]).toMatch(/pre-inverted/i);
+  });
+
+  it('P0-R11-2: replaces colliding pre-existing unmixed channels and strips stale spectralModel/$UNMIXING/BDSPECTRAL keywords', () => {
+    const { detectors, endmembers, endmemberByDetector } = createFacsDiscoverS8Fixture();
+    const model = buildSpectralUnmixingModel({
+      id: 's8',
+      name: 'BD S8',
+      detectors,
+      endmembers,
+      signatures: Array.from({ length: detectors.length }, (_, d) =>
+        Array.from({ length: endmembers.length }, (_, f) => endmemberByDetector[f][d]),
+      ),
+    });
+
+    // Simulate BD FACSDiscover S8 containing BOTH stale hardware-unmixed channels AND 78 raw detectors
+    const nEvents = 20;
+    const staleHwCols = endmembers.map(() => new Float32Array(nEvents).fill(-9999));
+    const rawDetCols = detectors.map((_, d) =>
+      Float32Array.from({ length: nEvents }, (__, e) => {
+        let s = 0;
+        for (let f = 0; f < endmembers.length; f++) {
+          s += model.signatures[d][f] * (f === 2 ? 10000 + e * 500 : 100);
+        }
+        return s;
+      }),
+    );
+
+    const ds: FcsDataset = {
+      version: 'FCS3.2',
+      keywords: {
+        $UNMIXING: [
+          String(endmembers.length),
+          ...endmembers,
+          String(detectors.length),
+          ...detectors,
+          ...endmemberByDetector.flat().map(String),
+        ].join(','),
+        'BDSPECTRAL IDX': '0,1,2,3,4,5,6',
+        'BDSPECTRAL UNMIXED': endmembers.join(','),
+      },
+      channels: [
+        {
+          index: 1,
+          name: 'FSC-A',
+          stain: '',
+          label: 'FSC-A',
+          range: 262144,
+          bits: 32,
+          amplification: [0, 0],
+          gain: 1,
+          isScatterOrTime: true,
+        },
+        ...endmembers.map((name, i) => ({
+          index: i + 2,
+          name,
+          stain: name,
+          label: name,
+          range: 262144,
+          bits: 32,
+          amplification: [0, 0] as [number, number],
+          gain: 1,
+          isScatterOrTime: false,
+        })),
+        ...detectors.map((name, i) => ({
+          index: i + 2 + endmembers.length,
+          name,
+          stain: '',
+          label: name,
+          range: 262144,
+          bits: 32,
+          amplification: [0, 0] as [number, number],
+          gain: 1,
+          isScatterOrTime: false,
+        })),
+      ],
+      columns: [new Float32Array(nEvents).fill(50000), ...staleHwCols, ...rawDetCols],
+      eventCount: nEvents,
+      modality: 'spectral',
+      spectralModel: model,
+      byteOrder: 'LE',
+      dataType: 'F',
+      delimiter: '/',
+      sampleName: 'S8_CollidingHw.fcs',
+    };
+
+    const res = unmixSpectral(ds, model, 'ols');
+    // 100% unique $PnN channel names — zero duplicate shadowing!
+    const names = res.dataset.channels.map((c) => c.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toHaveLength(1 + endmembers.length);
+    expect(res.warnings.some((w) => /Replaced 7 pre-existing/i.test(w))).toBe(true);
+
+    // resolveChannelIndex hits freshly unmixed eYFP-A (~10000), NOT stale hardware -9999!
+    const yfpIdx = resolveChannelIndex(res.dataset, 'eYFP-A');
+    expect(res.dataset.columns[yfpIdx][0]).toBeCloseTo(10000, 0);
+
+    // Stale spectralModel, $UNMIXING, and BDSPECTRAL* keywords are stripped across writeFcs -> parseFcs
+    expect(res.dataset.spectralModel).toBeUndefined();
+    expect(res.dataset.keywords.$UNMIXING).toBeUndefined();
+    expect(res.dataset.keywords['BDSPECTRAL IDX']).toBeUndefined();
+    expect(res.dataset.keywords['BDSPECTRAL UNMIXED']).toBeUndefined();
+    const reparsed = parseFcs(writeFcs(res.dataset));
+    expect(reparsed.spectralModel).toBeUndefined();
+    expect(reparsed.keywords.$UNMIXING).toBeUndefined();
+    expect(reparsed.keywords.FLOWCYTO_UNMIXED).toBe('true');
+  });
+
+  it('P1-R11-2: supports square N x N spectral matrices with Autofluorescence across CSV, migrateWorkspace, Gating-ML, and $UNMIXING', () => {
+    const { detectors, endmembers } = createFacsDiscoverS8Fixture();
+    const det8 = detectors.slice(0, 8);
+    const em8 = [...endmembers, 'AF2'];
+    const sig8x8 = det8.map((_, d) =>
+      em8.map((__, f) => (d === (f + 2) % 8 ? 1.0 : d === (f + 3) % 8 ? 0.25 : 0.0)),
+    );
+
+    // 1. migrateWorkspace routes square 8x8 CSV with AF row to unmixingModels (NOT compensationMatrices)
+    const csv8x8EndByDet = [
+      ['Endmember', ...det8].join(','),
+      ...em8.map((em, f) => [em, ...det8.map((_, d) => sig8x8[d][f])].join(',')),
+    ].join('\n');
+    const mig = migrateWorkspace({ fileName: 'spectral_8x8_af.csv', content: csv8x8EndByDet });
+    expect(mig.workspace.compensationMatrices).toHaveLength(0);
+    expect(mig.workspace.unmixingModels).toHaveLength(1);
+    expect(mig.workspace.unmixingModels[0].detectors).toEqual(det8);
+    expect(mig.workspace.unmixingModels[0].endmembers).toEqual(em8);
+    expect(mig.workspace.unmixingModels[0].includeAutofluorescence).toBe(true);
+
+    // 2. parseSpectralMatrixText preserves Detector-rows x Endmember-cols orientation on square 8x8
+    const csv8x8DetByEnd = [
+      ['Detector', ...em8].join(','),
+      ...det8.map((det, d) => [det, ...sig8x8[d]].join(',')),
+    ].join('\n');
+    const parsedDetRows = parseSpectralMatrixText(csv8x8DetByEnd, 'csv');
+    expect(parsedDetRows.detectors).toEqual(det8);
+    expect(parsedDetRows.endmembers).toEqual(em8);
+    expect(parsedDetRows.includeAutofluorescence).toBe(true);
+
+    // 3. parseGatingMl routes 8x8 <spectrumMatrix> with AF to unmixingModels
+    const gml8x8 = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <transforms:spectrumMatrix transforms:id="spec_8x8_af">
+    <transforms:fluorochromes>
+${em8.map((e) => `      <data-type:fcs-dimension data-type:name="${e}"/>`).join('\n')}
+    </transforms:fluorochromes>
+    <transforms:detectors>
+${det8.map((d) => `      <data-type:fcs-dimension data-type:name="${d}"/>`).join('\n')}
+    </transforms:detectors>
+${em8.map((_, f) => `    <transforms:spectrum>\n${det8.map((__, d) => `      <transforms:coefficient transforms:value="${sig8x8[d][f]}"/>`).join('\n')}\n    </transforms:spectrum>`).join('\n')}
+  </transforms:spectrumMatrix>
+</gating:Gating-ML>`;
+    const parsedGml = parseGatingMl(gml8x8);
+    expect(parsedGml.unmixingModels).toHaveLength(1);
+    expect(parsedGml.unmixingModels![0].detectors).toEqual(det8);
+    expect(parsedGml.unmixingModels![0].endmembers).toEqual(em8);
+
+    // 4. parseSpectralSpilloverKeyword parses 8x8 $UNMIXING cleanly
+    const kw8x8 = [
+      '8',
+      ...em8,
+      '8',
+      ...det8,
+      ...em8.flatMap((_, f) => det8.map((__, d) => String(sig8x8[d][f]))),
+    ].join(',');
+    const parsedKw = parseSpectralSpilloverKeyword(kw8x8, '$UNMIXING');
+    expect(parsedKw).toBeDefined();
+    expect(parsedKw!.detectors).toEqual(det8);
+    expect(parsedKw!.endmembers).toEqual(em8);
+    expect(parsedKw!.includeAutofluorescence).toBe(true);
+  });
+
+  it('P1-R11-4/P1-R11-5/P2-R11-1: parses Euro semicolon decimal commas, TSV with commas, Wavelength rows, rejects duplicates/wrong-shape JSON, and refines AF detection', () => {
+    const { detectors, endmembers, endmemberByDetector } = createFacsDiscoverS8Fixture();
+
+    // 1. European semicolon CSV with decimal commas (e.g. 0,8379 -> 0.8379, NOT 8379!)
+    const csvEuro = [
+      ['Detector', ...endmembers].join(';'),
+      ...detectors.map((det, d) =>
+        [det, ...endmembers.map((_, f) => endmemberByDetector[f][d].toFixed(4).replace('.', ','))].join(';'),
+      ),
+    ].join('\n');
+    const mEuro = parseSpectralMatrixText(csvEuro);
+    expect(mEuro.detectors).toEqual(detectors);
+    expect(mEuro.endmembers).toEqual(endmembers);
+    expect(mEuro.signatures[43][1]).toBeCloseTo(endmemberByDetector[1][43], 4);
+
+    // 2. TSV with unquoted commas in header labels (auto-detected)
+    const tsvCommas = [
+      ['Detector', 'LiveDead, Calcein Violet-A', 'eGFP, WT-A', ...endmembers.slice(2)].join('\t'),
+      ...detectors.map((det, d) =>
+        [det, ...endmembers.map((_, f) => endmemberByDetector[f][d])].join('\t'),
+      ),
+    ].join('\n');
+    const mTsv = parseSpectralMatrixText(tsvCommas);
+    expect(mTsv.detectors).toHaveLength(78);
+    expect(mTsv.endmembers[0]).toBe('LiveDead, Calcein Violet-A');
+
+    // 3. Numeric wavelength row labels ("Wavelength,..." / "375,...")
+    const csvWavelength = [
+      ['Wavelength', ...endmembers].join(','),
+      ...detectors.map((_, d) =>
+        [String(375 + d * 5), ...endmembers.map((__, f) => endmemberByDetector[f][d])].join(','),
+      ),
+    ].join('\n');
+    const mWave = parseSpectralMatrixText(csvWavelength);
+    expect(mWave.endmembers).toEqual(endmembers);
+    expect(mWave.detectors[0]).toBe('375');
+    expect(mWave.detectors).toHaveLength(78);
+
+    // 4. Reject duplicate detectors in CSV, WSP XML, buildSpectralUnmixingModel, and wrong-shape workspace JSON
+    const dupDets = [...detectors];
+    dupDets[77] = dupDets[0];
+    const csvDup = [
+      ['Detector', ...endmembers].join(','),
+      ...dupDets.map((det, d) =>
+        [det, ...endmembers.map((_, f) => endmemberByDetector[f][d])].join(','),
+      ),
+    ].join('\n');
+    expect(() => parseSpectralMatrixText(csvDup)).toThrow(/duplicate detector/i);
+
+    const wspDupXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="20.0" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <Matrices>
+    <transforms:spilloverMatrix spectral="1" weightOptAlgorithmType="OLS" name="DupCoeff" transforms:id="dup_s8">
+      ${endmembers
+        .map(
+          (em, f) =>
+            `<transforms:spillover data-type:parameter="${dupDets[f]}" userProvidedCompInfix="${em}">
+        ${dupDets
+          .map(
+            (det, d) =>
+              `<transforms:coefficient data-type:parameter="${det}" transforms:value="${endmemberByDetector[f][d]}"/>`,
+          )
+          .join('')}
+      </transforms:spillover>`,
+        )
+        .join('')}
+    </transforms:spilloverMatrix>
+  </Matrices>
+</Workspace>`;
+    expect(() => parseWsp(wspDupXml)).toThrow(/duplicate detector coefficient/i);
+
+    // Workspace schema rejects wrong-shape 7x78 signatures for 78 detectors x 7 endmembers
+    const badWs = createEmptyWorkspace('BadShape');
+    badWs.unmixingModels.push({
+      id: 'bad',
+      name: 'Bad',
+      detectors,
+      endmembers,
+      signatures: endmemberByDetector, // transposed 7 x 78!
+      includeAutofluorescence: true,
+      conditionNumber: 2,
+      method: 'ols',
+    });
+    expect(() => parseWorkspaceJson(JSON.stringify(badWs))).toThrow(/signatures shape/i);
+
+    // 5. Refined isAutofluorescenceName & multi-AF preservation
+    for (const afLabel of [
+      'AF',
+      'AF1',
+      'AF2',
+      'AF-1',
+      'AF_2',
+      'Autofluorescence',
+      'Autofluorescence, Cells',
+      'AF - Lymphocytes',
+      'AF_Myeloid',
+      'AF (Lymphocytes)',
+      'Lymphocyte AF',
+      'Myeloid AF',
+      'Tissue AF',
+      'AF*-A (SW-unmix)',
+      'Autofluorescence*-A (SW-unmix)',
+      'Comp-AF-A',
+      'Comp-Autofluorescence-A',
+      'Unmixed-AF1',
+      'AutoFl',
+      'Unstained',
+    ]) {
+      expect(isAutofluorescenceName(afLabel), `Expected AF=true for "${afLabel}"`).toBe(true);
+    }
+    for (const nonAfLabel of [
+      'AF488',
+      'AF594',
+      'AF647',
+      'AF700',
+      'AF750',
+      'AF488-A',
+      'AF647-A (SW-unmix)',
+      'CD4 AF488',
+      'Alexa Fluor 488',
+      'AF4',
+      'AF6-A',
+      'AF9',
+      'AF10',
+    ]) {
+      expect(isAutofluorescenceName(nonAfLabel), `Expected AF=false for "${nonAfLabel}"`).toBe(false);
+    }
+
+    // Multi-AF model preserves ALL AF signatures in autofluorescenceSignatures
+    const multiAfModel = buildSpectralUnmixingModel({
+      id: 'multi_af',
+      name: 'Multi AF',
+      detectors,
+      endmembers: [
+        ...endmembers.slice(0, 6),
+        'Autofluorescence - Lymphocytes',
+        'Autofluorescence - Myeloid',
+      ],
+      signatures: detectors.map((_, d) => [
+        ...endmembers.slice(0, 6).map((__, f) => endmemberByDetector[f][d]),
+        endmemberByDetector[6][d],
+        d < 40 ? 0.1 : 0.9,
+      ]),
+    });
+    expect(multiAfModel.fluorophores).toHaveLength(6);
+    expect(multiAfModel.includeAutofluorescence).toBe(true);
+    expect(multiAfModel.autofluorescenceSignatures).toHaveLength(2);
+    expect(multiAfModel.autofluorescenceSignatures![1][50]).toBeCloseTo(0.9, 6);
   });
 });

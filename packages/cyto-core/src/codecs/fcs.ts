@@ -557,10 +557,10 @@ export function parseSpectralSpilloverKeyword(
     return mat;
   };
 
-  // Variant 1: <nF>,<f1..nF>,<nD>,<d1..nD>,<nF*nD values>
+  // Variant 1: <nF>,<f1..nF>,<nD>,<d1..nD>,<nF*nD values> (supports rectangular and square N x N spectral matrices)
   if (1 + n1 < parts.length && STRICT_UNSIGNED_INT_RE.test(parts[1 + n1])) {
     const n2 = Number(parts[1 + n1]);
-    if (Number.isSafeInteger(n2) && n2 > 0 && n2 !== n1 && parts.length === 2 + n1 + n2 + n1 * n2) {
+    if (Number.isSafeInteger(n2) && n2 > 0 && parts.length === 2 + n1 + n2 + n1 * n2) {
       const mat = parseNumericBlock(2 + n1 + n2, n1, n2);
       if (mat) {
         const names1 = resolveSpilloverChannelTokens(parts.slice(1, 1 + n1), datasetChannels);
@@ -586,10 +586,10 @@ export function parseSpectralSpilloverKeyword(
     }
   }
 
-  // Variant 2: <nRows>,<nCols>,<r1..nR>,<c1..nC>,<nR*nC values>
+  // Variant 2: <nRows>,<nCols>,<r1..nR>,<c1..nC>,<nR*nC values> (supports rectangular and square N x N spectral matrices)
   if (STRICT_UNSIGNED_INT_RE.test(parts[1])) {
     const n2 = Number(parts[1]);
-    if (Number.isSafeInteger(n2) && n2 > 0 && n2 !== n1 && parts.length === 2 + n1 + n2 + n1 * n2) {
+    if (Number.isSafeInteger(n2) && n2 > 0 && parts.length === 2 + n1 + n2 + n1 * n2) {
       const mat = parseNumericBlock(2 + n1 + n2, n1, n2);
       if (mat) {
         const rowNames = resolveSpilloverChannelTokens(parts.slice(2, 2 + n1), datasetChannels);
@@ -1712,7 +1712,14 @@ function parseSingleFcsDataset(
     spectralModel = parseSpectralSpilloverKeyword(kwUnmixing, '$UNMIXING', channels);
   }
   if (!spectralModel && spillover) {
-    spectralModel = extractBdSpectralModel(spillover, getKw);
+    const bdSpectral = extractBdSpectralModel(spillover, getKw);
+    if (bdSpectral) {
+      spectralModel = bdSpectral;
+      // Clear BD FACSDiscover S8's zero/identity-padded 78x78 SPILL container from dataset.spillover
+      // (raw SPILL keyword remains in dataset.keywords for provenance) so downstream consumers
+      // treat the file as a spectral dataset with `spectralModel` instead of broken 78x78 compensation.
+      spillover = undefined;
+    }
   }
 
   const timestepRaw = getKw('$TIMESTEP');
@@ -2160,7 +2167,7 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
     deleteKw('SPILL');
     const spillKey = dataset.spillover.sourceKeyword ?? '$SPILLOVER';
     setKw(spillKey, formatSpilloverKeyword(dataset.spillover));
-  } else {
+  } else if (!dataset.spectralModel) {
     for (const alias of ['$SPILLOVER', '$SPILL', 'SPILL'] as const) {
       const existing = getKw(alias);
       if (existing === undefined) continue;
@@ -2174,6 +2181,15 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
       }
       if (shouldDelete) {
         deleteKw(alias);
+      }
+    }
+    if (getKw('FLOWCYTO_UNMIXED')?.toLowerCase() === 'true') {
+      deleteKw('$UNMIXING');
+      deleteKw('UNMIXING');
+      for (const key of Object.keys(kw)) {
+        if (key.toUpperCase().startsWith('BDSPECTRAL')) {
+          deleteKw(key);
+        }
       }
     }
   }

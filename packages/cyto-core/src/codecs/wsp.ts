@@ -321,10 +321,19 @@ function parseSpilloverMatrixNode(node: XmlNode): ParsedWspMatrixNode | undefine
   const detectors: string[] = [];
   const detectorIndex = new Map<string, number>();
 
-  for (const rowNode of rows) {
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const rowNode = rows[rIdx];
+    const seenInRow = new Set<string>();
     for (const coeff of findChildren(rowNode, 'coefficient')) {
       const param = (getAttr(coeff, 'parameter') ?? '').trim();
-      if (param && !detectorIndex.has(param)) {
+      if (!param) continue;
+      if (seenInRow.has(param)) {
+        throw new Error(
+          `Duplicate detector coefficient "${param}" in <spilloverMatrix> row "${rowParams[rIdx] || rIdx}"`,
+        );
+      }
+      seenInRow.add(param);
+      if (!detectorIndex.has(param)) {
         detectorIndex.set(param, detectors.length);
         detectors.push(param);
       }

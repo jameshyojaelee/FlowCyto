@@ -1,4 +1,9 @@
-import { buildSpectralUnmixingModel, invertMatrix } from '../compensation.js';
+import {
+  buildSpectralUnmixingModel,
+  invertMatrix,
+  invertRectangularUnmixingMatrix,
+  isAutofluorescenceName,
+} from '../compensation.js';
 import { forwardTransformValue, inverseTransformValue } from '../transforms.js';
 import type {
   BooleanGateNode,
@@ -106,10 +111,19 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
     const rowParams = rows.map((r) => (getAttr(r, 'parameter') ?? '').trim());
     const detectors: string[] = [];
     const detectorIndex = new Map<string, number>();
-    for (const rowNode of rows) {
+    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+      const rowNode = rows[rIdx];
+      const seenInRow = new Set<string>();
       for (const coeff of findChildren(rowNode, 'coefficient')) {
         const param = (getAttr(coeff, 'parameter') ?? '').trim();
-        if (param && !detectorIndex.has(param)) {
+        if (!param) continue;
+        if (seenInRow.has(param)) {
+          throw new Error(
+            `Duplicate detector coefficient "${param}" in <spilloverMatrix> row "${rowParams[rIdx] || rIdx}"`,
+          );
+        }
+        seenInRow.add(param);
+        if (!detectorIndex.has(param)) {
           detectorIndex.set(param, detectors.length);
           detectors.push(param);
         }
@@ -229,27 +243,36 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
     const nCols = matrix[0].length;
     const uniformCols = matrix.every((r) => r.length === nCols);
 
-    // Rectangular N x M (or M x N) spectral unmixing matrix -> emit SpectralUnmixingModel
+    const invAttr = (getAttr(node, 'matrix-inverted-already') ?? '').trim().toLowerCase();
+    const isInvertedAlready = invAttr === 'true' || invAttr === '1';
+
+    // Rectangular N x M (or M x N) spectral unmixing matrix OR square N x N spectral matrix
+    // containing an Autofluorescence endmember (or explicit spectral="1") -> emit SpectralUnmixingModel
     const isRectangular =
       (detectors.length > 0 && fluorochromes.length > 0 && detectors.length !== fluorochromes.length) ||
       (uniformCols && nCols !== nRows);
-    if (isRectangular && uniformCols) {
+    const hasAutofluorescenceFluor = fluorochromes.some((f) => isAutofluorescenceName(f));
+    const spectralAttr = (getAttr(node, 'spectral') ?? '').trim().toLowerCase();
+    const isSpectralFlag = spectralAttr === '1' || spectralAttr === 'true';
+    const isSpectralModel = uniformCols && (isRectangular || hasAutofluorescenceFluor || isSpectralFlag);
+
+    if (isSpectralModel) {
       let detNames: string[];
       let endNames: string[];
-      let signatures: number[][];
+      let rawSignatures: number[][]; // [D][F]
 
       if (nRows === fluorochromes.length && nCols === detectors.length && detectors.length >= fluorochromes.length) {
         // Standard Gating-ML 2.0 layout: N fluorochrome rows x M detector columns -> transpose to [M][N]
         detNames = detectors;
         endNames = fluorochromes;
-        signatures = Array.from({ length: nCols }, (_, d) =>
+        rawSignatures = Array.from({ length: nCols }, (_, d) =>
           Array.from({ length: nRows }, (_, f) => matrix[f][d]),
         );
       } else if (nRows === detectors.length && nCols === fluorochromes.length && detectors.length >= fluorochromes.length) {
         // Transposed layout: M detector rows x N fluorochrome columns -> already [M][N]
         detNames = detectors;
         endNames = fluorochromes;
-        signatures = matrix.map((r) => [...r]);
+        rawSignatures = matrix.map((r) => [...r]);
       } else if (nCols > nRows) {
         detNames =
           detectors.length === nCols
@@ -259,7 +282,7 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
           fluorochromes.length === nRows
             ? fluorochromes
             : Array.from({ length: nRows }, (_, i) => `Fluor_${i + 1}`);
-        signatures = Array.from({ length: nCols }, (_, d) =>
+        rawSignatures = Array.from({ length: nCols }, (_, d) =>
           Array.from({ length: nRows }, (_, f) => matrix[f][d]),
         );
       } else {
@@ -271,7 +294,22 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
           fluorochromes.length === nCols
             ? fluorochromes
             : Array.from({ length: nCols }, (_, i) => `Fluor_${i + 1}`);
-        signatures = matrix.map((r) => [...r]);
+        rawSignatures = matrix.map((r) => [...r]);
+      }
+
+      // Per ISAC Gating-ML 2.0 §6.6, matrix-inverted-already="true" stores the unmixing matrix
+      // W (F x D, x = W*y) rather than forward emission signatures M (D x F). Recover M = W^+
+      // so M^+ = W and unmixSpectral computes W*y instead of double-inverting to M^T*y!
+      let signatures: number[][];
+      if (isInvertedAlready) {
+        const D = rawSignatures.length;
+        const F = rawSignatures[0]?.length ?? 0;
+        const W = Array.from({ length: F }, (_, f) =>
+          Array.from({ length: D }, (_, d) => rawSignatures[d][f]),
+        );
+        signatures = invertRectangularUnmixingMatrix(W);
+      } else {
+        signatures = rawSignatures;
       }
 
       const spectralModel = buildSpectralUnmixingModel({
@@ -286,8 +324,6 @@ export function parseSpectrumMatrixNode(node: XmlNode): GatingMlSpilloverEntry |
     }
 
     const n = nRows;
-    const isInvertedAlready =
-      (getAttr(node, 'matrix-inverted-already') ?? '').trim().toLowerCase() === 'true';
     let spilloverMatrix = matrix;
     if (isInvertedAlready && matrix.every((r) => r.length === n)) {
       try {

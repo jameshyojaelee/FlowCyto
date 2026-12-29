@@ -265,10 +265,14 @@ export interface SpectralUnmixingModel {
   /** Signature matrix M (rows = detectors, cols = endmembers) */
   signatures: number[][];
   includeAutofluorescence: boolean;
-  /** Autofluorescence signature vector across `detectors` when `includeAutofluorescence` is true */
+  /** Primary autofluorescence signature vector across `detectors` when `includeAutofluorescence` is true */
   autofluorescenceSignature?: number[];
+  /** All autofluorescence signature vectors across `detectors` when one or more AF endmembers exist */
+  autofluorescenceSignatures?: number[][];
   conditionNumber: number;
   method: 'ols' | 'wls' | 'nnls';
+  /** Diagnostic warnings emitted when building/parsing the spectral model (e.g. suspected pre-inverted matrix) */
+  warnings?: string[];
 }
 
 export interface QcAnomalyInterval {
