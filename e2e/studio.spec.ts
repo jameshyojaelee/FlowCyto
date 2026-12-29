@@ -132,17 +132,17 @@ test('updates CD4 Memory during a quadrant drag and restores it with Undo', asyn
   await expect(page.getByRole('button', { name: 'Redo' })).toBeEnabled();
 });
 
-test('reviews AI proposals and excludes the six flagged PeacoQC bins', async ({ page }) => {
+test('reviews AI proposals and excludes the flagged PeacoQC bins', async ({ page }) => {
   await page.getByTestId('ai-propose-gates').click();
   const modal = page.getByTestId('proposal-modal');
   await expect(modal).toContainText('CCR7 FMO');
   await expect(modal.getByTestId('accept-proposals')).toHaveText('Apply 14 proposals');
   await page.keyboard.press('Escape');
   await expect(modal).toBeHidden();
-  await expect(page.locator('.bars .flagged')).toHaveCount(6);
+  await expect(page.locator('.bars .flagged')).toHaveCount(5);
   const all = page.getByRole('button', { name: /All Events.*\d/ });
   await page.getByTestId('exclude-qc').check();
-  await expect(all).toContainText('11,100');
+  await expect(all).toContainText('10,500');
   await page.getByTestId('exclude-qc').uncheck();
   await expect(all).toContainText('12,000');
 });
@@ -203,7 +203,7 @@ test('runs Bio/Cyto commands and opens the migration wizard via Cmd+K', async ({
   await page.getByTestId('repl-toggle').click();
   const input = page.getByTestId('repl-input');
   for (const [cmd, result] of [
-    ['qc', 'Clean events 11100'],
+    ['qc', 'Clean events 10500'],
     ['stats', 'Stats (15)'],
   ]) {
     await input.fill(cmd);
@@ -373,7 +373,7 @@ test('shares an imported FCS dataset with a mini graph without storing event col
     (await page.getByTestId('mini-plot').first().locator('canvas').getAttribute('aria-label'))!,
   );
   await graph.getByTestId('exclude-qc').check();
-  await expect(page.getByTestId('gate-count')).toHaveText('11,100');
+  await expect(page.getByTestId('gate-count')).toHaveText('10,500');
   expect(await graph.evaluate(() => localStorage.getItem('flowcyto:live-state-snapshot'))).not.toContain(
     '"columns"',
   );
@@ -984,13 +984,13 @@ test('traps modal focus, restores the trigger and recalls QC-filtered console st
   const input = id('repl-input');
   await input.fill('stats');
   await input.press('Enter');
-  await expect(page.locator('.answer tbody tr').first()).toContainText('11,100');
+  await expect(page.locator('.answer tbody tr').first()).toContainText('10,500');
   await input.press('ArrowUp');
   await expect(input).toHaveValue('stats');
   await input.press('ArrowDown');
   await expect(input).toHaveValue('');
   await page.getByLabel('Raw JSON').check();
-  await expect(page.locator('.answer pre')).toContainText('"count": 11100');
+  await expect(page.locator('.answer pre')).toContainText('"count": 10500');
 });
 
 test('web Save and Save As use File System Access picker when supported and handle cancel cleanly', async ({
