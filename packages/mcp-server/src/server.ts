@@ -2436,7 +2436,12 @@ export class FlowCytoMcpEngine {
       this.context.activeSampleId = key;
     }
     this.putDataset(key, ds, relPath);
-    if (!this.context.workspace.samples.some((s) => s.id === key)) {
+    // A workspace saved by Studio lists this file under its own ID. A second entry would make Studio ask for
+    // a second copy of the file.
+    const listed = this.context.workspace.samples.some(
+      (s) => s.id === key || this.allKnownSamplePaths.get(s.id) === relPath,
+    );
+    if (!listed) {
       this.context.workspace.samples.push({
         id: key,
         name: ds.sampleName,
