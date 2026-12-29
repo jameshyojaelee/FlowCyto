@@ -62,6 +62,8 @@ export class LogicleScale {
   readonly f: number;
   /** Centered positive exponential coefficient p = a * exp(b * x1) */
   private readonly p: number;
+  /** Natural log of p for overflow-free high-M / extreme-x evaluation */
+  private readonly lnP: number;
   /** Centered negative exponential coefficient q = c * exp(-d * x1) */
   private readonly q: number;
   /** Slope at zero S'(x1) = p*b + q*d */
@@ -87,8 +89,8 @@ export class LogicleScale {
     if (!Number.isFinite(A)) {
       throw new Error(`Logicle A must be finite, got ${A}`);
     }
-    if (!(2 * W < M)) {
-      throw new Error(`Logicle 2*W (${2 * W}) must be < M (${M})`);
+    if (2 * W > M) {
+      throw new Error(`Logicle 2*W (${2 * W}) must be <= M (${M})`);
     }
     if (A < -W || A > M - 2 * W) {
       throw new Error(`Logicle A (${A}) must be in [-W, M - 2*W] = [${-W}, ${M - 2 * W}]`);
@@ -109,23 +111,27 @@ export class LogicleScale {
     this.x2 = A / (M + A);
     this.x1 = this.x2 + this.w;
     this.x0 = this.x2 + 2 * this.w;
-    this.b = (M + A) * LN10;
+    this.b = bVal;
     this.d = LogicleScale.solveD(this.b, this.w);
 
-    const c_a = Math.exp(this.x0 * (this.b + this.d));
-    const mf_a = Math.exp(this.b * this.x1) - c_a / Math.exp(this.d * this.x1);
-    this.a = T / (Math.exp(this.b) - mf_a - c_a / Math.exp(this.d));
-    this.c = c_a * this.a;
-    this.f = -mf_a * this.a;
-
-    this.p = this.a * Math.exp(this.b * this.x1);
-    this.q = this.c * Math.exp(-this.d * this.x1);
+    // Cancellation-free centered coefficients supporting full ISAC range 0 <= W <= M/2 (including 2*W === M):
+    // S(1) = p * expm1(b * (1 - x1)) - q * expm1(-d * (1 - x1)), with q = p * exp(w * (b + d)).
+    const uTop = 1 - this.x1;
+    const qOverP = Math.exp(this.w * (this.b + this.d));
+    const topScale = Math.expm1(this.b * uTop) - qOverP * Math.expm1(-this.d * uTop);
+    this.p = T / topScale;
+    this.q = this.p * qOverP;
+    this.a = this.p * Math.exp(-this.b * this.x1);
+    this.c = this.q * Math.exp(this.d * this.x1);
+    this.f = this.q - this.p;
+    this.lnP = Math.log(this.p);
     this.slopeAtZero = this.p * this.b + this.q * this.d;
 
     if (
       !Number.isFinite(this.a) ||
       !Number.isFinite(this.c) ||
       !Number.isFinite(this.p) ||
+      !Number.isFinite(this.lnP) ||
       !Number.isFinite(this.q) ||
       !Number.isFinite(this.slopeAtZero) ||
       !(this.slopeAtZero > 0)
@@ -184,7 +190,9 @@ export class LogicleScale {
     if (u === 0) return 0;
     const neg = u < 0;
     const au = neg ? -u : u;
-    const mag = this.p * Math.expm1(this.b * au) - this.q * Math.expm1(-this.d * au);
+    const bu = this.b * au;
+    const posExp = bu < 0.5 ? this.p * Math.expm1(bu) : Math.exp(bu + this.lnP) - this.p;
+    const mag = posExp - this.q * Math.expm1(-this.d * au);
     return neg ? -mag : mag;
   }
 
@@ -198,8 +206,20 @@ export class LogicleScale {
 
     const neg = x < 0;
     const ax = neg ? -x : x;
-    const { p, q, b, d, slopeAtZero } = this;
-    const maxU = 600 / b;
+    const { p, lnP, q, b, d, slopeAtZero } = this;
+
+    // Asymptotic exact regime: when exp(b*u) dominates p and q beyond Float64 precision,
+    // p * exp(b*u) = ax has the closed-form solution u = (ln(ax) - ln(p)) / b to full 53-bit precision
+    // without risking exp() overflow near Number.MAX_VALUE (~1.8e308).
+    const asymU = (Math.log(ax) - lnP) / b;
+    if (
+      asymU > 0 &&
+      b * asymU >= 45 &&
+      p <= 1e-16 * ax &&
+      q <= 1e-16 * ax
+    ) {
+      return neg ? this.x1 - asymU : this.x1 + asymU;
+    }
 
     // Smooth initial guess for u = |y - x1| > 0
     let u: number;
@@ -210,26 +230,32 @@ export class LogicleScale {
       if (linearU < 0.05) {
         u = linearU;
       } else {
-        u = Math.log1p(ax / p) / b;
+        const ratio = ax / p;
+        u = Number.isFinite(ratio) && ratio < 1e10 ? Math.log1p(ratio) / b : Math.max(0, asymU);
       }
     }
-    if (u > maxU) u = maxU;
+    const maxSafeU = (709.0 - lnP) / b;
+    if (u > maxSafeU) u = maxSafeU;
     if (u < 0) u = 0;
 
-    // Halley's iteration with bracket safeguard on u > 0
+    // Halley's iteration with strict monotonicity-preserving bracket safeguard on u > 0
     let lo = 0;
     let hi = Infinity;
     const tol = 1e-14;
 
-    for (let iter = 0; iter < 40; iter++) {
+    for (let iter = 0; iter < 64; iter++) {
       const bu = b * u;
+      if (bu + lnP > 709.0) {
+        hi = Math.min(hi, u);
+        u = Number.isFinite(lo) ? 0.5 * (lo + hi) : Math.min(0.5 * u, (700.0 - lnP) / b);
+        continue;
+      }
       const du = -d * u;
-      const eb = Math.exp(bu);
+      const peb = Math.exp(bu + lnP);
       const ed = Math.exp(du);
-      const fx =
-        p * (bu < 1e-4 ? Math.expm1(bu) : eb - 1) -
-        q * (-du < 1e-4 ? Math.expm1(du) : ed - 1) -
-        ax;
+      const posExp = bu < 0.5 ? p * Math.expm1(bu) : peb - p;
+      const negExp = -du < 0.5 ? q * Math.expm1(du) : q * (ed - 1);
+      const fx = posExp - negExp - ax;
 
       if (fx < 0) {
         lo = Math.max(lo, u);
@@ -239,22 +265,40 @@ export class LogicleScale {
         return neg ? this.x1 - u : this.x1 + u;
       }
 
-      const f1 = p * b * eb + q * d * ed;
-      const f2 = p * b * b * eb - q * d * d * ed;
+      const f1 = peb * b + q * d * ed;
+      const f2 = peb * b * b - q * d * d * ed;
       const denom = f1 - (0.5 * fx * f2) / f1;
       let step = denom !== 0 && Number.isFinite(denom) ? fx / denom : fx / f1;
+      if (!Number.isFinite(step)) {
+        step = fx / f1;
+      }
       let nextU = u - step;
+
+      // Check step convergence BEFORE bracket-rejection fallback so an already-converged root
+      // (where nextU === u or |step| < 0.5 ulp(u)) is never discarded by bisecting against lo=0.
+      if (nextU === u || Math.abs(step) <= 1e-15 * (1 + u)) {
+        if (nextU >= lo && nextU <= hi) u = nextU;
+        break;
+      }
 
       if (!(nextU > lo && nextU < hi)) {
         if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          if (hi - lo <= 1e-15 * (1 + u)) {
+            u = 0.5 * (lo + hi);
+            break;
+          }
           nextU = 0.5 * (lo + hi);
         } else {
-          step = fx / f1;
-          nextU = u - Math.max(-2, Math.min(2, step));
+          const newtonStep = fx / f1;
+          if (Number.isFinite(newtonStep) && newtonStep !== 0) {
+            nextU = u - Math.max(-2, Math.min(2, newtonStep));
+          } else {
+            nextU = fx > 0 ? 0.5 * u : u + 1 / b;
+          }
         }
       }
 
-      if (nextU > maxU) nextU = maxU;
+      if (nextU > maxSafeU) nextU = maxSafeU;
       if (nextU < 0) nextU = 0;
 
       const relChange = Math.abs(nextU - u);
@@ -547,6 +591,8 @@ export class HyperlogScale {
   readonly f: number;
   /** Centered exponential coefficient p = a * exp(b * x1) */
   private readonly p: number;
+  /** Natural log of p for overflow-free high-M / extreme-x evaluation */
+  private readonly lnP: number;
   /** Value at x0 = x1 + w used for initial guess switching */
   private readonly inverseX0: number;
 
@@ -592,13 +638,15 @@ export class HyperlogScale {
     this.x0 = this.x2 + 2 * this.w;
     this.b = bVal;
 
-    const e2bx0 = Math.exp(this.b * this.x0);
-    const c_a = e2bx0 / this.w;
-    const f_a = Math.exp(this.b * this.x1) + c_a * this.x1;
-    this.a = T / (Math.exp(this.b) + c_a - f_a);
-    this.c = c_a * this.a;
-    this.f = f_a * this.a;
-    this.p = this.a * Math.exp(this.b * this.x1);
+    // Cancellation-free centered coefficients: EH(1) = p * (expm1(b * (1 - x1)) + (exp(b * w) / w) * (1 - x1))
+    const uTop = 1 - this.x1;
+    const cOverP = Math.exp(this.b * this.w) / this.w;
+    const topScale = Math.expm1(this.b * uTop) + cOverP * uTop;
+    this.p = T / topScale;
+    this.c = this.p * cOverP;
+    this.a = this.p * Math.exp(-this.b * this.x1);
+    this.f = this.p + this.c * this.x1;
+    this.lnP = Math.log(this.p);
     this.inverseX0 = this.p * Math.expm1(this.b * this.w) + this.c * this.w;
 
     if (
@@ -606,6 +654,7 @@ export class HyperlogScale {
       !Number.isFinite(this.c) ||
       !Number.isFinite(this.f) ||
       !Number.isFinite(this.p) ||
+      !Number.isFinite(this.lnP) ||
       !Number.isFinite(this.inverseX0) ||
       !(this.p * this.b + this.c > 0)
     ) {
@@ -625,7 +674,9 @@ export class HyperlogScale {
     if (u === 0) return 0;
     const neg = u < 0;
     const au = neg ? -u : u;
-    const mag = this.p * Math.expm1(this.b * au) + this.c * au;
+    const bu = this.b * au;
+    const expTerm = bu < 0.5 ? this.p * Math.expm1(bu) : Math.exp(bu + this.lnP) - this.p;
+    const mag = expTerm + this.c * au;
     return neg ? -mag : mag;
   }
 
@@ -639,26 +690,45 @@ export class HyperlogScale {
 
     const neg = x < 0;
     const ax = neg ? -x : x;
-    const { p, b, c, w, inverseX0 } = this;
-    const maxU = 600 / b;
+    const { p, lnP, b, c, w, inverseX0 } = this;
+
+    // Asymptotic exact regime: when p*exp(b*u) dominates p and c*u beyond Float64 precision,
+    // u = (ln(ax) - ln(p)) / b is exact to full 53-bit precision all the way to +/-1e308.
+    const asymU = (Math.log(ax) - lnP) / b;
+    if (
+      asymU > 0 &&
+      b * asymU >= 45 &&
+      p <= 1e-16 * ax &&
+      c * asymU <= 1e-16 * ax
+    ) {
+      return neg ? this.x1 - asymU : this.x1 + asymU;
+    }
 
     let u: number;
     if (ax < inverseX0 && inverseX0 > 0) {
       u = (ax * w) / inverseX0;
     } else {
-      u = Math.log1p(ax / p) / b;
+      const ratio = ax / p;
+      u = Number.isFinite(ratio) && ratio < 1e10 ? Math.log1p(ratio) / b : Math.max(0, asymU);
     }
-    if (u > maxU) u = maxU;
+    const maxSafeU = (709.0 - lnP) / b;
+    if (u > maxSafeU) u = maxSafeU;
     if (u < 0) u = 0;
 
     let lo = 0;
     let hi = Infinity;
     const tol = 1e-14;
 
-    for (let iter = 0; iter < 40; iter++) {
+    for (let iter = 0; iter < 64; iter++) {
       const bu = b * u;
-      const eb = Math.exp(bu);
-      const fx = p * (bu < 1e-4 ? Math.expm1(bu) : eb - 1) + c * u - ax;
+      if (bu + lnP > 709.0) {
+        hi = Math.min(hi, u);
+        u = Number.isFinite(lo) ? 0.5 * (lo + hi) : Math.min(0.5 * u, (700.0 - lnP) / b);
+        continue;
+      }
+      const peb = Math.exp(bu + lnP);
+      const expTerm = bu < 0.5 ? p * Math.expm1(bu) : peb - p;
+      const fx = expTerm + c * u - ax;
 
       if (fx < 0) {
         lo = Math.max(lo, u);
@@ -668,22 +738,39 @@ export class HyperlogScale {
         return neg ? this.x1 - u : this.x1 + u;
       }
 
-      const f1 = p * b * eb + c;
-      const f2 = p * b * b * eb;
+      const f1 = peb * b + c;
+      const f2 = peb * b * b;
       const denom = f1 - (0.5 * fx * f2) / f1;
       let step = denom !== 0 && Number.isFinite(denom) ? fx / denom : fx / f1;
+      if (!Number.isFinite(step)) {
+        step = fx / f1;
+      }
       let nextU = u - step;
+
+      // Check convergence BEFORE bracket fallback so converged roots are never discarded by bisecting against lo=0.
+      if (nextU === u || Math.abs(step) <= 1e-15 * (1 + u)) {
+        if (nextU >= lo && nextU <= hi) u = nextU;
+        break;
+      }
 
       if (!(nextU > lo && nextU < hi)) {
         if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          if (hi - lo <= 1e-15 * (1 + u)) {
+            u = 0.5 * (lo + hi);
+            break;
+          }
           nextU = 0.5 * (lo + hi);
         } else {
-          step = fx / f1;
-          nextU = u - Math.max(-2, Math.min(2, step));
+          const newtonStep = fx / f1;
+          if (Number.isFinite(newtonStep) && newtonStep !== 0) {
+            nextU = u - Math.max(-2, Math.min(2, newtonStep));
+          } else {
+            nextU = fx > 0 ? 0.5 * u : u + 1 / b;
+          }
         }
       }
 
-      if (nextU > maxU) nextU = maxU;
+      if (nextU > maxSafeU) nextU = maxSafeU;
       if (nextU < 0) nextU = 0;
 
       const relChange = Math.abs(nextU - u);
@@ -733,22 +820,46 @@ function safeArcsinhCofactor(cofactor: number): number {
 function resolveLog10Params(spec: Extract<TransformSpec, { type: 'log10' }>): {
   minD: number;
   span: number;
-  floor: number;
+  floor: number | null;
   degenerate: boolean;
 } {
   const minD = spec.minDecade ?? 0;
   const maxD = spec.maxDecade ?? 5.5;
   const span = maxD - minD;
   if (!Number.isFinite(span) || span <= 0) {
-    return { minD, span, floor: 1, degenerate: true };
+    return { minD, span, floor: null, degenerate: true };
+  }
+  if (spec.floor === undefined) {
+    // ISAC Gating-ML 2.0 §6.2 Table 6 exact flog semantics: no implicit floor clamp.
+    return { minD, span, floor: null, degenerate: false };
   }
   const powMinD = Math.pow(10, minD);
   const fallbackFloor = Number.isFinite(powMinD) && powMinD > 0 ? powMinD : 1e-12;
-  const floor =
-    spec.floor !== undefined && Number.isFinite(spec.floor) && spec.floor > 0
-      ? spec.floor
-      : fallbackFloor;
+  const floor = Number.isFinite(spec.floor) && spec.floor > 0 ? spec.floor : fallbackFloor;
   return { minD, span, floor, degenerate: false };
+}
+
+function applyTransformBoundsScalar(y: number, spec: TransformSpec): number {
+  if (Number.isNaN(y)) return y;
+  const bMin = spec.boundMin;
+  if (typeof bMin === 'number' && Number.isFinite(bMin) && y < bMin) return bMin;
+  const bMax = spec.boundMax;
+  if (typeof bMax === 'number' && Number.isFinite(bMax) && y > bMax) return bMax;
+  return y;
+}
+
+function applyTransformBoundsArray(out: Float32Array | Float64Array, spec: TransformSpec): void {
+  const hasMin = typeof spec.boundMin === 'number' && Number.isFinite(spec.boundMin);
+  const hasMax = typeof spec.boundMax === 'number' && Number.isFinite(spec.boundMax);
+  if (!hasMin && !hasMax) return;
+  const bMin = hasMin ? spec.boundMin! : -Infinity;
+  const bMax = hasMax ? spec.boundMax! : Infinity;
+  for (let i = 0; i < out.length; i++) {
+    const v = out[i];
+    if (Number.isNaN(v)) continue;
+    if (v < bMin) out[i] = bMin;
+    else if (v > bMax) out[i] = bMax;
+  }
 }
 
 /**
@@ -756,21 +867,41 @@ function resolveLog10Params(spec: Extract<TransformSpec, { type: 'log10' }>): {
  */
 export function forwardTransformValue(x: number, spec: TransformSpec): number {
   if (Number.isNaN(x)) return Number.NaN;
+  let y: number;
   switch (spec.type) {
     case 'linear': {
       const min = spec.min ?? 0;
       const max = spec.max ?? 262144;
       const gain = getLinearGain(spec);
       const span = max - min;
-      return Number.isFinite(span) && span !== 0 ? (x * gain - min) / span : 0;
+      y = Number.isFinite(span) && span !== 0 ? (x * gain - min) / span : 0;
+      break;
     }
     case 'log10': {
       const { minD, span, floor, degenerate } = resolveLog10Params(spec);
-      if (degenerate) return 0;
-      if (x === Number.NEGATIVE_INFINITY) return Number.NEGATIVE_INFINITY;
-      if (x === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
-      const val = Math.max(x, floor);
-      return (Math.log10(val) - minD) / span;
+      if (degenerate) {
+        y = 0;
+        break;
+      }
+      if (x === Number.NEGATIVE_INFINITY) {
+        y = Number.NEGATIVE_INFINITY;
+        break;
+      }
+      if (x === Number.POSITIVE_INFINITY) {
+        y = Number.POSITIVE_INFINITY;
+        break;
+      }
+      if (floor !== null) {
+        const val = Math.max(x, floor);
+        y = (Math.log10(val) - minD) / span;
+      } else if (x < 0) {
+        return Number.NaN;
+      } else if (x === 0) {
+        y = Number.NEGATIVE_INFINITY;
+      } else {
+        y = (Math.log10(x) - minD) / span;
+      }
+      break;
     }
     case 'arcsinh': {
       const cf = safeArcsinhCofactor(spec.cofactor);
@@ -778,20 +909,22 @@ export function forwardTransformValue(x: number, spec: TransformSpec): number {
       if (spec.min !== undefined && spec.max !== undefined) {
         const lo = Math.asinh(spec.min / cf);
         const span = Math.asinh(spec.max / cf) - lo;
-        if (Number.isFinite(span) && span !== 0) {
-          return (raw - lo) / span;
-        }
-        return 0;
+        y = Number.isFinite(span) && span !== 0 ? (raw - lo) / span : 0;
+      } else {
+        y = raw;
       }
-      return raw;
+      break;
     }
     case 'logicle': {
-      return getLogicleScale(spec).scale(x);
+      y = getLogicleScale(spec).scale(x);
+      break;
     }
     case 'hyperlog': {
-      return getHyperlogScale(spec).scale(x);
+      y = getHyperlogScale(spec).scale(x);
+      break;
     }
   }
+  return applyTransformBoundsScalar(y, spec);
 }
 
 /**
@@ -889,13 +1022,28 @@ export function transformColumn(
       }
       const invSpan = 1 / span;
       const useInv = Number.isFinite(invSpan);
-      for (let i = 0; i < n; i++) {
-        const raw = src[i];
-        if (!Number.isFinite(raw)) {
-          out[i] = raw;
-        } else {
-          const v = raw > floor ? raw : floor;
-          out[i] = useInv ? (Math.log10(v) - minD) * invSpan : (Math.log10(v) - minD) / span;
+      if (floor !== null) {
+        for (let i = 0; i < n; i++) {
+          const raw = src[i];
+          if (!Number.isFinite(raw)) {
+            out[i] = raw;
+          } else {
+            const v = raw > floor ? raw : floor;
+            out[i] = useInv ? (Math.log10(v) - minD) * invSpan : (Math.log10(v) - minD) / span;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const raw = src[i];
+          if (!Number.isFinite(raw)) {
+            out[i] = raw;
+          } else if (raw < 0) {
+            out[i] = Number.NaN;
+          } else if (raw === 0) {
+            out[i] = Number.NEGATIVE_INFINITY;
+          } else {
+            out[i] = useInv ? (Math.log10(raw) - minD) * invSpan : (Math.log10(raw) - minD) / span;
+          }
         }
       }
       break;
@@ -938,6 +1086,7 @@ export function transformColumn(
       break;
     }
   }
+  applyTransformBoundsArray(out, spec);
   return out;
 }
 
@@ -982,13 +1131,28 @@ export function transformColumnF64(
         }
         break;
       }
-      for (let i = 0; i < n; i++) {
-        const raw = src[i];
-        if (!Number.isFinite(raw)) {
-          out[i] = raw;
-        } else {
-          const v = raw > floor ? raw : floor;
-          out[i] = (Math.log10(v) - minD) / span;
+      if (floor !== null) {
+        for (let i = 0; i < n; i++) {
+          const raw = src[i];
+          if (!Number.isFinite(raw)) {
+            out[i] = raw;
+          } else {
+            const v = raw > floor ? raw : floor;
+            out[i] = (Math.log10(v) - minD) / span;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const raw = src[i];
+          if (!Number.isFinite(raw)) {
+            out[i] = raw;
+          } else if (raw < 0) {
+            out[i] = Number.NaN;
+          } else if (raw === 0) {
+            out[i] = Number.NEGATIVE_INFINITY;
+          } else {
+            out[i] = (Math.log10(raw) - minD) / span;
+          }
         }
       }
       break;
@@ -1029,6 +1193,7 @@ export function transformColumnF64(
       break;
     }
   }
+  applyTransformBoundsArray(out, spec);
   return out;
 }
 
@@ -1367,11 +1532,12 @@ export function generateAxisTicks(
     const rawMaxD = rawMinD + span;
     const minD = Math.max(-300, Math.floor(rawMinD));
     const maxD = Math.min(300, Math.ceil(rawMaxD));
+    const floorCut = floor !== null ? floor * (1 - 1e-12) : 0;
     for (let exp = minD; exp <= maxD; exp++) {
       const val = Math.pow(10, exp);
-      // Use unclamped exact log position and skip candidates below floor to avoid stacked phantom ticks
+      // Use unclamped exact log position and skip candidates below explicit floor to avoid stacked phantom ticks
       const pos = (exp - rawMinD) / span;
-      if (val >= floor * (1 - 1e-12) && pos >= -1e-6 && pos <= 1 + 1e-6) {
+      if (val >= floorCut && pos >= -1e-6 && pos <= 1 + 1e-6) {
         ticks.push({
           position: Math.max(0, Math.min(1, pos)),
           value: val,
@@ -1382,7 +1548,7 @@ export function generateAxisTicks(
       for (let m = 2; m <= 9; m++) {
         const mv = m * val;
         const mp = (exp + Math.log10(m) - rawMinD) / span;
-        if (mv >= floor * (1 - 1e-12) && mp > 0 && mp < 1) {
+        if (mv >= floorCut && mp > 0 && mp < 1) {
           ticks.push({ position: mp, value: mv, label: '', major: false });
         }
       }

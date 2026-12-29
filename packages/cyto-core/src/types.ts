@@ -226,6 +226,8 @@ export interface BooleanGateNode extends BaseGateNode {
   type: 'boolean';
   op: 'AND' | 'OR' | 'NOT';
   refs: string[];
+  /** Optional per-reference complement flags matching `refs` (ISAC Gating-ML 2.0 `use-as-complement`). */
+  refComplements?: boolean[];
 }
 
 export type GateNode =

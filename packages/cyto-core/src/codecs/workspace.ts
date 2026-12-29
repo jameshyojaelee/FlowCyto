@@ -178,6 +178,7 @@ export const GateNodeSchema: z.ZodType<GateNode, z.ZodTypeDef, unknown> = z.disc
       type: z.literal('boolean'),
       op: z.enum(['AND', 'OR', 'NOT']),
       refs: z.array(z.string().min(1)).min(1),
+      refComplements: z.array(z.boolean()).optional(),
     }).strict(),
   ],
 );

@@ -868,8 +868,11 @@ describe('Interop codecs (FlowJo .wsp, Gating-ML 2.0, Matrices, Workspace, SVG/P
     </gating:dimension>
   </gating:RectangleGate>
 </gating:Gating-ML>`;
-    const gml = parseGatingMl(gmlWithRatioAndTime);
+    // strict: true rejects missing <new-dimension> transformation-ref; strict: false prunes it into droppedGateIds
+    expect(() => parseGatingMl(gmlWithRatioAndTime)).toThrow(/fratio_1/);
+    const gml = parseGatingMl(gmlWithRatioAndTime, { strict: false });
     expect(gml.gates.map((g) => g.id)).toEqual(['gml_time']);
+    expect(gml.droppedGateIds).toEqual(['rat_gate']);
     const evGml = evaluateGateDag(ds, gml.gates);
     expect(evGml.counts.get('gml_time')).toBe(400);
   });

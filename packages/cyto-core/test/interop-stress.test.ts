@@ -432,7 +432,7 @@ describe('Interop stress-test regressions (FlowJo v10/v9, Gating-ML 2.0/1.5, Mat
       <gating:coordinate data-type:value="300"/>
     </gating:mean>
     <gating:covarianceMatrix>
-      <gating:row><gating:entry data-type:value="2.5"/><gating:entry data-type:value="7.5"/><gating:entry data-type:value="0"/></gating:row>
+      <gating:row><gating:entry data-type:value="25"/><gating:entry data-type:value="7.5"/><gating:entry data-type:value="0"/></gating:row>
       <gating:row><gating:entry data-type:value="7.5"/><gating:entry data-type:value="7"/><gating:entry data-type:value="0"/></gating:row>
       <gating:row><gating:entry data-type:value="0"/><gating:entry data-type:value="0"/><gating:entry data-type:value="5"/></gating:row>
     </gating:covarianceMatrix>

@@ -1,6 +1,6 @@
 import type { GatingTemplatePack } from '@flowcyto/cyto-data';
 import { bin1D } from './binning.js';
-import { applyCompensation } from './compensation.js';
+import { applyCompensation, unmixSpectral } from './compensation.js';
 import {
   defaultTransformForChannel,
   forwardTransformValue,
@@ -15,6 +15,7 @@ import type {
   FmoValidationResult,
   GateNode,
   ProposedGate,
+  SpectralUnmixingModel,
   SpilloverMatrixData,
   TransformSpec,
 } from './types.js';
@@ -25,7 +26,8 @@ export type CompensationMatrixInput =
   | {
       id: string;
       name?: string;
-      spillover: SpilloverMatrixData;
+      spillover?: SpilloverMatrixData;
+      spectralModel?: SpectralUnmixingModel;
       fluorochromeToDetector?: Record<string, string>;
     };
 
@@ -41,10 +43,26 @@ export interface EvaluateGateDagOptions {
     | Record<string, SpilloverMatrixData | CompensationMatrix>
     | ReadonlyArray<CompensationMatrixInput>;
   /**
+   * Optional spectral unmixing models (e.g., from `parseGatingMl().unmixingModels` for ISAC §7.6.2
+   * rectangular `<transforms:spectrumMatrix>` or `workspace.unmixingModels`) keyed by model ID or passed
+   * as an array. Automatically dispatched when a gate or dimension specifies a matching `compensationRef`.
+   */
+  unmixingModels?:
+    | Record<string, SpectralUnmixingModel>
+    | ReadonlyArray<SpectralUnmixingModel>;
+  /**
    * Optional explicit uncompensated dataset to use for dimensions with `compensationRef === 'uncompensated'`
    * when `dataset` itself is already compensated.
    */
   uncompensatedDataset?: FcsDataset;
+  /**
+   * When true, reject any 3D+ `ndEllipsoid` covariance matrix that is asymmetric or indefinite
+   * (strict ISAC Gating-ML 2.0 §5.3.3(j)). Defaults to false for compatibility with legacy official
+   * ISAC (`gates1.xml` `Ellipsoid3D`) and Bioconductor (`gates3.xml` `myEllipsoidGate`) 3D fixtures,
+   * while STILL always rejecting non-positive diagonals (`-I`, `diag(1,1,-1)`), singular matrices, and
+   * non-positive `distanceSquare`.
+   */
+  strictEllipsoidCovariance?: boolean;
 }
 
 export interface GateEvaluationResult {
@@ -94,19 +112,116 @@ function getOwn<T>(record: Record<string, T> | undefined, key: string): T | unde
   return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
-function invertSquareMatrix(mat: readonly (readonly number[])[]): number[][] | null {
+export interface SpdCovarianceFactor {
+  /** Square roots of diagonal variances (for scale-invariant Mahalanobis evaluation). */
+  scale: Float64Array;
+  /** Lower-triangular Cholesky factor L of the unit-diagonal correlation matrix R = D^-1/2 C D^-1/2. */
+  L: Float64Array[];
+}
+
+/**
+ * Validate that a d x d covariance matrix is finite, symmetric (within 1e-6 * scale),
+ * and strictly positive definite via scale-invariant Cholesky factorization on the
+ * unit-diagonal correlation matrix R = D^{-1/2} C D^{-1/2}.
+ * Returns `{ factor }` on success or `{ error }` with a descriptive reason on failure.
+ */
+export function factorizeSpdCovariance(
+  mat: readonly (readonly number[])[],
+): { factor: SpdCovarianceFactor; error?: undefined } | { factor?: undefined; error: string } {
+  const d = mat.length;
+  if (d === 0) return { error: 'covariance matrix is empty' };
+
+  const scale = new Float64Array(d);
+  for (let i = 0; i < d; i++) {
+    const row = mat[i];
+    if (!row || row.length !== d) {
+      return { error: `covariance matrix row ${i} has length ${row?.length ?? 0}, expected ${d}` };
+    }
+    for (let j = 0; j < d; j++) {
+      if (!Number.isFinite(row[j])) {
+        return { error: `covariance matrix has non-finite entry at [${i}, ${j}]` };
+      }
+    }
+    const diag = row[i];
+    if (!(diag > 0)) {
+      return { error: `covariance matrix diagonal entry [${i}, ${i}] (${diag}) must be > 0` };
+    }
+    scale[i] = Math.sqrt(diag);
+    if (!Number.isFinite(scale[i]) || !(scale[i] > 0)) {
+      return { error: `covariance matrix diagonal entry [${i}, ${i}] underflowed/overflowed` };
+    }
+  }
+
+  // Symmetry check: |C[i][j] - C[j][i]| <= 1e-6 * scale
+  for (let i = 0; i < d; i++) {
+    for (let j = i + 1; j < d; j++) {
+      const cij = mat[i][j];
+      const cji = mat[j][i];
+      const refScale = Math.max(Math.abs(cij), Math.abs(cji), scale[i] * scale[j]);
+      if (Math.abs(cij - cji) > 1e-6 * refScale) {
+        return {
+          error: `covariance matrix is asymmetric at [${i}, ${j}] (${cij}) vs [${j}, ${i}] (${cji})`,
+        };
+      }
+    }
+  }
+
+  // Scale-invariant Cholesky on unit-diagonal correlation matrix R = L L^T
+  const L: Float64Array[] = Array.from({ length: d }, () => new Float64Array(d));
+  const relTol = 1e-12;
+  for (let i = 0; i < d; i++) {
+    const Li = L[i];
+    for (let j = 0; j <= i; j++) {
+      const Lj = L[j];
+      let sum = i === j ? 1.0 : (0.5 * (mat[i][j] + mat[j][i])) / (scale[i] * scale[j]);
+      if (!Number.isFinite(sum)) {
+        return { error: `covariance matrix correlation entry [${i}, ${j}] is non-finite` };
+      }
+      for (let k = 0; k < j; k++) {
+        sum -= Li[k] * Lj[k];
+      }
+      if (i === j) {
+        if (!Number.isFinite(sum) || sum <= relTol) {
+          return {
+            error: `covariance matrix is not positive definite (Cholesky Schur complement ${sum} <= ${relTol} at row ${i})`,
+          };
+        }
+        Li[j] = Math.sqrt(sum);
+      } else {
+        Li[j] = sum / Lj[j];
+      }
+    }
+  }
+
+  return { factor: { scale, L } };
+}
+
+/**
+ * Scale-invariant Gauss-Jordan inversion with row equilibration for legacy invertible non-SPD
+ * 3D+ Gating-ML covariance matrices (e.g. ISAC `gates1.xml` `Ellipsoid3D`, Bioconductor `gates3.xml`
+ * `myEllipsoidGate`). Rejects non-positive diagonals and singular matrices (relative pivot <= 1e-12).
+ */
+export function invertSquareMatrixScaled(mat: readonly (readonly number[])[]): number[][] | null {
   const d = mat.length;
   if (d === 0) return null;
   const aug: Float64Array[] = new Array(d);
+  const rowScale = new Float64Array(d);
   for (let i = 0; i < d; i++) {
-    if (!mat[i] || mat[i].length !== d) return null;
-    const row = new Float64Array(2 * d);
+    const srcRow = mat[i];
+    if (!srcRow || srcRow.length !== d) return null;
+    if (!(srcRow[i] > 0)) return null;
+    let maxAbs = 0;
     for (let j = 0; j < d; j++) {
-      const v = mat[i][j];
+      const v = srcRow[j];
       if (!Number.isFinite(v)) return null;
-      row[j] = v;
+      const a = Math.abs(v);
+      if (a > maxAbs) maxAbs = a;
     }
-    row[d + i] = 1;
+    if (!(maxAbs > 0)) return null;
+    rowScale[i] = maxAbs;
+    const row = new Float64Array(2 * d);
+    for (let j = 0; j < d; j++) row[j] = srcRow[j] / maxAbs;
+    row[d + i] = 1 / maxAbs;
     aug[i] = row;
   }
 
@@ -120,7 +235,7 @@ function invertSquareMatrix(mat: readonly (readonly number[])[]): number[][] | n
         pivotRow = r;
       }
     }
-    if (!Number.isFinite(pivotAbs) || pivotAbs <= 1e-15) return null;
+    if (!Number.isFinite(pivotAbs) || pivotAbs <= 1e-12) return null;
     if (pivotRow !== col) {
       const tmp = aug[col];
       aug[col] = aug[pivotRow];
@@ -428,6 +543,7 @@ function evaluateSingleGate(
     explicitTransform?: TransformSpec,
     compRef?: string,
   ) => Float32Array | Float64Array,
+  strictEllipsoidCovariance = false,
 ): { mask: Uint8Array; count: number } {
   const out = new Uint8Array(n);
   let count = 0;
@@ -500,52 +616,89 @@ function evaluateSingleGate(
     const nd = ext.ndEllipsoid;
     const d = nd.channels.length;
     if (
-      d >= 1 &&
-      nd.mean.length === d &&
-      nd.covariance.length === d &&
-      Number.isFinite(nd.distanceSquare) &&
-      nd.distanceSquare > 0 &&
-      nd.mean.every((v) => Number.isFinite(v))
+      d < 1 ||
+      nd.mean.length !== d ||
+      nd.covariance.length !== d ||
+      !Number.isFinite(nd.distanceSquare) ||
+      !(nd.distanceSquare > 0) ||
+      !nd.mean.every((v) => Number.isFinite(v))
     ) {
-      const inv = invertSquareMatrix(nd.covariance);
-      if (inv) {
-        const cols = nd.channels.map((chName, idx) => {
-          const dimCompRef = nd.compensationRefs?.[idx] ?? ext.compensationRef;
-          const dimSpace: 'display' | 'raw' = nd.transforms
-            ? nd.transforms[idx]
-              ? 'display'
-              : 'raw'
-            : space;
-          return getColumn(chName, dimSpace, nd.transforms?.[idx], dimCompRef);
-        });
-        const dx = new Float64Array(d);
-        const distSq = nd.distanceSquare;
-        for (let i = 0; i < n; i++) {
-          if (parentMask && !parentMask[i]) continue;
-          let valid = true;
-          for (let k = 0; k < d; k++) {
-            const v = cols[k][i];
-            if (Number.isNaN(v)) {
-              valid = false;
-              break;
-            }
-            dx[k] = v - nd.mean[k];
+      throw new Error(
+        `Invalid EllipsoidGate "${gate.id}": expected finite mean/covariance matching ${d} dimensions and distanceSquare > 0`,
+      );
+    }
+    const chol = factorizeSpdCovariance(nd.covariance);
+    const cols = nd.channels.map((chName, idx) => {
+      const dimCompRef = nd.compensationRefs?.[idx] ?? ext.compensationRef;
+      const dimSpace: 'display' | 'raw' = nd.transforms
+        ? nd.transforms[idx]
+          ? 'display'
+          : 'raw'
+        : space;
+      return getColumn(chName, dimSpace, nd.transforms?.[idx], dimCompRef);
+    });
+    const distSq = nd.distanceSquare;
+    if (chol.factor) {
+      const { scale, L } = chol.factor;
+      const yVec = new Float64Array(d);
+      for (let i = 0; i < n; i++) {
+        if (parentMask && !parentMask[i]) continue;
+        let valid = true;
+        let quad = 0;
+        for (let r = 0; r < d; r++) {
+          const v = cols[r][i];
+          if (Number.isNaN(v)) {
+            valid = false;
+            break;
           }
-          if (!valid) continue;
-          let quad = 0;
-          for (let r = 0; r < d; r++) {
-            const dr = dx[r];
-            const invR = inv[r];
-            let acc = 0;
-            for (let c = 0; c < d; c++) {
-              acc += invR[c] * dx[c];
-            }
-            quad += dr * acc;
+          let acc = (v - nd.mean[r]) / scale[r];
+          const Lr = L[r];
+          for (let c = 0; c < r; c++) {
+            acc -= Lr[c] * yVec[c];
           }
-          if (Number.isFinite(quad) && quad <= distSq) {
-            out[i] = 1;
-            count++;
+          const yr = acc / Lr[r];
+          yVec[r] = yr;
+          quad += yr * yr;
+        }
+        if (valid && Number.isFinite(quad) && quad <= distSq) {
+          out[i] = 1;
+          count++;
+        }
+      }
+    } else {
+      if (strictEllipsoidCovariance) {
+        throw new Error(`Invalid EllipsoidGate "${gate.id}": ${chol.error}`);
+      }
+      const inv = invertSquareMatrixScaled(nd.covariance);
+      if (!inv) {
+        throw new Error(`Invalid EllipsoidGate "${gate.id}": ${chol.error}`);
+      }
+      const dx = new Float64Array(d);
+      for (let i = 0; i < n; i++) {
+        if (parentMask && !parentMask[i]) continue;
+        let valid = true;
+        for (let k = 0; k < d; k++) {
+          const v = cols[k][i];
+          if (Number.isNaN(v)) {
+            valid = false;
+            break;
           }
+          dx[k] = v - nd.mean[k];
+        }
+        if (!valid) continue;
+        let quad = 0;
+        for (let r = 0; r < d; r++) {
+          const dr = dx[r];
+          const invR = inv[r];
+          let acc = 0;
+          for (let c = 0; c < d; c++) {
+            acc += invR[c] * dx[c];
+          }
+          quad += dr * acc;
+        }
+        if (Number.isFinite(quad) && quad <= distSq) {
+          out[i] = 1;
+          count++;
         }
       }
     }
@@ -765,6 +918,10 @@ interface ParsedFratioSpec {
   boundMax?: number;
 }
 
+function decodeFratioChannelToken(token: string): string {
+  return token.replace(/%2C/gi, ',').replace(/%25/g, '%');
+}
+
 /** Parse a virtual ISAC Gating-ML 2.0 §8.1 ratio channel string `fratio(num,den,A,B,C[,boundMin,boundMax])`. */
 function parseFratioChannelSpec(channelName: string): ParsedFratioSpec | null {
   const trimmed = channelName.trim();
@@ -772,8 +929,8 @@ function parseFratioChannelSpec(channelName: string): ParsedFratioSpec | null {
   const inner = trimmed.slice(7, -1);
   const parts = inner.split(',');
   if (parts.length !== 5 && parts.length !== 7) return null;
-  const numerator = parts[0].trim();
-  const denominator = parts[1].trim();
+  const numerator = decodeFratioChannelToken(parts[0].trim());
+  const denominator = decodeFratioChannelToken(parts[1].trim());
   const A = Number.parseFloat(parts[2]);
   const B = Number.parseFloat(parts[3]);
   const C = Number.parseFloat(parts[4]);
@@ -797,6 +954,18 @@ function parseFratioChannelSpec(channelName: string): ParsedFratioSpec | null {
   return { numerator, denominator, A, B, C, boundMin, boundMax };
 }
 
+function isIdentityLinearTransform(spec: TransformSpec | undefined): boolean {
+  return (
+    spec !== undefined &&
+    spec.type === 'linear' &&
+    (spec.min ?? 0) === 0 &&
+    (spec.max ?? 1) === 1 &&
+    spec.gain === undefined &&
+    spec.boundMin === undefined &&
+    spec.boundMax === undefined
+  );
+}
+
 function createColumnAccessor(
   dataset: FcsDataset,
   options: EvaluateGateDagOptions = {},
@@ -816,11 +985,16 @@ function createColumnAccessor(
       fluorToDet?: Record<string, string>;
     }
   >();
+  const unmixEntries = new Map<string, SpectralUnmixingModel>();
+
   if (options.compensationMatrices) {
     if (Array.isArray(options.compensationMatrices)) {
       for (const entry of options.compensationMatrices) {
         if (!entry || typeof entry !== 'object') continue;
         if ('id' in entry && typeof entry.id === 'string' && entry.id.length > 0) {
+          if ('spectralModel' in entry && entry.spectralModel) {
+            unmixEntries.set(entry.id, entry.spectralModel);
+          }
           if ('spillover' in entry && entry.spillover && !Array.isArray(entry.spillover)) {
             compEntries.set(entry.id, {
               matrix: entry.spillover,
@@ -834,13 +1008,35 @@ function createColumnAccessor(
     } else {
       for (const [id, val] of Object.entries(options.compensationMatrices)) {
         if (!val) continue;
+        if ('spectralModel' in val && (val as { spectralModel?: SpectralUnmixingModel }).spectralModel) {
+          unmixEntries.set(id, (val as { spectralModel: SpectralUnmixingModel }).spectralModel);
+        }
         if ('spillover' in val && val.spillover && !Array.isArray(val.spillover)) {
           compEntries.set(id, {
             matrix: val.spillover,
             fluorToDet: 'fluorochromeToDetector' in val ? val.fluorochromeToDetector : undefined,
           });
-        } else {
+        } else if ('spillover' in val || 'matrix' in val) {
           compEntries.set(id, { matrix: val as CompensationMatrix | SpilloverMatrixData });
+        }
+      }
+    }
+  }
+
+  if (options.unmixingModels) {
+    if (Array.isArray(options.unmixingModels)) {
+      for (const model of options.unmixingModels) {
+        if (model && typeof model === 'object' && typeof model.id === 'string' && model.id.length > 0) {
+          unmixEntries.set(model.id, model);
+        }
+      }
+    } else {
+      for (const [id, model] of Object.entries(options.unmixingModels)) {
+        if (model && typeof model === 'object') {
+          unmixEntries.set(id, model);
+          if (model.id && !unmixEntries.has(model.id)) {
+            unmixEntries.set(model.id, model);
+          }
         }
       }
     }
@@ -877,6 +1073,18 @@ function createColumnAccessor(
         compDsCache.set(trimmed, cached);
       }
       return { ds: cached, dsKey: `comp:${trimmed}`, fluorToDet: entry.fluorToDet };
+    }
+    const unmixModel =
+      unmixEntries.get(trimmed) ??
+      (baseUncompDs.spectralModel?.id === trimmed ? baseUncompDs.spectralModel : undefined);
+    if (unmixModel) {
+      const cacheId = `unmix:${trimmed}`;
+      let cached = compDsCache.get(cacheId);
+      if (!cached) {
+        cached = unmixSpectral(baseUncompDs, unmixModel, unmixModel.method ?? 'ols').dataset;
+        compDsCache.set(cacheId, cached);
+      }
+      return { ds: cached, dsKey: cacheId };
     }
     // Preserve backward compatibility when caller pre-compensated `dataset` without passing `compensationMatrices`
     return { ds: dataset, dsKey: '__default__' };
@@ -980,7 +1188,8 @@ function createColumnAccessor(
       getOwn(transforms, ch.name) ??
       getOwn(transforms, channelName) ??
       defaultTransformForChannel(ch, targetDs.modality);
-    // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds
+    // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds.
+    // Never trigger on injected IDENTITY_LINEAR ({ type: 'linear', min: 0, max: 1 }) for an untransformed Time axis.
     let sourceCol: ArrayLike<number> = rawCol;
     let timeScaled = false;
     if (
@@ -990,6 +1199,7 @@ function createColumnAccessor(
       targetDs.timestep > 0 &&
       targetDs.timestep !== 1 &&
       explicitTransform?.type === 'linear' &&
+      !isIdentityLinearTransform(explicitTransform) &&
       typeof explicitTransform.max === 'number' &&
       explicitTransform.max > 0
     ) {
@@ -1056,7 +1266,14 @@ export function evaluateGateDag(
       }
       parentMask = resolved;
     }
-    const { mask, count } = evaluateSingleGate(n, gate, parentMask, masks, getColumn);
+    const { mask, count } = evaluateSingleGate(
+      n,
+      gate,
+      parentMask,
+      masks,
+      getColumn,
+      options.strictEllipsoidCovariance === true,
+    );
     masks.set(gate.id, mask);
     counts.set(gate.id, count);
   }

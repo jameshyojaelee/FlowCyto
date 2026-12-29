@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   HyperlogScale,
+  LogicleScale,
   TransformSpecSchema,
   applyCompensation,
   buildCompensationMatrix,
@@ -10,6 +11,8 @@ import {
   getHyperlogScale,
   inverseTransformColumn,
   inverseTransformValue,
+  normalizeHyperlogParams,
+  normalizeLogicleParams,
   parseGatingMl,
   transformColumn,
   transformColumnF64,
@@ -406,8 +409,9 @@ describe('ISAC Gating-ML 2.0 Conformance (PR-2)', () => {
       expect(xml).toContain('<transforms:spectrumMatrix transforms:id="MySpill">');
       expect(xml).toContain('<transforms:fluorochromes>');
       expect(xml).toContain('<transforms:detectors>');
-      // boundMin/boundMax serialized inside XSD-valid custom_info, not invalid attributes on <transforms:transformation>
-      expect(xml).not.toMatch(/<transforms:transformation[^>]*boundMin/);
+      // Standard ISAC Gating-ML 2.0 transforms:boundMin/boundMax attributes on <transforms:transformation>
+      expect(xml).toMatch(/<transforms:transformation[^>]*transforms:boundMin="0\.05"[^>]*transforms:boundMax="0\.95"/);
+      expect(xml).not.toContain('<flowcyto:boundMin>');
 
       const reparsed = parseGatingMl(xml);
       expect(reparsed.spilloverMatrices).toHaveLength(1);
@@ -458,6 +462,411 @@ describe('ISAC Gating-ML 2.0 Conformance (PR-2)', () => {
       expect(parsed.warnings?.length).toBe(2);
       expect(parsed.warnings?.join(' ')).toContain('MissingParent');
       expect(parsed.warnings?.join(' ')).toContain('MissingRef');
+    });
+  });
+
+  describe('7. R02 adversarial hardening regressions (flog, non-square spectrumMatrix, XSD, SPD, bounds, Time, Halley)', () => {
+    it('P0-1: enforces exact ISAC §6.2 Table 6 flog semantics on negative, zero, and sub-floor inputs while preserving explicit floor', () => {
+      const maxD = Math.log10(262144);
+      const spec: TransformSpec = { type: 'log10', minDecade: maxD - 4.5, maxDecade: maxD };
+      expect(Number.isNaN(forwardTransformValue(-1, spec))).toBe(true);
+      expect(forwardTransformValue(0, spec)).toBe(-Infinity);
+      expect(forwardTransformValue(0.5, spec)).toBeCloseTo(-0.271016, 5);
+      expect(forwardTransformValue(1, spec)).toBeCloseTo(-0.20412, 5);
+
+      const ds = makeDataset(['FL1-A'], [[-1000, -50, -1, 0, 0.1, 0.5, 1, 5, 10, 100, 1000, 10000]]);
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML
+  xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformation transforms:id="log1">
+    <transforms:flog transforms:T="262144" transforms:M="4.5"/>
+  </transforms:transformation>
+  <gating:RectangleGate gating:id="R_zero_to_half">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="log1" gating:min="0" gating:max="0.5">
+      <data-type:fcs-dimension data-type:name="FL1-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+  <gating:RectangleGate gating:id="R_sub_zero">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="log1" gating:min="-0.5" gating:max="-0.1">
+      <data-type:fcs-dimension data-type:name="FL1-A"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`;
+      const parsed = parseGatingMl(xml);
+      const ev = evaluateGateDag(ds, parsed.gates, { transforms: parsed.transforms });
+      expect(ev.counts.get('R_zero_to_half')).toBe(3);
+      expect(Array.from(ev.masks.get('R_zero_to_half')!)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0]);
+      expect(ev.counts.get('R_sub_zero')).toBe(3);
+      expect(Array.from(ev.masks.get('R_sub_zero')!)).toEqual([0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0]);
+
+      // Explicit display floor continues to clamp when requested
+      const floored: TransformSpec = { type: 'log10', minDecade: 1, maxDecade: 5, floor: 10 };
+      expect(forwardTransformValue(-50, floored)).toBeCloseTo(0, 6);
+    });
+
+    it('P0-2: evaluates and round-trips ISAC §7.6.2 non-square <spectrumMatrix> via unmixingModels (forward & matrix-inverted-already)', () => {
+      // M (2x3): FITC=[0.78,0.13,0.22], PE=[0.05,0.57,0.89]
+      // Event 0: pure FITC=1000 -> [780, 130, 220]; Event 1: pure PE=1000 -> [50, 570, 890]; Event 2: mix 1000+1000 -> [830, 700, 1110]
+      const ds = makeDataset(
+        ['FL1-A', 'FL2-A', 'FL3-A'],
+        [
+          [780, 50, 830],
+          [130, 570, 700],
+          [220, 890, 1110],
+        ],
+      );
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML
+  xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating"
+  xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes"
+  xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:spectrumMatrix transforms:id="M2">
+    <transforms:fluorochromes>
+      <data-type:fcs-dimension data-type:name="FITC"/>
+      <data-type:fcs-dimension data-type:name="PE"/>
+    </transforms:fluorochromes>
+    <transforms:detectors>
+      <data-type:fcs-dimension data-type:name="FL1-A"/>
+      <data-type:fcs-dimension data-type:name="FL2-A"/>
+      <data-type:fcs-dimension data-type:name="FL3-A"/>
+    </transforms:detectors>
+    <transforms:spectrum><transforms:coefficient transforms:value="0.78"/><transforms:coefficient transforms:value="0.13"/><transforms:coefficient transforms:value="0.22"/></transforms:spectrum>
+    <transforms:spectrum><transforms:coefficient transforms:value="0.05"/><transforms:coefficient transforms:value="0.57"/><transforms:coefficient transforms:value="0.89"/></transforms:spectrum>
+  </transforms:spectrumMatrix>
+  <gating:RectangleGate gating:id="UnmixGate">
+    <gating:dimension gating:compensation-ref="M2" gating:min="500" gating:max="1500">
+      <data-type:fcs-dimension data-type:name="FITC"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`;
+      const parsed = parseGatingMl(xml);
+      expect(parsed.unmixingModels).toHaveLength(1);
+      const ev = evaluateGateDag(ds, parsed.gates, {
+        transforms: parsed.transforms,
+        compensationMatrices: parsed.spilloverMatrices,
+        unmixingModels: parsed.unmixingModels,
+      });
+      expect(Array.from(ev.masks.get('UnmixGate')!)).toEqual([1, 0, 1]);
+
+      const exported = writeGatingMl(parsed.gates, parsed.transforms, {
+        spilloverMatrices: parsed.spilloverMatrices,
+        unmixingModels: parsed.unmixingModels,
+      });
+      expect(exported).toContain('<transforms:spectrumMatrix transforms:id="M2">');
+      const reparsed = parseGatingMl(exported);
+      expect(reparsed.unmixingModels).toHaveLength(1);
+      const evRt = evaluateGateDag(ds, reparsed.gates, {
+        transforms: reparsed.transforms,
+        unmixingModels: reparsed.unmixingModels,
+      });
+      expect(Array.from(evRt.masks.get('UnmixGate')!)).toEqual([1, 0, 1]);
+    });
+
+    it('P0-3: sanitizes NCName xs:ID/xs:IDREF, lowers boolean arity, guards flin T<=0, deduplicates Quadrant _qg, and handles empty docs', () => {
+      // 1. Realistic non-NCName IDs
+      const xml1 = writeGatingMl(
+        [
+          {
+            id: '1',
+            name: 'CD4+ T cells',
+            parentId: null,
+            type: 'range',
+            xChannel: '530/30-A',
+            min: 0.3,
+            max: 0.9,
+            coordinateSpace: 'display',
+            xTransform: { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 },
+          },
+          {
+            id: 'CD4+ Gate',
+            name: 'CD4+ Gate',
+            parentId: '1',
+            type: 'range',
+            xChannel: '488nm-A',
+            min: 100,
+            max: 5000,
+            coordinateSpace: 'raw',
+          },
+        ],
+        {
+          '530/30-A': { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 },
+          '488nm-A': { type: 'linear', min: 0, max: 262144 },
+        },
+      );
+      expect(xml1).not.toMatch(/id="1"/);
+      expect(xml1).not.toMatch(/id="530\/30-A"/);
+      expect(xml1).not.toMatch(/id="CD4\+ Gate"/);
+      const p1 = parseGatingMl(xml1);
+      expect(p1.gates).toHaveLength(2);
+      expect(p1.gates[1].parentId).toBe(p1.gates[0].id);
+
+      // 2. Boolean arity lowering (NOT(R1, R2) -> OR + single-ref NOT; AND(R1) -> 2 refs)
+      const xmlBool = writeGatingMl([
+        { id: 'R1', name: 'R1', parentId: null, type: 'range', xChannel: 'A', min: 50, max: 100, coordinateSpace: 'raw' },
+        { id: 'R2', name: 'R2', parentId: null, type: 'range', xChannel: 'B', min: 50, max: 100, coordinateSpace: 'raw' },
+        { id: 'NotTwo', name: 'NotTwo', parentId: null, type: 'boolean', op: 'NOT', refs: ['R1', 'R2'] },
+        { id: 'AndOne', name: 'AndOne', parentId: null, type: 'boolean', op: 'AND', refs: ['R1'] },
+      ]);
+      const ds = makeDataset(['A', 'B'], [[10, 80, 10, 80], [10, 10, 80, 80]]);
+      const pBool = parseGatingMl(xmlBool);
+      const evBool = evaluateGateDag(ds, pBool.gates);
+      expect(Array.from(evBool.masks.get('NotTwo')!)).toEqual([1, 0, 0, 0]);
+      expect(Array.from(evBool.masks.get('AndOne')!)).toEqual([0, 1, 0, 1]);
+
+      // 3. flin max <= 0 emits valid positive transforms:T while preserving exact min/max roundtrip
+      const xmlNegLin = writeGatingMl(
+        [{ id: 'Rn', name: 'Rn', parentId: null, type: 'range', xChannel: 'A', min: -500, max: -10, coordinateSpace: 'raw' }],
+        { negLin: { type: 'linear', min: -500, max: -10 } },
+      );
+      expect(xmlNegLin).not.toMatch(/transforms:T="-/);
+      const pNegLin = parseGatingMl(xmlNegLin);
+      expect(pNegLin.transforms.negLin).toMatchObject({ type: 'linear', min: -500, max: -10 });
+
+      // 4. QuadrantGate Q1 + gate Q1_qg collision avoided
+      const xmlQuadCol = writeGatingMl([
+        { id: 'Q1', name: 'Q1', parentId: null, type: 'quadrant', xChannel: 'A', yChannel: 'B', cx: 50, cy: 50, region: 'Q2', coordinateSpace: 'raw' },
+        { id: 'Q1_qg', name: 'Collision', parentId: null, type: 'range', xChannel: 'A', min: 10, max: 90, coordinateSpace: 'raw' },
+      ]);
+      expect(xmlQuadCol).toContain('gating:id="Q1_qg_2"');
+      expect(parseGatingMl(xmlQuadCol).gates.map((g) => g.id)).toEqual(['Q1', 'Q1_qg']);
+
+      // 5. Empty document emits XSD-valid custom_info child
+      const xmlEmpty = writeGatingMl([]);
+      expect(xmlEmpty).toContain('<data-type:custom_info>');
+      expect(parseGatingMl(xmlEmpty).gates).toEqual([]);
+    });
+
+    it('P0-4: validates ellipsoid covariance symmetry & SPD while supporting tight 1e-16 * I ellipsoids', () => {
+      const ds3 = makeDataset(
+        ['X', 'Y', 'Z'],
+        [
+          [0, 1000, -1000, 0, 1e-9, 5],
+          [0, 1000, -1000, 0, 1e-9, 0],
+          [0, 1000, -1000, 10000, 1e-9, 0],
+        ],
+      );
+      const makeEll = (id: string, cov: number[][]) => {
+        const chs = ['X', 'Y', 'Z'].slice(0, cov.length);
+        return `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <gating:EllipsoidGate gating:id="${id}">
+    ${chs.map((c) => `<gating:dimension gating:compensation-ref="uncompensated"><data-type:fcs-dimension data-type:name="${c}"/></gating:dimension>`).join('')}
+    <gating:mean>${chs.map(() => `<gating:coordinate data-type:value="0"/>`).join('')}</gating:mean>
+    <gating:covarianceMatrix>${cov.map((r) => `<gating:row>${r.map((v) => `<gating:entry data-type:value="${v}"/>`).join('')}</gating:row>`).join('')}</gating:covarianceMatrix>
+    <gating:distanceSquare data-type:value="1"/>
+  </gating:EllipsoidGate>
+</gating:Gating-ML>`;
+      };
+
+      expect(() => parseGatingMl(makeEll('neg', [[-1, 0, 0], [0, -1, 0], [0, 0, -1]]))).toThrow(/Invalid EllipsoidGate/i);
+      expect(() => parseGatingMl(makeEll('ind', [[1, 0, 0], [0, 1, 0], [0, 0, -1]]))).toThrow(/Invalid EllipsoidGate/i);
+      expect(() => parseGatingMl(makeEll('sing', [[1, 1, 0], [1, 1, 0], [0, 0, 1]]))).toThrow(/Invalid EllipsoidGate/i);
+      expect(() => parseGatingMl(makeEll('a2', [[1, 0.9], [-0.9, 1]]))).toThrow(/asymmetric/i);
+      expect(() =>
+        parseGatingMl(makeEll('a3', [[1, 0.9, 0], [0, 1, 0], [0, 0, 1]]), { strictEllipsoidCovariance: true }),
+      ).toThrow(/asymmetric/i);
+
+      // Valid tight PD 1e-16 * I (radius 1e-8) accepts (0,0,0) and (1e-9,1e-9,1e-9)
+      const pTiny = parseGatingMl(makeEll('tiny', [[1e-16, 0, 0], [0, 1e-16, 0], [0, 0, 1e-16]]));
+      const evTiny = evaluateGateDag(ds3, pTiny.gates);
+      expect(evTiny.counts.get('tiny')).toBe(2);
+      expect(Array.from(evTiny.masks.get('tiny')!)).toEqual([1, 0, 0, 0, 1, 0]);
+    });
+
+    it('P0-5 & P0-6: enforces boundMin/boundMax in transforms.ts and does not corrupt untransformed Time in mixed 2D gates', () => {
+      const hlBounded: TransformSpec = {
+        type: 'hyperlog',
+        T: 262144,
+        W: 0.5,
+        M: 4.5,
+        A: 0,
+        boundMin: 0.2,
+        boundMax: 0.8,
+      };
+      expect(forwardTransformValue(-50000, hlBounded)).toBe(0.2);
+      expect(forwardTransformValue(262144, hlBounded)).toBe(0.8);
+      expect(transformColumn(new Float32Array([-50000, 262144]), hlBounded)[0]).toBeCloseTo(0.2, 6);
+      expect(transformColumn(new Float32Array([-50000, 262144]), hlBounded)[1]).toBeCloseTo(0.8, 6);
+      expect(transformColumnF64(new Float32Array([-50000, 262144]), hlBounded)[0]).toBe(0.2);
+      expect(transformColumnF64(new Float32Array([-50000, 262144]), hlBounded)[1]).toBe(0.8);
+
+      // Untransformed Time paired with Logicle FL1-A must not be rescaled by $TIMESTEP
+      const dsTime: FcsDataset = {
+        ...makeDataset(['Time', 'FL1-A'], [[10, 50, 100, 150], [1000, 1000, 1000, 1000]]),
+        timestep: 0.01,
+      };
+      const xmlTime = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformation transforms:id="lg1"><transforms:logicle transforms:T="262144" transforms:W="0.5" transforms:M="4.5" transforms:A="0"/></transforms:transformation>
+  <gating:RectangleGate gating:id="TimeRaw_FL1Logicle">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:min="40" gating:max="120"><data-type:fcs-dimension data-type:name="Time"/></gating:dimension>
+    <gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="lg1" gating:min="0.1" gating:max="0.9"><data-type:fcs-dimension data-type:name="FL1-A"/></gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`;
+      const pTime = parseGatingMl(xmlTime);
+      const evTime = evaluateGateDag(dsTime, pTime.gates, { transforms: pTime.transforms });
+      expect(Array.from(evTime.masks.get('TimeRaw_FL1Logicle')!)).toEqual([0, 1, 1, 0]);
+    });
+
+    it('P0-7 & P1-6: preserves strict Halley monotonicity across 1e66..1e308 & M=100, allows 2*W===M, and validates normalizeHyperlogParams strictly', () => {
+      const hStd = new HyperlogScale({ T: 262144, W: 0.5, M: 4.5, A: 0 });
+      const lStd = new LogicleScale({ T: 262144, W: 0.5, M: 4.5, A: 0 });
+      const xs = [-1e308, -1e270, -1e110, -1e100, -1e90, -7.5e66, 0, 7.5e66, 1e90, 1e100, 1e110, 1e270, 1e308];
+      for (let i = 1; i < xs.length; i++) {
+        expect(hStd.scale(xs[i])).toBeGreaterThan(hStd.scale(xs[i - 1]));
+        expect(lStd.scale(xs[i])).toBeGreaterThan(lStd.scale(xs[i - 1]));
+      }
+      const hM100 = new HyperlogScale({ T: 262144, W: 1, M: 100, A: 0 });
+      expect(hM100.scale(262144)).toBeCloseTo(1.0, 12);
+      expect(hM100.scale(262144)).toBeGreaterThan(hM100.scale(100));
+
+      const lWmax = new LogicleScale({ T: 262144, W: 2.25, M: 4.5, A: 0 });
+      expect(lWmax.scale(0)).toBeCloseTo(0.5, 12);
+      expect(lWmax.scale(262144)).toBeCloseTo(1.0, 12);
+      expect(normalizeLogicleParams(262144, 2.25, 4.5, 0).W).toBe(2.25);
+
+      expect(normalizeHyperlogParams(262144, 1e-8, 4.5, 0).W).toBe(1e-8);
+      expect(() => normalizeHyperlogParams(262144, 0, 4.5, 0)).toThrow();
+      expect(() => normalizeHyperlogParams(262144, -1, 4.5, 0)).toThrow();
+      expect(() => normalizeHyperlogParams(262144, 0.5, 4.5, -2)).toThrow();
+    });
+
+    it('P1-1..P1-8: supports xs:boolean "1", BooleanGate complement/refComplements/eventsInside="0", strict missing refs & cycles, comma fratio, permuted spectrumMatrix, and lossless roundtrips', () => {
+      const ds = makeDataset(['A', 'B', 'FL1,A', 'FL2,A'], [
+        [10, 80, 80, 10],
+        [10, 10, 80, 80],
+        [100, 100, 100, 100],
+        [10, 20, 50, 100],
+      ]);
+
+      // P1-1 & P1-2: use-as-complement="1" and eventsInside="0" on BooleanGate
+      const xmlBool = `<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+  <gating:RectangleGate gating:id="gA"><gating:dimension gating:compensation-ref="uncompensated" gating:min="50"><data-type:fcs-dimension data-type:name="A"/></gating:dimension></gating:RectangleGate>
+  <gating:RectangleGate gating:id="gB"><gating:dimension gating:compensation-ref="uncompensated" gating:min="50"><data-type:fcs-dimension data-type:name="B"/></gating:dimension></gating:RectangleGate>
+  <gating:BooleanGate gating:id="AndComp1">
+    <gating:and>
+      <gating:gateReference gating:ref="gA"/>
+      <gating:gateReference gating:ref="gB" gating:use-as-complement="1"/>
+    </gating:and>
+  </gating:BooleanGate>
+  <gating:BooleanGate gating:id="BoolInv" eventsInside="0">
+    <gating:and>
+      <gating:gateReference gating:ref="gA"/>
+      <gating:gateReference gating:ref="gB"/>
+    </gating:and>
+  </gating:BooleanGate>
+</gating:Gating-ML>`;
+      const pBool = parseGatingMl(xmlBool);
+      const evBool = evaluateGateDag(ds, pBool.gates);
+      expect(Array.from(evBool.masks.get('AndComp1')!)).toEqual([0, 1, 0, 0]);
+      expect(Array.from(evBool.masks.get('BoolInv')!)).toEqual([1, 1, 0, 1]);
+
+      // Export BooleanGate complement & refComplements
+      const bNodes: GateNode[] = [
+        { id: 'gA', name: 'gA', parentId: null, type: 'range', xChannel: 'A', min: 50, max: 1000, coordinateSpace: 'raw' },
+        { id: 'gB', name: 'gB', parentId: null, type: 'range', xChannel: 'B', min: 50, max: 1000, coordinateSpace: 'raw' },
+        { id: 'bComp', name: 'bComp', parentId: null, type: 'boolean', op: 'AND', refs: ['gA', 'gB'], complement: true },
+        { id: 'bRefComp', name: 'bRefComp', parentId: null, type: 'boolean', op: 'AND', refs: ['gA', 'gB'], refComplements: [false, true] },
+      ];
+      const rtBool = parseGatingMl(writeGatingMl(bNodes));
+      const evRtBool = evaluateGateDag(ds, rtBool.gates);
+      expect(Array.from(evRtBool.masks.get('bComp')!)).toEqual([1, 1, 0, 1]);
+      expect(Array.from(evRtBool.masks.get('bRefComp')!)).toEqual([0, 1, 0, 0]);
+
+      // P1-4: strict: true rejects missing transformation-ref, compensation-ref, and cyclic DAGs
+      expect(() =>
+        parseGatingMl(`<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+          <gating:RectangleGate gating:id="G1"><gating:dimension gating:compensation-ref="uncompensated" gating:transformation-ref="NO_TX" gating:min="0"><data-type:fcs-dimension data-type:name="A"/></gating:dimension></gating:RectangleGate>
+        </gating:Gating-ML>`),
+      ).toThrow(/NO_TX/);
+      expect(() =>
+        parseGatingMl(`<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+          <gating:RectangleGate gating:id="G1"><gating:dimension gating:compensation-ref="NO_MAT" gating:min="0"><data-type:fcs-dimension data-type:name="A"/></gating:dimension></gating:RectangleGate>
+        </gating:Gating-ML>`),
+      ).toThrow(/NO_MAT/);
+      expect(() =>
+        parseGatingMl(`<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes">
+          <gating:BooleanGate gating:id="C1"><gating:not><gating:gateReference gating:ref="C2"/></gating:not></gating:BooleanGate>
+          <gating:BooleanGate gating:id="C2"><gating:not><gating:gateReference gating:ref="C1"/></gating:not></gating:BooleanGate>
+        </gating:Gating-ML>`),
+      ).toThrow(/Cycle/i);
+
+      // P1-5: fratio on comma-containing channel names
+      const pComma = parseGatingMl(`<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:transformation transforms:id="Rc">
+    <transforms:fratio transforms:A="1" transforms:B="0" transforms:C="0">
+      <data-type:fcs-dimension data-type:name="FL1,A"/>
+      <data-type:fcs-dimension data-type:name="FL2,A"/>
+    </transforms:fratio>
+  </transforms:transformation>
+  <gating:RectangleGate gating:id="G_comma">
+    <gating:dimension gating:compensation-ref="uncompensated" gating:min="3" gating:max="12">
+      <data-type:new-dimension data-type:transformation-ref="Rc"/>
+    </gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`);
+      const evComma = evaluateGateDag(ds, pComma.gates);
+      expect(Array.from(evComma.masks.get('G_comma')!)).toEqual([1, 1, 0, 0]);
+
+      // P1-7: permuted zero-diagonal <spectrumMatrix> works & singular inverted throws
+      const dsPerm = makeDataset(['FL1-A', 'FL2-A'], [[100], [60]]);
+      const pPerm = parseGatingMl(`<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:spectrumMatrix transforms:id="PermM">
+    <transforms:fluorochromes><data-type:fcs-dimension data-type:name="PE"/><data-type:fcs-dimension data-type:name="FITC"/></transforms:fluorochromes>
+    <transforms:detectors><data-type:fcs-dimension data-type:name="FL1-A"/><data-type:fcs-dimension data-type:name="FL2-A"/></transforms:detectors>
+    <transforms:spectrum><transforms:coefficient transforms:value="0"/><transforms:coefficient transforms:value="1"/></transforms:spectrum>
+    <transforms:spectrum><transforms:coefficient transforms:value="1"/><transforms:coefficient transforms:value="0"/></transforms:spectrum>
+  </transforms:spectrumMatrix>
+  <gating:RectangleGate gating:id="G_perm">
+    <gating:dimension gating:compensation-ref="PermM" gating:min="50" gating:max="70"><data-type:fcs-dimension data-type:name="PE"/></gating:dimension>
+  </gating:RectangleGate>
+</gating:Gating-ML>`);
+      const evPerm = evaluateGateDag(dsPerm, pPerm.gates, { compensationMatrices: pPerm.spilloverMatrices });
+      expect(Array.from(evPerm.masks.get('G_perm')!)).toEqual([1]);
+
+      expect(() =>
+        parseGatingMl(`<?xml version="1.0" encoding="UTF-8"?>
+<gating:Gating-ML xmlns:gating="http://www.isac-net.org/std/Gating-ML/v2.0/gating" xmlns:data-type="http://www.isac-net.org/std/Gating-ML/v2.0/datatypes" xmlns:transforms="http://www.isac-net.org/std/Gating-ML/v2.0/transformations">
+  <transforms:spectrumMatrix transforms:id="SingInv" transforms:matrix-inverted-already="1">
+    <transforms:fluorochromes><data-type:fcs-dimension data-type:name="FITC"/><data-type:fcs-dimension data-type:name="PE"/></transforms:fluorochromes>
+    <transforms:detectors><data-type:fcs-dimension data-type:name="FL1-A"/><data-type:fcs-dimension data-type:name="FL2-A"/></transforms:detectors>
+    <transforms:spectrum><transforms:coefficient transforms:value="1"/><transforms:coefficient transforms:value="1"/></transforms:spectrum>
+    <transforms:spectrum><transforms:coefficient transforms:value="1"/><transforms:coefficient transforms:value="1"/></transforms:spectrum>
+  </transforms:spectrumMatrix>
+</gating:Gating-ML>`),
+      ).toThrow(/singular|non-invertible/i);
+
+      // P1-3 & P1-8: IDENTITY_LINEAR RangeGate & unnormalized arcsinh / positive-min arcsinh / linear.gain roundtrip
+      const dsId = makeDataset(['FL1-A'], [[100, 200, 300, 400]]);
+      const idLinGate: GateNode = {
+        id: 'R_idlin',
+        name: 'R_idlin',
+        parentId: null,
+        type: 'range',
+        xChannel: 'FL1-A',
+        min: 150,
+        max: 350,
+        coordinateSpace: 'display',
+        xTransform: { type: 'linear', min: 0, max: 1 },
+      };
+      const pIdRt = parseGatingMl(writeGatingMl([idLinGate]));
+      expect(Array.from(evaluateGateDag(dsId, pIdRt.gates).masks.get('R_idlin')!)).toEqual([0, 1, 1, 0]);
+
+      const rtTxs = parseGatingMl(
+        writeGatingMl([], {
+          u: { type: 'arcsinh', cofactor: 5 },
+          p: { type: 'arcsinh', cofactor: 5, min: 100, max: 10000 },
+          g: { type: 'linear', min: 0, max: 1000, gain: 2 },
+        }),
+      ).transforms;
+      expect(forwardTransformValue(100, rtTxs.u)).toBeCloseTo(Math.asinh(100 / 5), 10);
+      expect(forwardTransformValue(100, rtTxs.p)).toBeCloseTo(0, 10);
+      expect(forwardTransformValue(250, rtTxs.g)).toBeCloseTo(0.5, 10);
     });
   });
 });

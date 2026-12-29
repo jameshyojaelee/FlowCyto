@@ -290,10 +290,11 @@ function compileTransform(spec: TransformSpec): ScalarTransform {
   }
   const forward = (v: number): number => forwardTransformValue(v, spec);
   const inverse = (v: number): number => inverseTransformValue(v, spec);
+  const rawFloor = spec.type === 'log10' && spec.floor !== undefined ? inverse(forward(-Number.MAX_VALUE)) : -Infinity;
   return {
     forward,
     inverse,
-    floorRaw: spec.type === 'log10' ? inverse(forward(-Number.MAX_VALUE)) : -Infinity,
+    floorRaw: Number.isFinite(rawFloor) ? rawFloor : -Infinity,
   };
 }
 

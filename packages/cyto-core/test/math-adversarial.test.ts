@@ -130,7 +130,8 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       expect(() => new LogicleScale({ W: -0.1 })).toThrow();
       expect(() => new LogicleScale({ W: Number.NaN })).toThrow();
       expect(() => new LogicleScale({ A: Number.NaN })).toThrow();
-      expect(() => new LogicleScale({ W: 2.25, M: 4.5, A: 0 })).toThrow(); // 2*W === M
+      expect(() => new LogicleScale({ W: 2.25, M: 4.5, A: 0 })).not.toThrow(); // 2*W === M is valid per ISAC §6.4.3
+      expect(() => new LogicleScale({ W: 2.26, M: 4.5, A: 0 })).toThrow(); // 2*W > M must throw
       expect(() => new LogicleScale({ W: 0.5, M: 400, A: 0 })).toThrow(/overflow/i);
     });
 
