@@ -1363,11 +1363,28 @@ export function defaultTransformForChannel(
         if (v > maxV) maxV = v;
       }
       if (Number.isFinite(minV) && Number.isFinite(maxV) && maxV > minV) {
+        // Use robust p999 upper bound so a single 1e6 ion-burst artifact does not crush arcsinh dynamic range
+        let robustMax = maxV;
+        if (values.length >= 200) {
+          const sampleN = Math.min(8192, values.length);
+          const sample: number[] = [];
+          for (let s = 0; s < sampleN; s++) {
+            const v = values[Math.floor((s * values.length) / sampleN)];
+            if (Number.isFinite(v)) sample.push(v);
+          }
+          if (sample.length >= 200) {
+            sample.sort((a, b) => a - b);
+            const p999 = sample[Math.min(sample.length - 1, Math.floor(0.999 * (sample.length - 1)))];
+            if (p999 > 0 && p999 * 1.15 < robustMax) {
+              robustMax = Math.max(200, p999 * 1.15);
+            }
+          }
+        }
         return {
           type: 'arcsinh',
           cofactor: 5,
           min: Math.min(-10, minV),
-          max: Math.max(200, maxV * 1.05),
+          max: Math.max(200, robustMax * 1.05),
         };
       }
     }

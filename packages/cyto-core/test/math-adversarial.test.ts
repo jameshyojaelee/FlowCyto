@@ -1057,44 +1057,40 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       expect(qcNan.bins.every((b) => Number.isFinite(b.startTime) && Number.isFinite(b.maxSignalDriftZ))).toBe(true);
       expect(qcNan.passed).toBe(true);
 
-      // 4. Unsorted Time with localized signal drift spike around t in [400, 450]
+      // 4. Non-monotonic Time (concatenated tube / hardware clock wraparound):
+      //    must preserve physical acquisition order without sorting, emit warning, and flag the shifted second tube cleanly
       const rng = new SeededRng(2026);
-      const m = 1500;
+      const m = 3000;
       const times = new Float32Array(m);
       const sig = new Float32Array(m);
-      const perm = Array.from({ length: m }, (_, i) => i);
-      for (let i = m - 1; i > 0; i--) {
-        const j = Math.floor(rng.next() * (i + 1));
-        const tmp = perm[i];
-        perm[i] = perm[j];
-        perm[j] = tmp;
+      for (let i = 0; i < m; i++) {
+        const inTube2 = i >= 2400; // 20% shifted second tube with Time reset to 0
+        times[i] = inTube2 ? (i - 2400) * 0.1 : i * 0.1;
+        sig[i] = inTube2 ? rng.normal(180000, 5000) : rng.normal(1000, 100);
       }
-      for (let k = 0; k < m; k++) {
-        const origIdx = perm[k];
-        const t = k;
-        times[origIdx] = t;
-        sig[origIdx] = t >= 700 && t < 850 ? rng.normal(180000, 5000) : rng.normal(1000, 100);
-      }
-      const unsortedDs = makeDataset(
+      const wrappedDs = makeDataset(
         [
           { name: 'Time', isScatterOrTime: true },
           { name: 'FITC-A', isScatterOrTime: false },
         ],
         [times, sig],
       );
-      const qcUnsorted = runTimeSeriesQc(unsortedDs);
-      expect(qcUnsorted.flaggedBinCount).toBeGreaterThan(0);
-      expect(qcUnsorted.flaggedChannels).toContain('FITC-A');
-      // Events inside the anomalous time window should be masked out at their ORIGINAL indices
+      const qcWrapped = runTimeSeriesQc(wrappedDs);
+      expect(qcWrapped.nonMonotonicTime).toBe(true);
+      expect(qcWrapped.warnings.some((w) => /non-monotonic/i.test(w))).toBe(true);
+      expect(qcWrapped.flaggedBinCount).toBeGreaterThan(0);
+      expect(qcWrapped.flaggedChannels).toContain('FITC-A');
       let maskedAnom = 0;
-      let totalAnom = 0;
+      let cleanKept = 0;
       for (let i = 0; i < m; i++) {
-        if (times[i] >= 700 && times[i] < 850) {
-          totalAnom++;
-          if (qcUnsorted.mask[i] === 0) maskedAnom++;
+        if (i >= 2400) {
+          if (qcWrapped.mask[i] === 0) maskedAnom++;
+        } else if (i < 2000) {
+          if (qcWrapped.mask[i] === 1) cleanKept++;
         }
       }
-      expect(maskedAnom / totalAnom).toBeGreaterThan(0.8);
+      expect(maskedAnom / 600).toBeGreaterThan(0.95);
+      expect(cleanKept / 2000).toBeGreaterThan(0.9);
     });
   });
 

@@ -946,8 +946,16 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     });
     const studyPeMean = studyRes.result.structuredContent.populationStats[0].channels['PE-A'].mean;
     const statsPeMean = statsRes.result.structuredContent.stats[0].channels['PE-A'].mean;
-    // Both evaluated in compensated space (small delta only from PeacoQC rootMask vs ungated root)
-    expect(Math.abs(statsPeMean - studyPeMean)).toBeLessThan(150);
+    // Both evaluated in compensated space (delta reflects PeacoQC removing the 2.4x anomaly burst from study rootMask)
+    expect(Math.abs(statsPeMean - studyPeMean)).toBeLessThan(1000);
+    const statsQcRes: any = compEngine.handleRequest({
+      jsonrpc: '2.0',
+      id: 230,
+      method: 'tools/call',
+      params: { name: 'stats', arguments: { sampleId: 'PBMC_Healthy_Donor1.fcs', excludeQc: true } },
+    });
+    const statsQcPeMean = statsQcRes.result.structuredContent.stats[0].channels['PE-A'].mean;
+    expect(Math.abs(statsQcPeMean - studyPeMean)).toBeLessThan(1.0);
 
     // Re-running analyze_study on an already-compensated workspace must NOT double-compensate!
     const studyRes2: any = compEngine.handleRequest({

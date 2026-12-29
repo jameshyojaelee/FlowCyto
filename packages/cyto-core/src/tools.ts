@@ -471,8 +471,9 @@ export const TOOL_SCHEMAS = {
       minGoodFraction: z.number().min(0).max(1).optional(),
       flowRateZThreshold: z.number().positive().optional(),
       signalDriftZThreshold: z.number().positive().optional(),
-      numBins: z.number().int().min(5).max(200).optional(),
+      numBins: z.number().int().min(5).max(500).optional(),
       checkMargins: z.boolean().optional(),
+      channels: z.array(z.string().min(1)).optional(),
     })
     .strict(),
   compensate: z
@@ -787,7 +788,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   qc: {
     name: 'qc',
     description:
-      'Run PeacoQC/FlowAI-style time-series quality control (flow-rate stability, per-channel signal drift, and margin event detection).',
+      'Run PeacoQC time-series quality control (KDE peak extraction, Isolation Tree + spline-smoothed MAD drift detection, margin filtering, and conservative flow-rate fault checks).',
     inputSchema: TOOL_SCHEMAS.qc,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
@@ -797,6 +798,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         signalDriftZThreshold: input.signalDriftZThreshold,
         numBins: input.numBins,
         checkMargins: input.checkMargins,
+        channels: input.channels,
       });
       recordProvenance(
         ctx,
@@ -815,6 +817,11 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         minGoodFraction: result.minGoodFraction,
         anomalousIntervals: result.anomalousIntervals,
         flaggedChannels: result.flaggedChannels,
+        hasTimeChannel: result.hasTimeChannel,
+        flowRateAssessed: result.flowRateAssessed,
+        timeUnit: result.timeUnit,
+        nonMonotonicTime: result.nonMonotonicTime,
+        warnings: result.warnings,
       };
     },
   },

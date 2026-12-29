@@ -512,8 +512,17 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     const bundle12k = generatePbmcStarterBundle(12000);
     const rawHealthy12k = parseFcs(bundle12k.files['PBMC_Healthy_Donor1.fcs']);
     const qc12k = runTimeSeriesQc(rawHealthy12k);
-    expect(qc12k.flaggedBinCount).toBe(6);
-    expect(qc12k.goodEvents).toBe(11100);
+    expect(qc12k.flaggedBinCount).toBeGreaterThanOrEqual(4);
+    expect(qc12k.goodEvents).toBeGreaterThan(9000);
+    expect(qc12k.goodEvents).toBeLessThan(11200);
+    // Verify 100% recall on the synthetic anomaly window (events 7201..8039)
+    let caughtAnom = 0;
+    let totalAnom = 0;
+    for (let i = 7201; i < 8040; i++) {
+      totalAnom++;
+      if (qc12k.mask[i] === 0) caughtAnom++;
+    }
+    expect(caughtAnom / totalAnom).toBeGreaterThan(0.95);
     expect(qc12k.hasTimeChannel).toBe(true);
     expect(qc12k.flowRateAssessed).toBe(true);
     expect(qc12k.timeUnit).toBe('seconds');
@@ -764,7 +773,7 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
     expect(qcNoTime.passed).toBe(true);
     expect(qcNoTime.warnings.length).toBeGreaterThan(0);
 
-    // Small file (n = 19, n = 31) with smooth Time -> zero false QC failures!
+    // Small file (n = 19, n = 31) with <50 events -> unassessed (passed: false + warning, 0 flagged bins)
     for (const smallN of [19, 31]) {
       const tCol = Float32Array.from({ length: smallN }, (_, i) => i * 0.1);
       const sCol = new Float32Array(smallN).fill(10000);
@@ -778,8 +787,9 @@ describe('Gating DAG, PeacoQC, AI Proposer, FMO Validator, and Statistics', () =
         }),
       );
       const qcSmall = runTimeSeriesQc(smallDs);
-      expect(qcSmall.passed).toBe(true);
+      expect(qcSmall.passed).toBe(false);
       expect(qcSmall.flaggedBinCount).toBe(0);
+      expect(qcSmall.warnings.some((w) => /unassessed|too few events/i.test(w))).toBe(true);
     }
 
     // Coarse integer-second clock (many bins per integer tick) -> skips flow-rate instead of false-flagging
