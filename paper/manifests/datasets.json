@@ -116,7 +116,7 @@
       "partition": "dev",
       "source_url": "https://isac-net.org/wp-content/uploads/2026/03/GatingML_2.0_Specification.20130122.full_.zip",
       "accession": "ISAC:GatingML-2.0-20130122",
-      "license": "ISAC Open Standard",
+      "license": "ISAC Gating-ML 2.0 Standard (modification and all other rights reserved)",
       "status": "downloaded",
       "archives": [
         {
@@ -1177,7 +1177,7 @@
       "partition": "dev",
       "source_url": "https://bioconductor.org/packages/3.16/data/experiment/src/contrib/gatingMLData_2.38.0.tar.gz",
       "accession": "Bioconductor:gatingMLData@2.38.0 (BioC 3.16)",
-      "license": "Artistic-2.0",
+      "license": "GPL",
       "status": "downloaded",
       "archives": [
         {
@@ -6275,7 +6275,7 @@
       "partition": "dev",
       "source_url": "https://bioconductor.org/packages/release/data/experiment/src/contrib/flowWorkspaceData_3.26.0.tar.gz",
       "accession": "Bioconductor:flowWorkspaceData@3.26.0",
-      "license": "Artistic-2.0",
+      "license": "GPL-2",
       "status": "downloaded",
       "archives": [
         {
@@ -12223,6 +12223,7 @@
       "id": "bioc_pkg_gatingMLData",
       "package": "gatingMLData",
       "version": "2.38.0",
+      "license": "GPL",
       "track": "Track 2 \u2014 Official ISAC Gating-ML 2.0 (Installed R/Bioconductor Package)",
       "partition": "dev",
       "source_url": "https://bioconductor.org/packages/3.16/data/experiment/src/contrib/gatingMLData_2.38.0.tar.gz (Bioconductor 3.16 archive)",
@@ -15989,6 +15990,7 @@
       "id": "bioc_pkg_flowWorkspaceData",
       "package": "flowWorkspaceData",
       "version": "3.22.0",
+      "license": "GPL-2",
       "track": "Track 3 \u2014 Real FlowJo .wsp CytoTrol (Installed R/Bioconductor Package)",
       "partition": "dev",
       "source_url": "Bioconductor 3.22 (flowWorkspaceData)",
@@ -16200,6 +16202,7 @@
       "id": "bioc_pkg_flowPloidyData",
       "package": "flowPloidyData",
       "version": "1.36.0",
+      "license": "GPL-3",
       "track": "Track 1/4 \u2014 Beckman Coulter .LMD Ploidy Fixtures (Installed R/Bioconductor Package)",
       "partition": "dev",
       "source_url": "Bioconductor 3.22 (flowPloidyData)",
@@ -16302,6 +16305,7 @@
       "id": "bioc_pkg_flowFitExampleData",
       "package": "flowFitExampleData",
       "version": "1.26.0",
+      "license": "Artistic-2.0",
       "track": "Track 4 \u2014 Proliferation Dye Dilution Examples (Installed R/Bioconductor Package)",
       "partition": "dev",
       "source_url": "https://bioconductor.org/packages/3.12/data/experiment/src/contrib/flowFitExampleData_1.26.0.tar.gz (Bioconductor 3.12 archive)",

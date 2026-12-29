@@ -33,9 +33,10 @@ Reproduce these exact measurements locally with `node scripts/run-validation-ben
 | **FlowJo `.wsp` XML roundtrip** | **0-event max drift** (190 / 190 gates exact) | 10-sample PBMC cohort across all 6 gate primitives (`Polygon`, `Rectangle`, `Ellipse`, `Quadrant`, `Range`, `Boolean`) + spillover + transforms |
 | **Gating-ML 2.0 & `.flowcyto.json` roundtrip** | **0-event max drift** (190 / 190 gates exact) | Verified alongside 5× independent repeats + canonical SHA-256 `recipeSha256` |
 | **8×8 Automatic Spillover Recovery** | **Pearson `r = 0.9999995`, MAE `0.0032%`** | All 56 off-diagonal spillover pairs vs. ground truth from single-stain controls (max error `0.0178%`) |
-| **Full-Spectrum unmixing (`+ AF`)** | **−91% to −96% RMS residual** (11–26× lower) | 16-detector synthetic Cytek Aurora (50,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
+| **Full-Spectrum unmixing (`+ AF`) — Synthetic 16-detector** | **−91% to −96% RMS residual** (11–26× lower) | Synthetic 16-detector Cytek Aurora fixture (50,000 events) across OLS, WLS, and Lawson-Hanson NNLS |
 | **Parks/Moore Logicle precision** | **Max rel. error `1.51 × 10⁻¹⁴`** | 10,000 points spanning `-10³` to `+2.6×10⁵` (~7 orders below Float32 ADC floor) |
-| **Large-file scaling (up to 500k events/file)** | **0.12–0.26 s at 500,000 events (0-event drift)** | Linear `O(n)` scaling across Conventional 19-Gate DAG (`188 ms`), Spectral `+ AF` (`124 ms`), PeacoQC (`142 ms`), and CyTOF (`264 ms`); **2.95M total events validated** |
+| **Synthetic scaling (16-detector / 500k events)** | **0.12–0.26 s at 500,000 events (0-event drift)** | Synthetic fixtures (`~4.0M ev/s` on 16-detector Spectral `+ AF` in `124 ms`; 19-Gate DAG `188 ms`; PeacoQC `142 ms`; CyTOF `264 ms`); **2.95M total synthetic events** |
+| **Real 5L Aurora scaling (64 detectors × 42 endmembers)** | **OLS `+ AF`: `39,206 ev/s` (`75.6 s` for 2.97M events); WLS: `2,331 ev/s`; NNLS: `2,192 ev/s`** | Real 5-laser Cytek Aurora `Tube_005.fcs` (`2,965,560` events, 64×42 matrix, single-threaded JS; `~2.6 × 10⁻⁸` relative Frobenius parity vs 64-bit SciPy). Real 64×42 spectral matrices scale as `O(D·F²)` and are ~100× heavier per event than the 16-detector synthetic benchmark above. |
 
 ## Recommended 5-Check Protocol for Labs Moving from FlowJo
 

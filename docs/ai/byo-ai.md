@@ -65,7 +65,7 @@ flowcyto init-agent .
 flowcyto install-agent --target all --workspace-root ~/CytometryStudies
 ```
 
-Run the MCP server directly (26 tools with official MCP annotations, 7 live workspace resources, 5 prompts):
+Run the MCP server directly (29 tools with official MCP annotations, 7 live workspace resources, 5 prompts):
 
 ```bash
 # STDIO transport (default for Claude Desktop, Cursor, etc.)

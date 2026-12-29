@@ -10,9 +10,9 @@ FlowCyto implements three exact unmixing solvers so you can match standard instr
 
 | Solver | Full Name | How It Works | When to Use |
 | :--- | :--- | :--- | :--- |
-| **OLS** | Ordinary Least Squares | Minimizes squared error equally across all detectors. Allows small negative values around zero from normal photon noise. | **Default / fastest.** Standard baseline unmixing matching conventional display of negative populations. |
-| **WLS** | Weighted Least Squares | Weights each detector by its estimated variance (brighter detectors carry more Poisson photon shot noise than dim ones). | **Best resolution on high-complexity panels** with closely overlapping fluorophores; reduces spread compared to unweighted OLS. |
-| **NNLS** | Non-Negative Least Squares (Lawson-Hanson) | Solves least-squares under the physical constraint `x ≥ 0` (no negative fluorophore abundances). | **Physical abundance estimation & diagnostics.** Note that clamping negatives to `0` compresses negative distributions, so prefer OLS/WLS for standard negative-population MFI/display. |
+| **OLS** | Ordinary Least Squares | Minimizes squared error equally across all detectors. Allows small negative values around zero from normal photon noise. | **Default / fastest.** Standard baseline unmixing matching conventional display of negative populations (`~39,206 ev/s` on real 64-detector × 42-endmember 5L Aurora data; `75.6 s` for 2.97M events, vs `~4.0M ev/s` on 16-detector synthetic benchmarks). |
+| **WLS** | Weighted Least Squares | Weights each detector by its estimated variance (Poisson photon shot noise + electronic baseline floor). | **Diagnostic / variance-weighted comparison** on panels where detector noise scales strongly with intensity. Because WLS solves a per-event weighted least-squares system (`O(D·F²)` per event), single-threaded JS throughput on real 64×42 Aurora data is `~2,331 ev/s` (~17× slower than OLS); validate against OLS on your instrument before adopting as default. |
+| **NNLS** | Non-Negative Least Squares (Lawson-Hanson) | Solves least-squares under the physical constraint `x ≥ 0` (no negative fluorophore abundances). | **Physical abundance estimation & diagnostics** (`~2,192 ev/s` on real 64×42 Aurora data). Clamping negatives to `0` distorts negative-population spread and MFI, so prefer OLS for standard negative-population gating/display. |
 
 ## Autofluorescence Extraction (`+ AF`)
 

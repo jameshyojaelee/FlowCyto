@@ -583,7 +583,7 @@ export function Overlays() {
           <div className="guideCard guideCardWide">
             <strong>5. Offline Auto-Gate vs. Connect Your AI Subscription (MCP)</strong>
             <span>
-              <b>Auto-Gate</b> runs 100% offline local heuristics (no cloud LLM) suited to standard immune panels. To use your existing Claude, Codex, or Cursor subscription on any custom panel, open <b>AI Agents · Bridge</b> in the bottom-right footer to configure the built-in 26-tool MCP server and live canvas sync.
+              <b>Auto-Gate</b> runs 100% offline local heuristics (no cloud LLM) suited to standard immune panels. To use your existing Claude, Codex, or Cursor subscription on any custom panel, open <b>AI Agents · Bridge</b> in the bottom-right footer to configure the built-in 29-tool MCP server and live canvas sync.
             </span>
             <div className="row wrap" style={{ gap: 6 }}>
               <button
