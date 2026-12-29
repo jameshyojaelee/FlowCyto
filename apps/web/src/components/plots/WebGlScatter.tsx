@@ -163,9 +163,12 @@ function drawCanvas2d(target: HTMLCanvasElement, points: Points, order: Uint32Ar
     if (style.ring) ctx.strokeStyle = `rgb(${style.ring.join(',')})`;
     for (const row of order) {
       if ((groups[row] === style.selected) !== highlight) continue;
-      ctx.fillStyle = `rgb(${rgba[row * 4]},${rgba[row * 4 + 1]},${rgba[row * 4 + 2]})`;
+      const px = position[row * 2];
+      const py = position[row * 2 + 1];
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      ctx.fillStyle = `rgba(${rgba[row * 4]},${rgba[row * 4 + 1]},${rgba[row * 4 + 2]},${rgba[row * 4 + 3] / 255})`;
       ctx.beginPath();
-      ctx.arc(position[row * 2] * width, position[row * 2 + 1] * height, radius, 0, Math.PI * 2);
+      ctx.arc(px * width, py * height, radius, 0, Math.PI * 2);
       ctx.fill();
       if (highlight && style.ring) ctx.stroke();
     }
@@ -182,13 +185,20 @@ function normalize(x: Float32Array, y: Float32Array, width: number, height: numb
     let min = Infinity,
       max = -Infinity;
     for (const v of values) {
+      if (!Number.isFinite(v)) continue;
       if (v < min) min = v;
       if (v > max) max = v;
     }
-    const inset = INSET / size,
-      span = max - min || 1;
+    const inset = INSET / size;
+    const validBounds = Number.isFinite(min) && Number.isFinite(max);
+    const span = validBounds && max - min > 0 ? max - min : 1;
     for (let i = 0; i < values.length; i++) {
-      const unit = (values[i] - min) / span;
+      const v = values[i];
+      if (!validBounds || !Number.isFinite(v)) {
+        out[i * 2 + offset] = Number.NaN;
+        continue;
+      }
+      const unit = (v - min) / span;
       out[i * 2 + offset] = inset + (1 - 2 * inset) * (flip ? 1 - unit : unit);
     }
   };
@@ -212,15 +222,30 @@ function shuffled(rows: Uint32Array | undefined, n: number) {
 function buildGrid(position: Float32Array, rows: Uint32Array, width: number, height: number) {
   const columns = Math.ceil(width / HIT_RADIUS),
     lines = Math.ceil(height / HIT_RADIUS);
-  const cell = (row: number) =>
-    Math.min(lines - 1, Math.floor((position[row * 2 + 1] * height) / HIT_RADIUS)) * columns +
-    Math.min(columns - 1, Math.floor((position[row * 2] * width) / HIT_RADIUS));
+  const cell = (row: number) => {
+    const px = position[row * 2];
+    const py = position[row * 2 + 1];
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return -1;
+    const cx = Math.max(0, Math.min(columns - 1, Math.floor((px * width) / HIT_RADIUS)));
+    const cy = Math.max(0, Math.min(lines - 1, Math.floor((py * height) / HIT_RADIUS)));
+    return cy * columns + cx;
+  };
   const starts = new Uint32Array(columns * lines + 1);
-  for (const row of rows) starts[cell(row) + 1]++;
+  let validCount = 0;
+  for (const row of rows) {
+    const c = cell(row);
+    if (c >= 0) {
+      starts[c + 1]++;
+      validCount++;
+    }
+  }
   for (let i = 1; i < starts.length; i++) starts[i] += starts[i - 1];
   const next = starts.slice(),
-    members = new Uint32Array(rows.length);
-  for (const row of rows) members[next[cell(row)]++] = row;
+    members = new Uint32Array(validCount);
+  for (const row of rows) {
+    const c = cell(row);
+    if (c >= 0) members[next[c]++] = row;
+  }
   return (px: number, py: number): number | undefined => {
     const cx = Math.floor(px / HIT_RADIUS),
       cy = Math.floor(py / HIT_RADIUS);

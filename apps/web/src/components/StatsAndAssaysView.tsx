@@ -2,6 +2,8 @@ import type { jobs } from '../workers/engine';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as c from '@flowcyto/cyto-core';
 import type { Sample, Study } from '../store/model';
+import { gatesHaveCompRef } from '../store/model';
+import { inferConditionFromText } from '../store/sampleNaming';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 
@@ -95,7 +97,7 @@ function sampleStableId(sample: Sample, idx: number, allSamples: readonly Sample
   return duplicates > 1 ? `${rawName}#${idx + 1}` : rawName;
 }
 
-function inferMetadataFromSample(
+export function inferMetadataFromSample(
   sample: Sample,
   idx: number,
   allSamples: readonly Sample[],
@@ -105,26 +107,16 @@ function inferMetadataFromSample(
   const normalized = combined.replace(/\.(fcs|lmd)$/i, '');
   const tokenized = normalized.replace(/[._-]+/g, ' ');
 
-  // Condition heuristic (check unstimulated/untreated before stimulated/treated)
-  let condition = 'Group 1';
+  // Condition heuristic aligned with HighDimExplorer via shared CONDITION_RULES
+  let condition: string;
   if (sample.role === 'fmo' || /\bfmo\b/i.test(tokenized)) {
     condition = 'FMO';
   } else if (sample.role === 'unstained' || /\bunstained\b/i.test(tokenized)) {
     condition = 'Unstained';
   } else if (sample.role === 'single_stain') {
     condition = 'Single Stain';
-  } else if (/\b(?:untreated|unstim(?:ulated)?|mock|baseline|control|ctrl|wt|wildtype)\b/i.test(tokenized)) {
-    condition = 'Control';
-  } else if (/\b(?:stimulated|stim|activated)\b/i.test(tokenized)) {
-    condition = 'Stimulated';
-  } else if (/\b(?:treated|drug|dose|tx|compound|inhibitor)\b/i.test(tokenized)) {
-    condition = 'Treated';
-  } else if (/\b(?:disease|patient|tumor|cancer|case|inflamed)\b/i.test(tokenized)) {
-    condition = 'Disease';
-  } else if (/\b(?:healthy|normal|hc|hd)\b/i.test(tokenized)) {
-    condition = 'Healthy';
-  } else if (/\b(?:vehicle|veh|dmso)\b/i.test(tokenized)) {
-    condition = 'Vehicle';
+  } else {
+    condition = inferConditionFromText(combined, 'Unassigned');
   }
 
   // Donor heuristic
@@ -411,9 +403,24 @@ export function StatsAndAssaysView() {
     ? channel
     : (data.channels[0]?.name ?? s.view.x);
   const [sort, order] = useState({ i: -1, d: 1 });
+  const activeTransforms = s.sample.transforms ?? study.workspace.transforms;
   const { value, error } = useResult(
-    () => run('stats', data, gates, activeChannel, root, study.workspace.transforms),
-    [data, gates, activeChannel, root, study.workspace.transforms],
+    () =>
+      run('stats', data, gates, activeChannel, root, activeTransforms, {
+        compensationMatrices: study.workspace.compensationMatrices,
+        unmixingModels: study.workspace.unmixingModels,
+        ...(gatesHaveCompRef(gates) ? { uncompensatedDataset: s.sample.raw } : {}),
+      }),
+    [
+      data,
+      s.sample.raw,
+      gates,
+      activeChannel,
+      root,
+      activeTransforms,
+      study.workspace.compensationMatrices,
+      study.workspace.unmixingModels,
+    ],
   );
   const rows = value?.rows ?? [];
   const table = rows.map((r) => {
@@ -451,8 +458,22 @@ export function StatsAndAssaysView() {
   const fcsTargetGate = fcsGateId !== 'root' ? gates.find((g) => g.id === fcsGateId) : undefined;
   const fcsTargetCount = fcsTargetGate ? s.count(fcsTargetGate.id) : s.count();
   const group = useResult(
-    async () => (batch ? run('groupStats', study.samples, activeChannel, s.exclude) : undefined),
-    [batch, study.samples, activeChannel, s.exclude],
+    async () =>
+      batch
+        ? run('groupStats', study.samples, activeChannel, s.exclude, study.workspace.transforms, {
+            compensationMatrices: study.workspace.compensationMatrices,
+            unmixingModels: study.workspace.unmixingModels,
+          })
+        : undefined,
+    [
+      batch,
+      study.samples,
+      activeChannel,
+      s.exclude,
+      study.workspace.transforms,
+      study.workspace.compensationMatrices,
+      study.workspace.unmixingModels,
+    ],
   );
   const bioSampleIds = study.samples
     .filter((x) => x.role === 'sample')
@@ -579,10 +600,21 @@ export function StatsAndAssaysView() {
       const sample = study.samples[idx];
       if (!sample) continue;
       try {
+        const sampleTx = sample.transforms ?? study.workspace.transforms;
+        const rootMask = s.exclude ? sample.qc.mask : undefined;
+        const evaluation = c.evaluateGateDag(sample.data, sample.gates, {
+          rootMask,
+          transforms: sampleTx,
+          compensationMatrices: study.workspace.compensationMatrices,
+          unmixingModels: study.workspace.unmixingModels,
+          uncompensatedDataset: sample.raw,
+        });
         const stats = c.computePopulationStats(sample.data, sample.gates, {
-          rootMask: s.exclude ? sample.qc.mask : undefined,
+          rootMask,
           channels: [activeChannel],
-          transforms: study.workspace.transforms,
+          transforms: sampleTx,
+          evaluation,
+          includeRoot: false,
         });
         const values = new Map<string, number>();
         for (const pop of stats) {
@@ -634,7 +666,17 @@ export function StatsAndAssaysView() {
       }
       return { feature: label, valuesBySample };
     });
-  }, [metadataRows, sampleIndexById, study.samples, study.workspace.transforms, activeChannel, s.exclude, cohortMetric]);
+  }, [
+    metadataRows,
+    sampleIndexById,
+    study.samples,
+    study.workspace.transforms,
+    study.workspace.compensationMatrices,
+    study.workspace.unmixingModels,
+    activeChannel,
+    s.exclude,
+    cohortMetric,
+  ]);
 
   // Execute runCohortStatisticalSuite live
   const cohortSuite = useMemo<{
@@ -660,6 +702,7 @@ export function StatsAndAssaysView() {
       design,
       nonParametric: design === 'multi-group-kruskal' ? true : design === 'multi-group-anova' ? false : nonParametric,
       alpha,
+      aggregateByDonor: true,
     };
     if (isTwoGroup) {
       opts.baselineCondition = effectiveBaseline;
@@ -717,28 +760,38 @@ export function StatsAndAssaysView() {
     });
   };
 
+  const syncMetadataToWorkspace = (rows: readonly c.SampleMetadataRow[]) => {
+    const cleaned = cleanMetadataForWorkspace(rows);
+    const byId = new Map(cleaned.map((r) => [r.sampleId, r]));
+    const existing = study.workspace.sampleMetadata ?? [];
+    const merged = [...cleaned, ...existing.filter((r) => !byId.has(r.sampleId))];
+    s.setStudy({
+      ...study,
+      workspace: {
+        ...study.workspace,
+        sampleMetadata: merged,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    return cleaned;
+  };
+
   // Metadata Handlers
   const updateMetadataCell = (
     sampleId: string,
     field: 'condition' | 'donor' | 'timepoint' | 'batch' | 'well',
     val: string,
   ) => {
-    setMetadataRows((prev) =>
-      prev.map((row) => (row.sampleId === sampleId ? { ...row, [field]: val } : row)),
+    const nextRows = metadataRows.map((row) =>
+      row.sampleId === sampleId ? { ...row, [field]: val } : row,
     );
-    setMetadataDirty(true);
+    setMetadataRows(nextRows);
+    setMetadataDirty(false);
+    syncMetadataToWorkspace(nextRows);
   };
 
   const saveMetadataToWorkspace = () => {
-    const cleaned = cleanMetadataForWorkspace(metadataRows);
-    s.setStudy({
-      ...study,
-      workspace: {
-        ...study.workspace,
-        sampleMetadata: cleaned,
-        updatedAt: new Date().toISOString(),
-      },
-    });
+    const cleaned = syncMetadataToWorkspace(metadataRows);
     setMetadataRows(cleaned);
     setMetadataDirty(false);
     s.notify(`Saved metadata for ${cleaned.length} sample${cleaned.length === 1 ? '' : 's'} to workspace`);
@@ -797,7 +850,8 @@ export function StatsAndAssaysView() {
       return;
     }
     setMetadataRows(nextRows);
-    setMetadataDirty(true);
+    setMetadataDirty(false);
+    syncMetadataToWorkspace(nextRows);
     s.notify(`Imported CSV metadata for ${matched}/${metadataRows.length} samples from ${file.name}`);
   };
 
@@ -1052,13 +1106,33 @@ export function StatsAndAssaysView() {
   };
 
   const applyPreviewToSample = () => {
-    if (!alignmentPreview) return;
+    if (!alignmentPreview || !activeModel) return;
     const { sampleIdx, applied, sampleName, batchId } = alignmentPreview;
     if (!study.samples[sampleIdx]) return;
+    const existingModels = study.workspace.batchNormModels ?? [];
+    const matchedEntry = existingModels.find((m) => m.model === activeModel);
+    const modelId = matchedEntry?.id ?? `cytonorm_${Date.now().toString(36)}`;
+    const trimmedName = modelName.trim() || `CytoNorm (${activeModel.batches.length} batches)`;
+    const nextModels = matchedEntry
+      ? existingModels
+      : [
+          ...existingModels.filter((m) => m.name !== trimmedName),
+          { id: modelId, name: trimmedName, model: activeModel },
+        ];
     const nextSamples = study.samples.map((item, idx) =>
-      idx === sampleIdx ? { ...item, data: applied.dataset } : item,
+      idx === sampleIdx
+        ? { ...item, data: applied.dataset, cytoNorm: { modelId, batchId } }
+        : item,
     );
-    s.setStudy({ ...study, samples: nextSamples });
+    s.setStudy({
+      ...study,
+      samples: nextSamples,
+      workspace: {
+        ...study.workspace,
+        batchNormModels: nextModels,
+        updatedAt: new Date().toISOString(),
+      },
+    });
     s.notify(`Applied CytoNorm (${batchId}) alignment to ${sampleName}`);
   };
 
@@ -1067,7 +1141,12 @@ export function StatsAndAssaysView() {
     if (sigcurveBusy) return;
     setSigcurveBusy(true);
     try {
-      const groupTable = group.value ?? (await run('groupStats', study.samples, activeChannel, s.exclude));
+      const groupTable =
+        group.value ??
+        (await run('groupStats', study.samples, activeChannel, s.exclude, study.workspace.transforms, {
+          compensationMatrices: study.workspace.compensationMatrices,
+          unmixingModels: study.workspace.unmixingModels,
+        }));
       let pzfxXml: string | undefined;
       try {
         pzfxXml = await run('batchExport', groupTable, 'prism');
@@ -1076,16 +1155,28 @@ export function StatsAndAssaysView() {
       }
       const sampleStats = study.samples
         .filter((sm) => sm.role === 'sample')
-        .map((sm) => ({
-          sampleId: sm.fileName || sm.name,
-          sampleName: sm.name,
-          role: sm.role,
-          qcPassed: sm.qc.passed,
-          stats: c.computePopulationStats(sm.data, sm.gates, {
-            transforms: study.workspace.transforms,
-            rootMask: s.exclude ? sm.qc.mask : undefined,
-          }),
-        }));
+        .map((sm) => {
+          const sampleTx = sm.transforms ?? study.workspace.transforms;
+          const rootMask = s.exclude ? sm.qc.mask : undefined;
+          const evaluation = c.evaluateGateDag(sm.data, sm.gates, {
+            transforms: sampleTx,
+            rootMask,
+            compensationMatrices: study.workspace.compensationMatrices,
+            unmixingModels: study.workspace.unmixingModels,
+            uncompensatedDataset: sm.raw,
+          });
+          return {
+            sampleId: sm.fileName || sm.name,
+            sampleName: sm.name,
+            role: sm.role,
+            qcPassed: sm.qc.passed,
+            stats: c.computePopulationStats(sm.data, sm.gates, {
+              transforms: sampleTx,
+              rootMask,
+              evaluation,
+            }),
+          };
+        });
       const payload = buildSigCurveHandoff({
         handoffId,
         studyTitle: study.workspace.name || (study.fixture === 'local' ? 'FlowCyto Study' : study.fixture),
@@ -1127,11 +1218,14 @@ export function StatsAndAssaysView() {
       ],
     });
   const exportSingleFcs = async () => {
-    const res = await run('fcsExport', data, s.sample.raw, gates, study.workspace.transforms, s.sample.qc.mask, {
+    const res = await run('fcsExport', data, s.sample.raw, gates, activeTransforms, s.sample.qc.mask, {
       gateId: fcsGateId === 'root' ? null : fcsGateId,
       excludeQc: s.exclude,
       rawEvents: fcsRawEvents,
       sampleLabel: s.sample.name,
+      compensationMatrices: study.workspace.compensationMatrices,
+      unmixingModels: study.workspace.unmixingModels,
+      spillover: study.comp ? { channels: study.comp.channels, matrix: study.comp.spillover } : undefined,
     });
     await save(res.fileName, res.bytes, 'application/octet-stream');
     s.notify(
@@ -1143,10 +1237,15 @@ export function StatsAndAssaysView() {
       gateId: fcsGateId === 'root' ? null : fcsGateId,
       excludeQc: s.exclude,
       rawEvents: fcsRawEvents,
+      compensationMatrices: study.workspace.compensationMatrices,
+      unmixingModels: study.workspace.unmixingModels,
+      spillover: study.comp ? { channels: study.comp.channels, matrix: study.comp.spillover } : undefined,
     });
     await save(res.fileName, res.bytes, 'application/zip');
+    const warnSuffix = res.warnings.length ? ` · ${res.warnings.join(' · ')}` : '';
     s.notify(
-      `Exported ${res.sampleCount} FCS 3.1 files (${num(res.totalEvents)} total events) -> ${res.fileName}`,
+      `Exported ${res.sampleCount} FCS 3.1 files (${num(res.totalEvents)} total events) -> ${res.fileName}${warnSuffix}`,
+      res.warnings.length ? 'warn' : 'info',
     );
   };
   const exports = {
@@ -1558,8 +1657,10 @@ export function StatsAndAssaysView() {
                         .map((sample, idx) => ({ sample, idx }))
                         .filter(({ sample }) => includeControls || sample.role === 'sample')
                         .map(({ sample, idx }) => inferMetadataFromSample(sample, idx, study.samples));
-                      setMetadataRows(inferred.length ? inferred : buildMetadataRows(study, true));
-                      setMetadataDirty(true);
+                      const nextRows = inferred.length ? inferred : buildMetadataRows(study, true);
+                      setMetadataRows(nextRows);
+                      setMetadataDirty(false);
+                      syncMetadataToWorkspace(nextRows);
                       s.notify('Re-inferred sample metadata from sample names');
                     }}
                   >

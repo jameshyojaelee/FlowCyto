@@ -487,3 +487,56 @@ export function parseSampleNameConfig(raw: unknown): SampleNameConfig | undefine
     stripSuffix: typeof obj.stripSuffix === 'string' ? obj.stripSuffix : undefined,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Shared experimental condition & donor inference across Stats, High-Dim, and Reports
+// ---------------------------------------------------------------------------
+const conditionWord = (pattern: string) =>
+  new RegExp('(?:^|[^a-z])(?:' + pattern + ')(?![a-z])', 'i');
+
+// Baselines and negated treatments come strictly before active treatments so
+// Non-Stimulated, Un-Stimulated, Non-Treated, DMSO_Treated, Vehicle_Treated,
+// Patient_01_Healthy, Wild_Type, and Placebo are never inverted into active arms.
+export const CONDITION_RULES: ReadonlyArray<{ label: string; baseline: boolean; match: RegExp }> = [
+  {
+    label: 'Control',
+    baseline: true,
+    match: conditionWord(
+      '(?:un|non)[\\s_-]?(?:stim(?:ulated)?|treated)|control|ctrl|mock|baseline|placebo|wt|wild[\\s_-]?type',
+    ),
+  },
+  {
+    label: 'Vehicle',
+    baseline: true,
+    match: conditionWord('vehicle|veh|dmso'),
+  },
+  {
+    label: 'Healthy',
+    baseline: true,
+    match: conditionWord('healthy|normal|hc'),
+  },
+  {
+    label: 'Stimulated',
+    baseline: false,
+    match: conditionWord('stim(?:ulated)?|activated'),
+  },
+  {
+    label: 'Treated',
+    baseline: false,
+    match: conditionWord('treated|treatment|drug|dose|tx|compound|inhibitor'),
+  },
+  {
+    label: 'Disease',
+    baseline: false,
+    match: conditionWord('diseased?|tumou?r|cancer|infected|inflamed|case'),
+  },
+];
+
+export function inferConditionFromText(text: string, fallback = 'Unassigned'): string {
+  const cleaned = text.replace(/\.(fcs|lmd)$/i, '');
+  return CONDITION_RULES.find((rule) => rule.match.test(cleaned))?.label ?? fallback;
+}
+
+export function isBaselineCondition(condition: string): boolean {
+  return CONDITION_RULES.find((rule) => rule.match.test(condition))?.baseline ?? false;
+}

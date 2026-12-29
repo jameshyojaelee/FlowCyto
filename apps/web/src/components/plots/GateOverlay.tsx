@@ -99,7 +99,13 @@ export function move(g: Shape, i: number, [x, y]: Pt): Shape {
     }
   }
 }
-export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt, bounds?: Bounds): Shape {
+export function translateGate(
+  g: Shape,
+  fromSaved: Pt,
+  toSaved: Pt,
+  bounds?: Bounds,
+  map?: (p: Pt, reverse?: boolean) => Pt,
+): Shape {
   if (
     !Number.isFinite(fromSaved[0]) ||
     !Number.isFinite(fromSaved[1]) ||
@@ -107,6 +113,94 @@ export function translateGate(g: Shape, fromSaved: Pt, toSaved: Pt, bounds?: Bou
     !Number.isFinite(toSaved[1])
   ) {
     return g;
+  }
+  // Translate raw-space gates in current [0, 1] display space and inverse-map vertices back to raw
+  // so dragging a raw Gating-ML gate across non-linear Hyperlog/Logicle axes preserves visual width.
+  if (g.coordinateSpace === 'raw' && map) {
+    const [fx, fy] = map(fromSaved);
+    const [tx, ty] = map(toSaved);
+    if (Number.isFinite(fx) && Number.isFinite(fy) && Number.isFinite(tx) && Number.isFinite(ty)) {
+      let dxDisp = tx - fx;
+      let dyDisp = ty - fy;
+      const clampShift = (pts: Pt[]) => {
+        let minX = Infinity,
+          maxX = -Infinity,
+          minY = Infinity,
+          maxY = -Infinity;
+        for (const [u, v] of pts) {
+          if (u < minX) minX = u;
+          if (u > maxX) maxX = u;
+          if (v < minY) minY = v;
+          if (v > maxY) maxY = v;
+        }
+        dxDisp = clampRange(dxDisp, Math.min(0, minX) - minX, Math.max(1, maxX) - maxX);
+        dyDisp = clampRange(dyDisp, Math.min(0, minY) - minY, Math.max(1, maxY) - maxY);
+      };
+      switch (g.type) {
+        case 'rectangle': {
+          const p0 = map([g.xMin, g.yMin]);
+          const p1 = map([g.xMax, g.yMax]);
+          clampShift([p0, p1]);
+          const n0 = map([p0[0] + dxDisp, p0[1] + dyDisp], true);
+          const n1 = map([p1[0] + dxDisp, p1[1] + dyDisp], true);
+          if (n0.every(Number.isFinite) && n1.every(Number.isFinite)) {
+            return {
+              ...g,
+              xMin: Math.min(n0[0], n1[0]),
+              xMax: Math.max(n0[0], n1[0]),
+              yMin: Math.min(n0[1], n1[1]),
+              yMax: Math.max(n0[1], n1[1]),
+            };
+          }
+          break;
+        }
+        case 'range': {
+          const p0 = map([g.min, 0.5]);
+          const p1 = map([g.max, 0.5]);
+          clampShift([p0, p1]);
+          const n0 = map([p0[0] + dxDisp, 0.5], true)[0];
+          const n1 = map([p1[0] + dxDisp, 0.5], true)[0];
+          if (Number.isFinite(n0) && Number.isFinite(n1)) {
+            return { ...g, min: Math.min(n0, n1), max: Math.max(n0, n1) };
+          }
+          break;
+        }
+        case 'polygon': {
+          if (!g.vertices.length) return g;
+          const dispVerts = g.vertices.map((v) => map(v));
+          clampShift(dispVerts);
+          const nextVerts = dispVerts.map(([u, v]) => map([u + dxDisp, v + dyDisp], true));
+          if (nextVerts.every((pt) => pt.every(Number.isFinite))) {
+            return { ...g, vertices: nextVerts };
+          }
+          break;
+        }
+        case 'quadrant': {
+          const c = map([g.cx, g.cy]);
+          clampShift([c]);
+          const nc = map([c[0] + dxDisp, c[1] + dyDisp], true);
+          if (nc.every(Number.isFinite)) return { ...g, cx: nc[0], cy: nc[1] };
+          break;
+        }
+        case 'ellipse': {
+          const c = map([g.cx, g.cy]);
+          const cos = Math.cos(g.angleRad),
+            sin = Math.sin(g.angleRad);
+          const ax = map([g.cx + g.rx * cos, g.cy + g.rx * sin]);
+          const ay = map([g.cx - g.ry * sin, g.cy + g.ry * cos]);
+          clampShift([c]);
+          const nc = map([c[0] + dxDisp, c[1] + dyDisp], true);
+          const nax = map([ax[0] + dxDisp, ax[1] + dyDisp], true);
+          const nay = map([ay[0] + dxDisp, ay[1] + dyDisp], true);
+          if (nc.every(Number.isFinite) && nax.every(Number.isFinite) && nay.every(Number.isFinite)) {
+            const rx = Math.max(1e-6, Math.hypot(nax[0] - nc[0], nax[1] - nc[1]));
+            const ry = Math.max(1e-6, Math.hypot(nay[0] - nc[0], nay[1] - nc[1]));
+            return { ...g, cx: nc[0], cy: nc[1], rx, ry };
+          }
+          break;
+        }
+      }
+    }
   }
   let dx = toSaved[0] - fromSaved[0];
   let dy = toSaved[1] - fromSaved[1];
@@ -376,6 +470,7 @@ export function nudge(g: Shape, saved: View, current: View, key: string, step: n
       true,
     ),
     viewBoundsInSaved(map),
+    map,
   );
 }
 let activeGateDrags = 0;
@@ -743,7 +838,7 @@ export function GateOverlay({
       if (d.moveBody) setDraggingBody(true);
     }
     if (d.moveBody && d.gate) {
-      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true), viewBoundsInSaved(map));
+      const nextShape = translateGate(d.gate, d.fromSaved, map(p, true), viewBoundsInSaved(map), map);
       d.liveGate = nextShape;
       lastDragGatesRef.current = s.edit(nextShape, end, d.before);
     } else if (d.index >= 0 && d.gate) {

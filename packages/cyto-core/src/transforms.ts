@@ -1657,7 +1657,7 @@ export function generateAxisTicks(
     return ticks;
   }
 
-  // Logicle & Hyperlog: dynamically cover decades up to T (including > 10^6) and visible negative decades
+  // Logicle & Hyperlog: dynamically cover decades up to T (including > 10^6 and small T <= 10) and visible negative decades
   const maxPosVal = Number.isFinite(spec.T) && spec.T > 0 ? spec.T : 262144;
   const maxExp = Math.max(6, Math.min(12, Math.ceil(Math.log10(maxPosVal))));
   const scale = spec.type === 'hyperlog' ? getHyperlogScale(spec) : getLogicleScale(spec);
@@ -1667,12 +1667,40 @@ export function generateAxisTicks(
   const zeroPos = scale.scale(0);
   const tenPos = scale.scale(10);
   const tenIsMajor = maxPosVal <= 10000 && tenPos - zeroPos >= 0.08;
+  const negTenPos = scale.scale(-10);
+  const negTenIsMajor = maxPosVal <= 10000 && zeroPos - negTenPos >= 0.08;
 
   const candidates: Array<{ value: number; label: string; major: boolean }> = [];
   for (let exp = maxNegExp; exp >= 2; exp--) {
     candidates.push({ value: -Math.pow(10, exp), label: formatDecadeLabel(exp, -1), major: true });
   }
+  if (negTenIsMajor) {
+    candidates.push({ value: -10, label: formatDecadeLabel(1, -1), major: true });
+  }
+  if (maxPosVal <= 10) {
+    const topSmallExp = Math.ceil(Math.log10(maxPosVal));
+    const minSmallExp = Math.max(-12, topSmallExp - Math.max(2, Math.ceil(spec.M)));
+    for (let exp = 0; exp >= minSmallExp; exp--) {
+      const v = Math.pow(10, exp);
+      const negPos = scale.scale(-v);
+      if (negPos >= -0.001 && negPos <= 1.001 && zeroPos - negPos >= 0.055) {
+        candidates.push({ value: -v, label: formatDecadeLabel(exp, -1), major: true });
+      }
+    }
+  }
   candidates.push({ value: 0, label: '0', major: true });
+  if (maxPosVal <= 10) {
+    const topSmallExp = Math.min(1, Math.ceil(Math.log10(maxPosVal)));
+    const minSmallExp = Math.max(-12, topSmallExp - Math.max(2, Math.ceil(spec.M)));
+    for (let exp = minSmallExp; exp <= topSmallExp; exp++) {
+      const v = Math.pow(10, exp);
+      if (v >= 10) continue;
+      candidates.push({ value: v, label: formatDecadeLabel(exp), major: true });
+      for (let m = 2; m <= 9; m++) {
+        candidates.push({ value: m * v, label: '', major: false });
+      }
+    }
+  }
   candidates.push({ value: 10, label: formatDecadeLabel(1), major: tenIsMajor });
   if (tenIsMajor) {
     for (let m = 2; m <= 9; m++) {

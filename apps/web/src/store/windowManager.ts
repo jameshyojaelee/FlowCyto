@@ -1,4 +1,4 @@
-import type { ColormapName, GateNode } from '@flowcyto/cyto-core';
+import { getCytoNormProvenance, type ColormapName, type GateNode } from '@flowcyto/cyto-core';
 import { run } from './compute';
 import { isOsiMobileHost } from './desktop';
 import type { Fixture, Sample, Study, View } from './model';
@@ -298,7 +298,13 @@ export function update(changes: Partial<State>, drag = false): boolean {
     return ids.get(s.gates)!;
   });
   const liveData =
-    fixture === 'local' || samples.some((s) => s.data.channels.some((c) => c.name.startsWith('Cluster_')));
+    fixture === 'local' ||
+    samples.some(
+      (s) =>
+        Boolean(s.cytoNorm) ||
+        Boolean(getCytoNormProvenance(s.data)) ||
+        s.data.channels.some((c) => c.name.startsWith('Cluster_')),
+    );
   latest = {
     ...settings,
     views: study.views,

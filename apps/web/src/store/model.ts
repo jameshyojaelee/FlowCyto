@@ -1,3 +1,4 @@
+import { getCytoNormProvenance } from '@flowcyto/cyto-core';
 import type * as c from '@flowcyto/cyto-core';
 import type {
   FcsDataset as Data,
@@ -31,6 +32,10 @@ export type SampleNameConfig = {
   stripPrefix?: string;
   stripSuffix?: string;
 };
+export type SampleCytoNormRef = {
+  modelId: string;
+  batchId: string;
+};
 export type Sample = {
   raw: Data;
   data: Data;
@@ -44,6 +49,10 @@ export type Sample = {
   residual?: number;
   derived?: Derived[];
   eventKey?: string;
+  cytoNorm?: SampleCytoNormRef;
+  compensationId?: string;
+  unmixingId?: string;
+  transforms?: Record<string, TransformSpec>;
 };
 export type Study = {
   fixture: Fixture | 'local';
@@ -54,6 +63,7 @@ export type Study = {
   workspace: c.FlowCytoWorkspace;
   views?: Record<string, View>;
   layout?: Layout;
+  removedEventKeys?: string[];
   restored?: { index: number; gateId: string; exclude: boolean; disabledComp?: CompensationMatrix };
 };
 export type View = {
@@ -73,6 +83,81 @@ export type Layout = {
 };
 export const viewKey = (index: number, id: string) => JSON.stringify([index, id]);
 export const studioKey = 'flowcyto.studio.v1';
+
+export function gatesHaveCompRef(gates: readonly Gate[]): boolean {
+  for (const g of gates) {
+    if (g.type === 'boolean') continue;
+    if (
+      g.compensationRef ||
+      g.xCompensationRef ||
+      g.yCompensationRef ||
+      g.extraDimensions?.some((dim) => Boolean(dim.compensationRef)) ||
+      g.ndEllipsoid?.compensationRefs?.some(Boolean)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEphemeralClusterChannel(channel: string | undefined, raw: Data): boolean {
+  if (!channel || !channel.startsWith('Cluster_')) return false;
+  return !raw.channels.some((ch) => ch.name === channel);
+}
+
+/**
+ * Strip session-only synthetic `Cluster_*` gates (and any descendants / Boolean gates depending on them)
+ * before exporting top-level portable `workspace.gates` / `workspace.sampleGates`, so CLI/MCP/Gating-ML
+ * never crash with `Channel "Cluster_..." not found` when evaluating raw FCS files.
+ */
+export function filterPortableGates(gates: readonly Gate[], raw: Data): Gate[] {
+  const dropped = new Set<string>();
+  for (const g of gates) {
+    if (g.type === 'boolean') continue;
+    if (
+      isEphemeralClusterChannel(g.xChannel, raw) ||
+      ('yChannel' in g && isEphemeralClusterChannel(g.yChannel, raw)) ||
+      g.extraDimensions?.some((dim) => isEphemeralClusterChannel(dim.channel, raw)) ||
+      g.ndEllipsoid?.channels.some((ch) => isEphemeralClusterChannel(ch, raw))
+    ) {
+      dropped.add(g.id);
+    }
+  }
+  if (dropped.size === 0) return [...gates];
+  let prevSize = 0;
+  while (dropped.size !== prevSize) {
+    prevSize = dropped.size;
+    for (const g of gates) {
+      if (dropped.has(g.id)) continue;
+      if (
+        (g.parentId && dropped.has(g.parentId)) ||
+        (g.type === 'boolean' && g.refs.some((ref) => dropped.has(ref)))
+      ) {
+        dropped.add(g.id);
+      }
+    }
+  }
+  return gates.filter((g) => !dropped.has(g.id));
+}
+
+function resolveSampleBatchNormRef(
+  sample: Sample,
+  models: c.FlowCytoWorkspace['batchNormModels'],
+): SampleCytoNormRef | null {
+  if (sample.cytoNorm) return sample.cytoNorm;
+  const prov = getCytoNormProvenance(sample.data);
+  if (!prov || !models?.length) return null;
+  const { batchId, seed: seedNum } = prov;
+  const matched =
+    (Number.isFinite(seedNum)
+      ? models.find(
+          (entry) =>
+            entry.model.seed === seedNum && entry.model.batches.some((b) => b.batchId === batchId),
+        )
+      : undefined) ?? models.find((entry) => entry.model.batches.some((b) => b.batchId === batchId));
+  return matched ? { modelId: matched.id, batchId } : null;
+}
+
 export function snapshot(
   study: Study,
   index: number,
@@ -82,22 +167,50 @@ export function snapshot(
   disabledComp?: CompensationMatrix,
 ) {
   const { workspace, samples, comp, model } = study;
+  const safeIndex = Math.max(0, Math.min(samples.length - 1, index));
   const updatedAt = new Date().toISOString();
+  const sampleBatchNorm = samples.map((s) => resolveSampleBatchNormRef(s, workspace.batchNormModels));
+  const compensationMatrices = comp
+    ? [comp, ...workspace.compensationMatrices.filter((m) => m.id !== comp.id)]
+    : [...workspace.compensationMatrices];
+  const unmixingModels = model
+    ? [model, ...workspace.unmixingModels.filter((m) => m.id !== model.id)]
+    : [...workspace.unmixingModels];
+  const portableSampleGates: Record<string, Gate[]> = {};
+  const sampleTransforms: Record<string, Record<string, TransformSpec>> = {};
+  let hasPerSampleTransforms = false;
+  samples.forEach((s, i) => {
+    const sid = String(i);
+    portableSampleGates[sid] = filterPortableGates(s.gates, s.raw);
+    if (s.transforms && Object.keys(s.transforms).length > 0) {
+      sampleTransforms[sid] = s.transforms;
+      hasPerSampleTransforms = true;
+    }
+  });
   // provenance.params is schema-preserving even when a core client reserializes the JSON.
   const params = {
     fixture: study.fixture,
-    index,
+    index: safeIndex,
     gateId,
     exclude,
     disabledComp,
-    views: { ...study.views, ...(view && { [viewKey(index, gateId)]: view }) },
+    activeCompId: comp?.id ?? null,
+    activeModelId: model?.id ?? null,
+    views: { ...study.views, ...(view && { [viewKey(safeIndex, gateId)]: view }) },
     layout: study.layout,
-    sampleGates: Object.fromEntries(samples.map((s, i) => [i, s.gates])),
+    sampleGates: Object.fromEntries(samples.map((s, i) => [String(i), s.gates])),
+    sampleBatchNorm,
     eventKeys: samples.map((s) => s.eventKey),
     derived: samples.map((s) => s.derived ?? []),
     sampleNaming: study.sampleNaming,
     customSampleNames: samples.map((s) => s.customName ?? null),
+    ...(study.removedEventKeys?.length ? { removedEventKeys: study.removedEventKeys } : {}),
   };
+  const activePortableGates = portableSampleGates[String(safeIndex)] ?? [];
+  const activePortableJson = JSON.stringify(activePortableGates);
+  const hasPerSampleGateOverrides =
+    samples.length > 1 &&
+    samples.some((_, i) => JSON.stringify(portableSampleGates[String(i)] ?? []) !== activePortableJson);
   return {
     ...workspace,
     provenance: [
@@ -111,23 +224,30 @@ export function snapshot(
       },
     ],
     updatedAt,
-    gates: samples[index].gates,
-    compensationMatrices: comp ? [comp] : [],
-    unmixingModels: model ? [model] : [],
-    samples: samples.map(({ raw, data, qc, role, filePath, fileName }, i) => {
-      const resolvedPath = filePath ?? workspace.samples[i]?.filePath ?? fileName;
+    gates: activePortableGates,
+    sampleGates: hasPerSampleGateOverrides ? portableSampleGates : undefined,
+    sampleTransforms: hasPerSampleTransforms ? sampleTransforms : undefined,
+    compensationMatrices,
+    unmixingModels,
+    samples: samples.map((s, i) => {
+      const { raw, data, qc, role, filePath, fileName } = s;
+      const matchedPrev =
+        workspace.samples[i]?.name === raw.sampleName
+          ? workspace.samples[i]
+          : workspace.samples.find((wsRef) => wsRef.name === raw.sampleName);
+      const resolvedPath = filePath ?? matchedPrev?.filePath ?? fileName;
       return {
         id: String(i),
         name: raw.sampleName,
         ...(resolvedPath ? { filePath: resolvedPath } : {}),
-        groupId: workspace.groups[0]?.id ?? 'all_samples',
+        groupId: matchedPrev?.groupId ?? workspace.groups[0]?.id ?? 'all_samples',
         modality: data.modality,
         role,
         eventCount: data.eventCount,
         qcPassed: qc.passed,
         qcGoodFraction: qc.goodEventFraction,
-        compensationId: comp?.id,
-        unmixingId: model?.id,
+        compensationId: s.compensationId ?? comp?.id,
+        unmixingId: s.unmixingId ?? model?.id,
       };
     }),
   };

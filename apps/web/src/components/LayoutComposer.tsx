@@ -159,8 +159,18 @@ export function LayoutComposer() {
       widthMm,
       colormap: s.lut,
       cols: layout && layout.panels.length <= 1 ? 1 : 2,
+      transforms: study.workspace.transforms,
+      compensationMatrices: study.workspace.compensationMatrices,
+      unmixingModels: study.workspace.unmixingModels,
     }),
-    [widthMm, s.lut, layout?.panels.length],
+    [
+      widthMm,
+      s.lut,
+      layout?.panels.length,
+      study.workspace.transforms,
+      study.workspace.compensationMatrices,
+      study.workspace.unmixingModels,
+    ],
   );
 
   useEffect(() => {

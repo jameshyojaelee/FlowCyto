@@ -446,7 +446,9 @@ function Options({
   const { data, gates, view: v, setView, lut, setLut, fmo, setFmo } = s;
   const hist = v.type === 'histogram' || v.type === 'ridge';
   function axis(k: 'x' | 'y', ch: string) {
-    const t = defaultTransformForChannel(data.channels[resolveChannelIndex(data, ch)], data.modality);
+    const t =
+      (s.sample.transforms ?? s.study.workspace.transforms)[ch] ??
+      defaultTransformForChannel(data.channels[resolveChannelIndex(data, ch)], data.modality);
     setView({ ...v, [k]: ch, ['t' + k]: t });
   }
   return (
@@ -876,6 +878,7 @@ export function CanvasWorkspace() {
       : isGateCompatible(data, gate, v)
         ? (gate?.parentId ?? null)
         : (gate?.id ?? null);
+  const fmoTransforms = s.sample.transforms ?? s.study.workspace.transforms;
   const threshold = useResult(
     async () =>
       matchedFmo && fmo
@@ -887,10 +890,27 @@ export function CanvasWorkspace() {
               s.gates,
               fmoParentId,
               s.exclude ? matchedFmo.ctrl.qc.mask : undefined,
+              fmoTransforms,
+              {
+                compensationMatrices: s.study.workspace.compensationMatrices,
+                unmixingModels: s.study.workspace.unmixingModels,
+                uncompensatedDataset: matchedFmo.ctrl.raw,
+              },
             )
           )?.thresholdRaw
         : undefined,
-    [matchedFmo?.ctrl.data, matchedFmo?.channel, fmo, s.gates, fmoParentId, s.exclude],
+    [
+      matchedFmo?.ctrl.data,
+      matchedFmo?.ctrl.raw,
+      matchedFmo?.channel,
+      fmo,
+      s.gates,
+      fmoParentId,
+      s.exclude,
+      fmoTransforms,
+      s.study.workspace.compensationMatrices,
+      s.study.workspace.unmixingModels,
+    ],
   );
   const fmoGuide: FmoGuide | undefined =
     fmo && matchedFmo && threshold.value !== undefined

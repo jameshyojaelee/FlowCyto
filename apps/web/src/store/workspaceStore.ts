@@ -14,7 +14,7 @@ import {
 } from './windowManager';
 import { invoke, watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
-import { snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
+import { gatesHaveCompRef, snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
 import { applySampleNaming, resolveSampleName } from './sampleNaming';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
 import { save, writeToFileHandle, type SaveOutcome } from '../components/UI';
@@ -427,9 +427,15 @@ export function useWorkspace() {
     nodes: Map<string, c.GateNode>;
     ev: c.GateEvaluationResult;
   }>(undefined);
+  const sampleTransforms = sample.transforms ?? study.workspace.transforms;
   const result = useResult(
     async () => {
-      const ev = await run('evaluate', data, gates, root, study.workspace.transforms);
+      const evalOpts = {
+        compensationMatrices: study.workspace.compensationMatrices,
+        unmixingModels: study.workspace.unmixingModels,
+        ...(gatesHaveCompRef(gates) ? { uncompensatedDataset: sample.raw } : {}),
+      };
+      const ev = await run('evaluate', data, gates, root, sampleTransforms, evalOpts);
       const prev = evaluated.current;
       const nodes = new Map(gates.map((g) => [g.id, g]));
       if (prev?.data === data && prev.root === root) {
@@ -449,7 +455,15 @@ export function useWorkspace() {
       }
       return { data, root, nodes, ev };
     },
-    [data, gates, root, study.workspace.transforms],
+    [
+      data,
+      sample.raw,
+      gates,
+      root,
+      sampleTransforms,
+      study.workspace.compensationMatrices,
+      study.workspace.unmixingModels,
+    ],
     true,
   );
   useEffect(() => {
@@ -468,12 +482,25 @@ export function useWorkspace() {
     const t = setTimeout(() => setLastNotice(null), ms);
     return () => clearTimeout(t);
   }, [noticeState, noticePaused]);
-  const setView = (v: View, drag = false) => {
+  const setView = (v: View, drag = false, syncTransform = false) => {
     setFocus((f) => ({ ...f, view: v }));
+    const xTransformChanged = v.x === view.x && JSON.stringify(v.tx) !== JSON.stringify(view.tx);
+    const yTransformChanged = v.y === view.y && JSON.stringify(v.ty) !== JSON.stringify(view.ty);
+    let nextWorkspace = study.workspace;
+    if (syncTransform || xTransformChanged || yTransformChanged) {
+      const nextTransforms = { ...study.workspace.transforms };
+      if (syncTransform || xTransformChanged) nextTransforms[v.x] = v.tx;
+      if (syncTransform || yTransformChanged) nextTransforms[v.y] = v.ty;
+      nextWorkspace = { ...study.workspace, transforms: nextTransforms };
+    }
     update(
       {
         dirty: true,
-        study: { ...study, views: { ...study.views, [viewKey(index, gateId)]: v } },
+        study: {
+          ...study,
+          workspace: nextWorkspace,
+          views: { ...study.views, [viewKey(index, gateId)]: v },
+        },
         axes: { index, gateId, view: v },
       },
       drag,
@@ -685,8 +712,12 @@ export function useWorkspace() {
   };
   const removeSample = (sampleIndex: number) => {
     if (study.samples.length <= 1 || !study.samples[sampleIndex]) return;
-    const removedName = study.samples[sampleIndex].name;
+    const removedSample = study.samples[sampleIndex];
+    const removedName = removedSample.name;
     const samples = study.samples.filter((_, i) => i !== sampleIndex);
+    const nextRemovedEventKeys = removedSample.eventKey
+      ? Array.from(new Set([...(study.removedEventKeys ?? []), removedSample.eventKey]))
+      : study.removedEventKeys;
     const nextIdx =
       sampleIndex < index ? index - 1 : Math.min(index, samples.length - 1);
     let nextViews: Study['views'] = study.views;
@@ -716,7 +747,13 @@ export function useWorkspace() {
         .map((p) => (p.sample > sampleIndex ? { ...p, sample: p.sample - 1 } : p));
       nextLayout = reindexedPanels.length ? { ...study.layout, panels: reindexedPanels } : undefined;
     }
-    const nextStudy: Study = { ...study, samples, views: nextViews, layout: nextLayout };
+    const nextStudy: Study = {
+      ...study,
+      samples,
+      views: nextViews,
+      layout: nextLayout,
+      removedEventKeys: nextRemovedEventKeys,
+    };
     if (!update({ study: nextStudy, axes: undefined, dirty: true })) return;
     setHistory({ past: [], future: [] });
     const target = samples[nextIdx];
@@ -969,7 +1006,11 @@ export function useWorkspace() {
       const originIndex = activeIndexRef.current;
       const list = await run('template', data, id);
       if (!list.length) throw Error('Template has no matching channels');
-      await run('validate', data, list, study.workspace.transforms);
+      await run('validate', data, list, sampleTransforms, {
+        compensationMatrices: study.workspace.compensationMatrices,
+        unmixingModels: study.workspace.unmixingModels,
+        ...(gatesHaveCompRef(list) ? { uncompensatedDataset: sample.raw } : {}),
+      });
       if (getState().study !== origin || activeIndexRef.current !== originIndex) return;
       commit(list);
       select(list[0].id, list);
@@ -1239,7 +1280,11 @@ export function useWorkspace() {
       if (ws?.schemaVersion) base = { ...base, workspace: c.parseWorkspaceJson(ws) };
     }
     const ds = base.samples[target].data;
-    await run('validate', ds, merged, base.workspace.transforms);
+    await run('validate', ds, merged, base.samples[target].transforms ?? base.workspace.transforms, {
+      compensationMatrices: base.workspace.compensationMatrices,
+      unmixingModels: base.workspace.unmixingModels,
+      ...(gatesHaveCompRef(merged) ? { uncompensatedDataset: base.samples[target].raw } : {}),
+    });
     checkBridgeWorkspace();
     // P0-FC-3: Stage external MCP workspace:update mutations as reviewable proposals instead of silently overwriting active gates.
     const requiresProposalReview =

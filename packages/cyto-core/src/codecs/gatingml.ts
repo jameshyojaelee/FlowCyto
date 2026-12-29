@@ -1831,6 +1831,13 @@ export function parseGatingMlGateNode(
   const customCompRef = customInfo
     ? findChild(customInfo, 'compensationRef')?.text?.trim()
     : undefined;
+  const hasFlowCytoCustomMeta = Boolean(customInfo && findChild(customInfo, 'name'));
+  const hasExplicitUncompAttr = (dimNode: XmlNode | undefined): boolean =>
+    !fromWsp &&
+    !hasFlowCytoCustomMeta &&
+    Boolean(
+      dimNode && (getAttr(dimNode, 'compensation-ref') ?? '').trim().toLowerCase() === 'uncompensated',
+    );
   const rawSpace = getAttr(node, 'coordinateSpace') ?? customSpace;
   // Standard Gating-ML 2.0 & FlowJo .wsp gates without explicit FlowCyto display tag are in raw FCS coordinates
   const baseCoordinateSpace: GateCoordinateSpace =
@@ -1874,7 +1881,8 @@ export function parseGatingMlGateNode(
     const rawRefs = dimNodes.map(getDimCompRefRaw);
     const nonUncomp = rawRefs.filter((r) => r !== 'uncompensated');
     if (nonUncomp.length === 0) {
-      return customCompRef?.toLowerCase() === 'uncompensated'
+      return customCompRef?.toLowerCase() === 'uncompensated' ||
+        (dimNodes.length > 0 && dimNodes.every((d) => hasExplicitUncompAttr(d)))
         ? { gateCompRef: 'uncompensated' }
         : {};
     }
@@ -2034,7 +2042,9 @@ export function parseGatingMlGateNode(
       if (!xChannel) return [];
       const compRef =
         getDimCompRef(dims[0]) ??
-        (customCompRef?.toLowerCase() === 'uncompensated' ? 'uncompensated' : undefined);
+        (customCompRef?.toLowerCase() === 'uncompensated' || hasExplicitUncompAttr(dims[0])
+          ? 'uncompensated'
+          : undefined);
       const rawMin = getAttr(dims[0], 'min');
       const rawMax = getAttr(dims[0], 'max');
       const min = rawMin !== undefined ? Number.parseFloat(rawMin) : -Infinity;
@@ -2534,7 +2544,8 @@ export function parseGatingMlGateNode(
         value: values[0],
         axis: idx,
         transform: getDimTransform(d),
-        compRef: getDimCompRef(d),
+        compRef:
+          getDimCompRef(d) ?? (hasExplicitUncompAttr(d) ? 'uncompensated' : undefined),
       };
       divList.push(entry);
       divMap.set(did, entry);
@@ -2546,7 +2557,8 @@ export function parseGatingMlGateNode(
       const rawRefs = refs.map((r) => (r && r.toLowerCase() !== 'uncompensated' ? r : 'uncompensated'));
       const nonUncomp = rawRefs.filter((r) => r !== 'uncompensated');
       if (nonUncomp.length === 0) {
-        return customCompRef?.toLowerCase() === 'uncompensated'
+        return customCompRef?.toLowerCase() === 'uncompensated' ||
+          (refs.length > 0 && refs.every((r) => r?.toLowerCase() === 'uncompensated'))
           ? { gateCompRef: 'uncompensated' }
           : {};
       }

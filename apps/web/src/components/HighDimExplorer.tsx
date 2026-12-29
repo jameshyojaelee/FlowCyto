@@ -14,7 +14,12 @@ import type {
 } from '@flowcyto/cyto-core';
 import { matchMarkerOntology } from '@flowcyto/cyto-data';
 import { getState } from '../store/windowManager';
-import { viewKey, type Study } from '../store/model';
+import { gatesHaveCompRef, viewKey, type Study } from '../store/model';
+import {
+  CONDITION_RULES,
+  inferConditionFromText,
+  isBaselineCondition,
+} from '../store/sampleNaming';
 import { useStudio } from '../store/workspaceStore';
 import { run, useResult } from '../store/compute';
 import type { CohortDimSample } from '../workers/engine';
@@ -47,8 +52,22 @@ const conditionRgb = (i: number) => CONDITION_COLORS[i] ?? clusterRgb(i);
 const css = (rgb: Rgb) => 'rgb(' + rgb.join(',') + ')';
 const turbo = buildColormapLut('turbo');
 function turboRgb(value: number): Rgb {
+  if (!Number.isFinite(value)) return [turbo[0], turbo[1], turbo[2]];
   const k = 3 * Math.max(0, Math.min(255, Math.round(value * 255) || 0));
   return [turbo[k], turbo[k + 1], turbo[k + 2]];
+}
+function normalizeMarkerRange(values: ArrayLike<number>): { min: number; span: number } {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return { min: 0, span: 1 };
+  if (min >= 0 && max <= 1) return { min: 0, span: 1 };
+  return { min, span: max - min || 1 };
 }
 function paintPoints(n: number, at: (row: number) => Rgb) {
   const rgba = new Uint8Array(n * 4);
@@ -103,23 +122,9 @@ function phenotype(cluster: number, zScores: number[][], medians: number[][], la
 }
 
 // ---------------------------------------------------------------------------
-// Sample conditions
+// Sample conditions (shared with StatsAndAssaysView and engine.ts via sampleNaming.ts)
 // ---------------------------------------------------------------------------
 const UNASSIGNED = 'Unassigned';
-const word = (pattern: string) => new RegExp('(?:^|[^a-z])(?:' + pattern + ')(?![a-z])', 'i');
-// Baselines come first: "unstimulated" and "untreated" must not read as treatments.
-const CONDITION_RULES: { label: string; baseline: boolean; match: RegExp }[] = [
-  {
-    label: 'Control',
-    baseline: true,
-    match: word('(?:un|non)[\\s_-]?(?:stim(?:ulated)?|treated)|control|ctrl|mock|baseline|placebo|wt|wild[\\s_-]?type'),
-  },
-  { label: 'Vehicle', baseline: true, match: word('vehicle|veh|dmso') },
-  { label: 'Healthy', baseline: true, match: word('healthy|normal|hc') },
-  { label: 'Stimulated', baseline: false, match: word('stim(?:ulated)?|activated') },
-  { label: 'Treated', baseline: false, match: word('treated|treatment|drug|inhibitor') },
-  { label: 'Disease', baseline: false, match: word('diseased?|tumou?r|cancer|infected|inflamed') },
-];
 type SampleInfo = { condition: string; donor?: string; batch?: string; saved: boolean };
 function sampleInfo({ samples, workspace }: Study, index: number): SampleInfo {
   const sample = samples[index];
@@ -149,13 +154,13 @@ function sampleInfo({ samples, workspace }: Study, index: number): SampleInfo {
     text.match(/(?:donor|patient|subj(?:ect)?|pt|hd)[_\s-]?(\d+[a-z]?)/i) ??
     text.match(/(?:^|[\s_-])D(\d+)(?:$|[\s_-])/);
   return {
-    condition: CONDITION_RULES.find((rule) => rule.match.test(text))?.label ?? UNASSIGNED,
+    condition: inferConditionFromText(text, UNASSIGNED),
     donor: donor ? 'Donor ' + donor[1] : undefined,
     saved: false,
   };
 }
-const looksLikeBaseline = (condition: string) =>
-  CONDITION_RULES.find((rule) => rule.match.test(condition))?.baseline ?? false;
+const looksLikeBaseline = (condition: string) => isBaselineCondition(condition);
+void CONDITION_RULES;
 
 // ---------------------------------------------------------------------------
 // Cohort runs. The latest run lives outside React, because promoting a cluster or changing tabs unmounts
@@ -247,7 +252,13 @@ async function runCohort(study: Study, exclude: boolean, documentId: string, con
           excluded.push(sample.name);
           continue;
         }
-        mask = (await run('evaluate', data, gates, mask, transforms)).masks.get(id);
+        mask = (
+          await run('evaluate', data, gates, mask, sample.transforms ?? transforms, {
+            compensationMatrices: study.workspace.compensationMatrices,
+            unmixingModels: study.workspace.unmixingModels,
+            ...(gatesHaveCompRef(gates) ? { uncompensatedDataset: sample.raw } : {}),
+          })
+        ).masks.get(id);
         if (!mask) throw Error('Could not evaluate the selected population in ' + sample.name);
       }
       const { condition, donor, batch } = sampleInfo(study, index);
@@ -304,8 +315,8 @@ function meanPercent(result: CohortHighDimResult, info: SampleInfo[], condition:
 const signed = (value: number | null, digits: number) =>
   value === null ? '—' : (value > 0 ? '+' : '') + num(value, digits);
 const probability = (p: number | null) => (p === null ? '—' : p < 0.001 ? p.toExponential(1) : num(p, 3));
-/** withClusters refuses a longer membership list, both now and when the workspace reopens. */
-const PROMOTE_LIMIT = 5000;
+/** Match max cohort eventsPerSample (10,000) so cohort promotion never truncates sampled events. */
+const PROMOTE_LIMIT = 10000;
 
 /** Cluster × marker z-scores. Cohort runs add phenotype and abundance cells to each row. */
 function ClusterHeatmap({
@@ -603,16 +614,31 @@ function CohortView({
   );
 
   const marker = channels.indexOf(colorBy);
-  const rgba = useMemo(
-    () =>
-      paintPoints(totalEvents, (row) => {
-        if (marker >= 0) return turboRgb(concat.data[row * channels.length + marker]);
-        if (colorBy === '@sample') return clusterRgb(sampleIndices[row]);
-        if (colorBy === '@condition') return conditionRgb(conditions.indexOf(info[sampleIndices[row]].condition));
-        return clusterRgb(clusterIds[row]);
-      }),
-    [totalEvents, marker, concat, channels, colorBy, sampleIndices, conditions, info, clusterIds],
-  );
+  const rgba = useMemo(() => {
+    let min = 0;
+    let span = 1;
+    if (marker >= 0) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      const stride = channels.length;
+      for (let i = 0; i < totalEvents; i++) {
+        const v = concat.data[i * stride + marker];
+        if (!Number.isFinite(v)) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi) && (lo < 0 || hi > 1)) {
+        min = lo;
+        span = hi - lo || 1;
+      }
+    }
+    return paintPoints(totalEvents, (row) => {
+      if (marker >= 0) return turboRgb((concat.data[row * channels.length + marker] - min) / span);
+      if (colorBy === '@sample') return clusterRgb(sampleIndices[row]);
+      if (colorBy === '@condition') return conditionRgb(conditions.indexOf(info[sampleIndices[row]].condition));
+      return clusterRgb(clusterIds[row]);
+    });
+  }, [totalEvents, marker, concat, channels, colorBy, sampleIndices, conditions, info, clusterIds]);
   const facets = useMemo(() => {
     if (!split) return ALL_POINTS;
     const groups = conditions
@@ -1031,12 +1057,13 @@ export function HighDimExplorer() {
     [selected, select] = useState(0);
   const [config, set] = useState({ method, cluster, n, channels, id: s.gateId });
   const mask = s.mask(config.id);
+  const activeTransforms = s.sample.transforms ?? study.workspace.transforms;
   const { value, error } = useResult(
     async () =>
       s.ev && (config.id === 'root' || mask)
-        ? run('dim', data, config.channels, config.n, config.method, config.cluster, mask)
+        ? run('dim', data, config.channels, config.n, config.method, config.cluster, mask, activeTransforms)
         : undefined,
-    [data, config, mask, !!s.ev],
+    [data, config, mask, !!s.ev, activeTransforms],
   );
   // Cluster numbers from one mode mean nothing in the other.
   const show = (next: typeof view) => {
@@ -1050,12 +1077,14 @@ export function HighDimExplorer() {
     if (!value) return undefined;
     const { clusters, embedding } = value;
     if (marker < 0) return paintPoints(clusters.clusterIds.length, (i) => clusterRgb(clusters.clusterIds[i]));
+    const ch = data.channels[marker];
     const expression = transformColumn(
       Float32Array.from(embedding.sampleIndices, (event) => data.columns[marker][event]),
-      defaultTransformForChannel(data.channels[marker], data.modality),
+      activeTransforms[ch.name] ?? defaultTransformForChannel(ch, data.modality),
     );
-    return paintPoints(expression.length, (i) => turboRgb(expression[i]));
-  }, [value, marker, data]);
+    const { min, span } = normalizeMarkerRange(expression);
+    return paintPoints(expression.length, (i) => turboRgb((expression[i] - min) / span));
+  }, [value, marker, data, activeTransforms]);
 
   // Cohort runs need every marker in every sample.
   const members = cohortMembers(study);

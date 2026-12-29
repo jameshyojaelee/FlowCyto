@@ -1613,18 +1613,24 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
                 warnings.push(`Skipped uninvertible matrix "${m.name}": ${err instanceof Error ? err.message : String(err)}`);
               }
             }
+            if (wsp.unmixingModels && wsp.unmixingModels.length > 0) {
+              workspace.unmixingModels.push(...wsp.unmixingModels);
+            }
           } catch (err) {
             warnings.push(`Could not parse WSP "${wspEntry[0]}": ${err instanceof Error ? err.message : String(err)}`);
           }
         }
         for (const [k, data] of gmlEntries) {
-          if (workspace.gates.length > 0) break;
+          if (workspace.gates.length > 0 && workspace.unmixingModels.length > 0) break;
           const xmlText = decoder.decode(data);
           if (!xmlText.includes('Gating-ML') && !xmlText.includes('Gate')) continue;
           try {
             const gml = parseGatingMl(xmlText);
-            workspace.gates = gml.gates;
+            if (workspace.gates.length === 0) workspace.gates = gml.gates;
             workspace.transforms = { ...workspace.transforms, ...gml.transforms };
+            if (workspace.unmixingModels.length === 0 && gml.unmixingModels && gml.unmixingModels.length > 0) {
+              workspace.unmixingModels.push(...gml.unmixingModels);
+            }
           } catch (err) {
             warnings.push(`Skipped XML "${k}": ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -1639,6 +1645,10 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
                 parsedWs.compensationMatrices.length > 0
                   ? parsedWs.compensationMatrices
                   : workspace.compensationMatrices,
+              unmixingModels:
+                parsedWs.unmixingModels.length > 0
+                  ? parsedWs.unmixingModels
+                  : workspace.unmixingModels,
               transforms: { ...workspace.transforms, ...parsedWs.transforms },
             };
           } catch (err) {

@@ -32,7 +32,8 @@ export function isValidTransform(spec: TransformSpec): boolean {
         return false;
     } else if (spec.type === 'logicle' || spec.type === 'hyperlog') {
       const { T, W, M, A } = spec;
-      const minWOk = spec.type === 'hyperlog' ? W > 0 : W >= 0;
+      const isHyperlog = spec.type === 'hyperlog';
+      const minWOk = isHyperlog ? W > 0 : W >= 0;
       if (
         !Number.isFinite(T) ||
         !(T > 0) ||
@@ -44,8 +45,13 @@ export function isValidTransform(spec: TransformSpec): boolean {
         !Number.isFinite(A)
       )
         return false;
-      if (!(2 * W < M - 1e-6)) return false;
-      if (A < -W - 1e-9 || A > M - 2 * W - 1e-6) return false;
+      if (isHyperlog) {
+        if (2 * W > M + 1e-9) return false;
+        if (A < -W - 1e-9 || A > M - 2 * W + 1e-9) return false;
+      } else {
+        if (!(2 * W < M - 1e-6)) return false;
+        if (A < -W - 1e-9 || A > M - 2 * W - 1e-6) return false;
+      }
       if ((M + A) * Math.LN10 > 350) return false;
     }
     generateAxisTicks(spec);
@@ -84,7 +90,7 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
 
   const apply = (value: TransformSpec, drag = false) => {
     if (!isValidTransform(value)) return false;
-    setView({ ...view, [key]: value }, drag);
+    setView({ ...view, [key]: value }, drag, true);
     return true;
   };
   const choices: Record<TransformSpec['type'], TransformSpec> = {
@@ -228,9 +234,11 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
     arcsinh: 'Asinh',
   }[spec.type];
   const maxLogicleW =
-    spec.type === 'logicle' || spec.type === 'hyperlog'
-      ? Math.max(0.05, Math.floor((Math.min(spec.M / 2, (spec.M - spec.A) / 2) - 0.05) * 100) / 100)
-      : 1;
+    spec.type === 'hyperlog'
+      ? Math.max(0.01, Math.floor(Math.min(spec.M / 2, (spec.M - spec.A) / 2) * 100) / 100)
+      : spec.type === 'logicle'
+        ? Math.max(0.05, Math.floor((Math.min(spec.M / 2, (spec.M - spec.A) / 2) - 0.05) * 100) / 100)
+        : 1;
   return (
     <details
       ref={detailsRef}
@@ -279,14 +287,27 @@ export function AxisScale({ axis, disabled = false }: { axis: 'x' | 'y'; disable
             {rangeField(
               'W',
               spec.W,
-              Math.max(spec.type === 'hyperlog' ? 0.05 : 0, -spec.A),
+              Math.max(spec.type === 'hyperlog' ? 0.01 : 0, -spec.A),
               maxLogicleW,
-              0.05,
+              spec.type === 'hyperlog' ? 0.01 : 0.05,
               maxLogicleW,
             )}
             {field('T', spec.T, 1e-8, 1e12)}
-            {field('M', spec.M, Math.max(0.5, Number((2 * spec.W + 0.1).toFixed(2))), 12)}
-            {field('A', spec.A, -spec.W, Math.max(-spec.W, Number((spec.M - 2 * spec.W - 0.05).toFixed(2))))}
+            {field(
+              'M',
+              spec.M,
+              Math.max(0.5, Number((2 * spec.W + (spec.type === 'hyperlog' ? 0 : 0.1)).toFixed(4))),
+              12,
+            )}
+            {field(
+              'A',
+              spec.A,
+              -spec.W,
+              Math.max(
+                -spec.W,
+                Number((spec.M - 2 * spec.W - (spec.type === 'hyperlog' ? 0 : 0.05)).toFixed(4)),
+              ),
+            )}
           </>
         )}
         {spec.type === 'arcsinh' && (

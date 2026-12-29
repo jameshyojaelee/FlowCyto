@@ -333,6 +333,17 @@ export function computePopulationStats(
     evaluation?: GateEvaluationResult;
     includeRoot?: boolean;
     gMfiMode?: 'strict' | 'positive_only';
+    compensationMatrices?: Parameters<typeof evaluateGateDag>[2] extends infer O
+      ? O extends { compensationMatrices?: infer C }
+        ? C
+        : never
+      : never;
+    unmixingModels?: Parameters<typeof evaluateGateDag>[2] extends infer O
+      ? O extends { unmixingModels?: infer U }
+        ? U
+        : never
+      : never;
+    uncompensatedDataset?: FcsDataset;
   } = {},
 ): PopulationStats[] {
   const evaluation =
@@ -340,6 +351,9 @@ export function computePopulationStats(
     evaluateGateDag(dataset, gates, {
       transforms: options.transforms,
       rootMask: options.rootMask,
+      compensationMatrices: options.compensationMatrices,
+      unmixingModels: options.unmixingModels,
+      uncompensatedDataset: options.uncompensatedDataset,
     });
   const effectiveRootMask = options.rootMask ?? evaluation.rootMask ?? null;
 

@@ -6,13 +6,17 @@ import {
   resolveChannelIndex,
   defaultTransformForChannel,
   type ColormapName,
+  type CompensationMatrix,
   type PlotExportOptions,
   type PlotGateAnnotation,
   type FcsDataset,
   type GateNode,
   type QuadrantGateNode,
+  type SpectralUnmixingModel,
+  type TransformSpec,
 } from '@flowcyto/cyto-core';
 import type { Sample, Layout, View } from '../store/model';
+import { resolveEvalContext } from './evalContext';
 
 type Panel = { ds: FcsDataset; options: PlotExportOptions };
 
@@ -21,6 +25,9 @@ export interface FigureConfig {
   widthMm?: number;
   colormap?: ColormapName;
   axisLabelMode?: 'both' | 'stain' | 'channel';
+  transforms?: Record<string, TransformSpec>;
+  compensationMatrices?: readonly CompensationMatrix[];
+  unmixingModels?: readonly SpectralUnmixingModel[];
 }
 
 const w = 480;
@@ -153,6 +160,7 @@ export function figure(
   exclude: boolean,
   format: 'preview' | 'svg' | 'pdf',
   config: FigureConfig = {},
+  transforms?: Record<string, TransformSpec>,
 ) {
   if (!samples.length) {
     throw Error('No samples available to render figure');
@@ -160,11 +168,32 @@ export function figure(
   const { marker, panels, view, overlay, dark } = layout;
   const evalCache = new Map<Sample, ReturnType<typeof evaluateGateDag>>();
 
+  function transformsForSample(s: Sample): Record<string, TransformSpec> {
+    return {
+      [view.x]: view.tx,
+      [view.y]: view.ty,
+      ...(s.transforms ?? {}),
+      ...(config.transforms ?? {}),
+      ...(transforms ?? {}),
+    };
+  }
+
   function evalSample(s: Sample) {
     let cached = evalCache.get(s);
     if (!cached) {
       const rootMask = exclude ? s.qc.mask : undefined;
-      cached = evaluateGateDag(s.data, s.gates, { rootMask });
+      const ctx = resolveEvalContext(s.data, {
+        compensationMatrices: config.compensationMatrices,
+        unmixingModels: config.unmixingModels,
+        uncompensatedDataset: s.raw,
+      });
+      cached = evaluateGateDag(s.data, s.gates, {
+        rootMask,
+        transforms: transformsForSample(s),
+        compensationMatrices: ctx?.compensationMatrices,
+        unmixingModels: ctx?.unmixingModels,
+        uncompensatedDataset: ctx?.uncompensatedDataset ?? s.raw,
+      });
       evalCache.set(s, cached);
     }
     return cached;
@@ -182,6 +211,7 @@ export function figure(
     const s = samples[safeSampleIdx];
     const ds = s.data;
     const ev = evalSample(s);
+    const sampleTransforms = transformsForSample(s);
     const g = gateId !== 'root' ? s.gates.find((node) => node.id === gateId) : undefined;
 
     const resolvedMarker = pickSafeChannel(ds, marker, 0);
@@ -191,14 +221,14 @@ export function figure(
     const yIdx = resolvedY !== undefined ? resolveChannelIndex(ds, resolvedY) : undefined;
 
     const xTx =
-      !histogram && resolvedX === view.x
+      resolvedX === view.x
         ? view.tx
-        : defaultTransformForChannel(ds.channels[xIdx], ds.modality);
+        : (sampleTransforms[resolvedX] ?? defaultTransformForChannel(ds.channels[xIdx], ds.modality));
     const yTx =
       !histogram && resolvedY !== undefined
         ? resolvedY === view.y
           ? view.ty
-          : defaultTransformForChannel(ds.channels[yIdx!], ds.modality)
+          : (sampleTransforms[resolvedY] ?? defaultTransformForChannel(ds.channels[yIdx!], ds.modality))
         : undefined;
 
     const plotType: PlotExportOptions['plotType'] = histogram

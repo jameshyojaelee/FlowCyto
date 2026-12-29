@@ -1,5 +1,6 @@
 import * as c from '@flowcyto/cyto-core';
 import type { Sample } from '../store/model';
+import { resolveEvalContext, type EvalContext } from './evalContext';
 
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
@@ -51,17 +52,28 @@ function alignWspSampleName(wsp: string, fcsFileName: string): string {
     .replace(/(<SampleNode\b[^>]*\bname=")[^"]*(")/i, `$1${safeAttr}$2`);
 }
 
+function isDatasetTransformedFromRaw(data: c.FcsDataset, raw: c.FcsDataset): boolean {
+  if (
+    data.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
+    data.keywords.FLOWCYTO_UNMIXED?.toLowerCase() === 'true' ||
+    Boolean(c.getCytoNormProvenance(data))
+  ) {
+    return true;
+  }
+  const nonClusterData = data.channels.filter((ch) => !ch.name.startsWith('Cluster_')).length;
+  const nonClusterRaw = raw.channels.filter((ch) => !ch.name.startsWith('Cluster_')).length;
+  if (nonClusterData !== nonClusterRaw) return true;
+  return !raw.columns.every((rawCol, idx) => data.columns[idx] === rawCol);
+}
+
 export function python(data: c.FcsDataset, raw: c.FcsDataset, wsp: string) {
   const fcsFileName = 'sample.fcs';
   const bundle = c.exportPythonHandoff(data, { fcsFileName, wspFileName: 'workspace.wsp' });
   const alignedWsp = alignWspSampleName(wsp, fcsFileName);
-  // Write unmixed dataset when spectral unmixing altered channel layout; otherwise retain raw + spillover
-  const fcsSource =
-    data.channels.length !== raw.channels.length
-      ? data
-      : raw.spillover || !data.spillover
-        ? raw
-        : { ...raw, spillover: data.spillover };
+  // Export the active compensated/unmixed/aligned dataset whenever data differs from raw
+  // so sample.fcs matches events.csv without stale $SPILLOVER contradictions.
+  const sourceDs = isDatasetTransformedFromRaw(data, raw) ? data : raw;
+  const fcsSource: c.FcsDataset = { ...sourceDs, extraDatasets: undefined };
   const files = {
     'events.csv': bundle.eventsCsv,
     'metadata.json': bundle.metadataJson,
@@ -78,13 +90,37 @@ export function python(data: c.FcsDataset, raw: c.FcsDataset, wsp: string) {
   ]);
 }
 
-export function groupStats(samples: Sample[], channel: string, exclude: boolean) {
+export function groupStats(
+  samples: Sample[],
+  channel: string,
+  exclude: boolean,
+  transforms?: Record<string, c.TransformSpec>,
+  evalContext?: Pick<EvalContext, 'compensationMatrices' | 'unmixingModels'>,
+) {
   const meta = new Map<string, { name: string; parentId: string | null }>();
   const group = samples
     .filter((s) => s.role === 'sample')
-    .map(({ name, data, gates, qc }) => {
+    .map(({ name, raw, data, gates, qc, transforms: sampleTx }) => {
       const rootMask = exclude ? qc.mask : undefined;
-      const stats = c.computePopulationStats(data, gates, { rootMask, channels: [channel] });
+      const effTx = transforms ?? sampleTx;
+      const ctx = resolveEvalContext(data, {
+        compensationMatrices: evalContext?.compensationMatrices,
+        unmixingModels: evalContext?.unmixingModels,
+        uncompensatedDataset: raw,
+      });
+      const evaluation = c.evaluateGateDag(data, gates, {
+        rootMask,
+        transforms: effTx,
+        compensationMatrices: ctx?.compensationMatrices,
+        unmixingModels: ctx?.unmixingModels,
+        uncompensatedDataset: ctx?.uncompensatedDataset ?? raw,
+      });
+      const stats = c.computePopulationStats(data, gates, {
+        rootMask,
+        channels: [channel],
+        transforms: effTx,
+        evaluation,
+      });
       const values = new Map<string, number[]>();
       for (const row of stats) {
         if (!meta.has(row.gateId)) {
@@ -201,6 +237,9 @@ export interface FcsExportOptions {
   excludeQc?: boolean;
   rawEvents?: boolean;
   sampleLabel?: string;
+  compensationMatrices?: readonly c.CompensationMatrix[];
+  unmixingModels?: readonly c.SpectralUnmixingModel[];
+  spillover?: c.SpilloverMatrixData;
 }
 
 export interface FcsExportResult {
@@ -238,16 +277,28 @@ export function fcsExport(
 
   let mask: Uint8Array | null = rootMask;
   if (gateId) {
-    const ev = c.evaluateGateDag(data, gates, { transforms, rootMask });
+    const ctx = resolveEvalContext(data, {
+      compensationMatrices: options.compensationMatrices,
+      unmixingModels: options.unmixingModels,
+      uncompensatedDataset: raw,
+    });
+    const ev = c.evaluateGateDag(data, gates, {
+      transforms,
+      rootMask,
+      compensationMatrices: ctx?.compensationMatrices,
+      unmixingModels: ctx?.unmixingModels,
+      uncompensatedDataset: ctx?.uncompensatedDataset ?? raw,
+    });
     mask = ev.masks.get(gateId) ?? rootMask;
   }
 
-  const baseDs = rawEvents ? raw : data;
-  const isCompensated =
-    !rawEvents &&
-    (data !== raw ||
-      data.keywords.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
-      data.channels.length !== raw.channels.length);
+  const baseDs: c.FcsDataset =
+    rawEvents && !raw.spillover && options.spillover
+      ? { ...raw, spillover: options.spillover }
+      : rawEvents
+        ? raw
+        : data;
+  const isCompensated = !rawEvents && isDatasetTransformedFromRaw(data, raw);
 
   const sampleStem = sanitizeFileSlug(options.sampleLabel || raw.sampleName || 'sample', 'sample');
   const gateSlug = gateNode ? `_${sanitizeFileSlug(gateNode.name, gateId ?? 'gate')}` : '';
@@ -255,7 +306,7 @@ export function fcsExport(
   const modeSlug = rawEvents ? '_raw' : isCompensated ? '_comp' : '';
   const fileName = `${sampleStem}${gateSlug}${qcSlug}${modeSlug}.fcs`;
 
-  const subset =
+  const subset: c.FcsDataset =
     mask || gateNode || excludeQc
       ? c.subsetDataset(baseDs, mask, {
           gateName: gateNode?.name,
@@ -263,7 +314,15 @@ export function fcsExport(
           qcExcluded: excludeQc,
           sampleName: fileName,
         })
-      : { ...baseDs, sampleName: fileName };
+      : {
+          ...baseDs,
+          extraDatasets: undefined,
+          sampleName: fileName,
+          keywords: {
+            ...baseDs.keywords,
+            $FIL: fileName,
+          },
+        };
 
   const bytes = c.writeFcs(subset, { version: 'FCS3.1' });
   return {
@@ -283,6 +342,8 @@ export interface BatchFcsExportResult {
   fileName: string;
   sampleCount: number;
   totalEvents: number;
+  skippedSamples: string[];
+  warnings: string[];
 }
 
 /**
@@ -299,21 +360,27 @@ export function batchFcsExport(
   if (targets.length === 0) {
     throw new Error('No samples loaded to export');
   }
+  const requestedGateId = options.gateId && options.gateId !== 'root' ? options.gateId : null;
   const usedNames = new Set<string>();
   const entries: Array<{ name: string; data: Uint8Array }> = [];
+  const skippedSamples: string[] = [];
+  const warnings: string[] = [];
   let totalEvents = 0;
   let sharedGateSlug = '';
+  let anyCompensated = false;
 
   for (const sm of targets) {
-    const gateId =
-      options.gateId && options.gateId !== 'root' && sm.gates.some((g) => g.id === options.gateId)
-        ? options.gateId
-        : null;
-    const res = fcsExport(sm.data, sm.raw, sm.gates, transforms, sm.qc.mask, {
+    const label = sm.name || sm.fileName || sm.raw.sampleName;
+    if (requestedGateId && !sm.gates.some((g) => g.id === requestedGateId)) {
+      skippedSamples.push(label);
+      continue;
+    }
+    const res = fcsExport(sm.data, sm.raw, sm.gates, sm.transforms ?? transforms, sm.qc.mask, {
       ...options,
-      gateId,
-      sampleLabel: sm.name || sm.fileName || sm.raw.sampleName,
+      gateId: requestedGateId,
+      sampleLabel: label,
     });
+    if (res.compensated) anyCompensated = true;
     if (!sharedGateSlug && res.gateName) {
       sharedGateSlug = `_${sanitizeFileSlug(res.gateName, 'gated')}`;
     }
@@ -329,12 +396,28 @@ export function batchFcsExport(
     totalEvents += res.eventCount;
   }
 
-  const modeSlug = options.rawEvents ? '_raw' : '_comp';
+  if (entries.length === 0) {
+    throw new Error(
+      requestedGateId
+        ? `No samples contain gate "${requestedGateId}"`
+        : 'No samples available to export',
+    );
+  }
+
+  if (skippedSamples.length > 0 && requestedGateId) {
+    warnings.push(
+      `Skipped ${skippedSamples.length} sample${skippedSamples.length === 1 ? '' : 's'} missing gate "${requestedGateId}": ${skippedSamples.join(', ')}`,
+    );
+  }
+
+  const modeSlug = options.rawEvents ? '_raw' : anyCompensated ? '_comp' : '';
   const qcSlug = options.excludeQc ? '_qc' : '';
   return {
     bytes: c.createZipArchive(entries),
     fileName: `flowcyto-fcs${sharedGateSlug}${qcSlug}${modeSlug}.zip`,
     sampleCount: entries.length,
     totalEvents,
+    skippedSamples,
+    warnings,
   };
 }

@@ -824,6 +824,16 @@ export function assertValidCytoNormModel(model: unknown): asserts model is CytoN
   }
 }
 
+const CYTONORM_PROVENANCE_SYM = Symbol.for('flowcyto.cytonorm.provenance');
+
+export function getCytoNormProvenance(
+  dataset: FcsDataset,
+): { batchId: string; seed: number } | undefined {
+  return (dataset as unknown as Record<symbol, { batchId: string; seed: number } | undefined>)[
+    CYTONORM_PROVENANCE_SYM
+  ];
+}
+
 /**
  * Normalize one sample with its batch's splines. The input is not modified: normalized channels get
  * new buffers in raw units, and all other columns and channel metadata are carried over by reference.
@@ -907,13 +917,19 @@ export function applyCytoNorm(
   columnIdx.forEach((idx, j) => {
     columns[idx] = dst[j];
   });
+  const outDataset: FcsDataset = {
+    ...dataset,
+    channels: dataset.channels.map((c) => ({ ...c })),
+    keywords: { ...dataset.keywords },
+    columns,
+  };
+  Object.defineProperty(outDataset, CYTONORM_PROVENANCE_SYM, {
+    value: { batchId, seed: model.seed },
+    enumerable: false,
+    configurable: true,
+  });
   return {
-    dataset: {
-      ...dataset,
-      channels: dataset.channels.map((c) => ({ ...c })),
-      keywords: { ...dataset.keywords },
-      columns,
-    },
+    dataset: outDataset,
     clusterAssignments,
     channelShifts,
   };

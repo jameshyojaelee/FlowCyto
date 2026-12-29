@@ -14,19 +14,28 @@ import type { jobs } from '../workers/engine';
 
 export function CompensationEditor() {
   const s = useStudio(),
-    { study } = s,
-    { model } = study;
+    { study } = s;
+  const embeddedModel = !study.model ? s.sample.raw.spectralModel : undefined;
+  const model = study.model ?? embeddedModel;
   const [spread, toggle] = useState(false);
   let comp: CompensationMatrix | undefined = study.comp;
   let compError: string | undefined;
-  if (!comp && s.sample.raw.spillover) {
+  if (!model && !comp && s.sample.raw.spillover) {
     try {
       comp = buildCompensationMatrix(s.sample.raw.spillover);
     } catch (e) {
       compError = e instanceof Error ? e.message : String(e);
     }
   }
-  const rawSpillover = !comp && compError ? s.sample.raw.spillover : undefined;
+  const rawSpillover = !model && !comp && compError ? s.sample.raw.spillover : undefined;
+  const hasSingleStainControls = study.samples.some((sm) => sm.role === 'single_stain');
+  const hasAfSignature = Boolean(
+    model &&
+      (model.includeAutofluorescence ||
+        model.autofluorescenceSignature?.length === model.detectors.length ||
+        (model.autofluorescenceSignatures && model.autofluorescenceSignatures.length > 0)),
+  );
+  const canToggleAf = Boolean(model && (hasSingleStainControls || hasAfSignature));
   const ssm = useResult(
     async () => (spread && comp ? (comp.ssm ?? (await run('ssm', study, comp))) : undefined),
     [study, spread],
@@ -126,15 +135,27 @@ export function CompensationEditor() {
                     {solver.toUpperCase()}
                   </button>
                 ))}
-                <label>
+                <label
+                  title={
+                    canToggleAf
+                      ? 'Include or exclude Autofluorescence signature during spectral unmixing'
+                      : 'Autofluorescence extraction requires single-stain + unstained controls or an embedded AF signature'
+                  }
+                >
                   <input
                     data-testid="af-toggle"
                     type="checkbox"
+                    disabled={!canToggleAf}
                     checked={model.includeAutofluorescence}
                     onChange={(e) => update({ af: e.target.checked, solver: model.method })}
                   />
                   Autofluorescence Extraction
                 </label>
+                {embeddedModel && !study.model && (
+                  <button className="primary" onClick={() => update(embeddedModel)}>
+                    Apply embedded spectral model
+                  </button>
+                )}
                 <code>
                   Mean RMS residual{' '}
                   {Number.isFinite(s.sample.residual) ? num(s.sample.residual!, 2) : 'n/a'}
@@ -237,50 +258,92 @@ export function CompensationEditor() {
                 )}
               </div>
             </section>
-            {model && (
-              <section className="card blockPanel">
-                <h2>Emission signatures</h2>
-                <svg viewBox="0 0 420 300" width="100%">
-                  {cols.map((k, j) => (
-                    <polyline
-                      key={k}
-                      fill="none"
-                      stroke={colors[j]}
-                      strokeWidth="2.5"
-                      points={model.signatures
-                        .map((r, i) => [18 + 25 * i, 257 - 231 * r[j]].join(','))
-                        .join(' ')}
-                    />
-                  ))}
-                  {rows.map((k, i) => (
-                    <text
-                      key={k}
-                      x={18 + i * 25}
-                      y="279"
-                      fontSize="9"
-                      textAnchor="middle"
-                      fill="currentColor"
-                    >
-                      {k.split('-')[0]}
-                    </text>
-                  ))}
-                </svg>
-                <div className="row wrap">
-                  {cols.map((k, j) => (
-                    <b key={k} style={{ color: colors[j] }}>
-                      {k}
-                    </b>
-                  ))}
-                </div>
-              </section>
-            )}
+            {model && (() => {
+              const detectorCount = rows.length;
+              const svgWidth = detectorCount > 24 ? 720 : 420;
+              const svgHeight = 300;
+              const padLeft = 20;
+              const padRight = 20;
+              const plotW = svgWidth - padLeft - padRight;
+              const xAt = (i: number) =>
+                detectorCount <= 1 ? svgWidth / 2 : padLeft + (i / (detectorCount - 1)) * plotW;
+              let maxSig = 1;
+              for (const row of model.signatures) {
+                for (const val of row) {
+                  if (Number.isFinite(val) && val > maxSig) maxSig = val;
+                }
+              }
+              const yAt = (val: number) => {
+                const norm = Number.isFinite(val) ? Math.max(-0.05, Math.min(1.05, val / maxSig)) : 0;
+                return 257 - 231 * norm;
+              };
+              const labelStep = Math.max(1, Math.ceil(detectorCount / 16));
+              return (
+                <section className="card blockPanel">
+                  <h2>
+                    Emission signatures ({detectorCount} detectors × {cols.length} endmembers)
+                  </h2>
+                  <svg viewBox={`0 0 ${svgWidth} ${svgHeight}`} width="100%">
+                    {cols.map((k, j) => (
+                      <polyline
+                        key={k}
+                        fill="none"
+                        stroke={spectralColor(j)}
+                        strokeWidth={detectorCount > 32 ? '1.8' : '2.5'}
+                        points={model.signatures
+                          .map((r, i) => [xAt(i).toFixed(1), yAt(r[j]).toFixed(1)].join(','))
+                          .join(' ')}
+                      />
+                    ))}
+                    {rows.map((k, i) => {
+                      const showLabel =
+                        i % labelStep === 0 || (i === detectorCount - 1 && detectorCount - 1 - Math.floor((detectorCount - 1) / labelStep) * labelStep >= Math.ceil(labelStep / 2));
+                      if (!showLabel) return null;
+                      return (
+                        <text
+                          key={k}
+                          x={xAt(i)}
+                          y="279"
+                          fontSize="9"
+                          textAnchor="middle"
+                          fill="currentColor"
+                        >
+                          {k.split('-')[0].split(' ')[0]}
+                        </text>
+                      );
+                    })}
+                  </svg>
+                  <div className="row wrap">
+                    {cols.map((k, j) => (
+                      <b key={k} style={{ color: spectralColor(j) }}>
+                        {k}
+                      </b>
+                    ))}
+                  </div>
+                </section>
+              );
+            })()}
           </div>
         </>
       )}
     </div>
   );
 }
-const colors = ['#8b68ad', '#37836d', '#b57025', '#c5516a', '#5475ad'];
+const SPECTRAL_COLORS = [
+  '#0072b2',
+  '#d55e00',
+  '#009e73',
+  '#cc79a7',
+  '#e69f00',
+  '#56b4e9',
+  '#8b68ad',
+  '#b57025',
+  '#c5516a',
+  '#37836d',
+  '#66a61e',
+  '#636363',
+];
+export const spectralColor = (index: number) => SPECTRAL_COLORS[index % SPECTRAL_COLORS.length];
 function Preview({
   comp,
   pair,

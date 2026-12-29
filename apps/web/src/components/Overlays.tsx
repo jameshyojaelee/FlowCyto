@@ -788,9 +788,11 @@ export function AiConsoleDrawer() {
                       .replace(/_/g, ' ')
                       .replace(/^./, (ch) => ch.toUpperCase());
                   const fmtVal = (key: string, val: unknown) =>
-                    key === 'goodEventFraction' && typeof val === 'number'
-                      ? num(val * 100, 1) + '%'
-                      : String(val);
+                    typeof val === 'number' && !Number.isFinite(val)
+                      ? 'n/a'
+                      : key === 'goodEventFraction' && typeof val === 'number'
+                        ? num(val * 100, 1) + '%'
+                        : String(val);
                   return v === undefined ? null : Array.isArray(v) &&
                     v.length > 0 &&
                     v[0] &&
