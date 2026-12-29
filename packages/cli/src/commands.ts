@@ -2136,8 +2136,26 @@ export async function runCli(argv: string[]): Promise<number> {
       const sampleAbs = path.resolve(positionals[0]);
       const detectors = ds.channels.filter((c) => !c.isScatterOrTime).map((c) => c.name);
       const ctrlFiles = listFcsFiles(controlsDir, { recursive: true, includeAcs: false });
-      let unstained: FcsDataset | undefined;
-      const singleStains: Record<string, FcsDataset> = {};
+
+      interface ControlCandidate {
+        file: string;
+        base: string;
+        lowerBase: string;
+        ds: FcsDataset;
+        role: ReturnType<typeof classifySampleRole>;
+        isExplicitControl: boolean;
+        isCells: boolean;
+        isBeads: boolean;
+      }
+
+      const unstainedCandidates: ControlCandidate[] = [];
+      const stainCandidates: ControlCandidate[] = [];
+      const controlsDirLower = path.basename(path.resolve(controlsDir)).toLowerCase();
+      const dirIsDedicatedControls =
+        /(?:reference[\s_-]*group|(?:bead|cell|single|comp|spectral)[\s_-]*controls?|controls?|single[\s_-]*stains?)/i.test(
+          controlsDirLower,
+        );
+
       for (const f of ctrlFiles) {
         if (path.resolve(f) === sampleAbs) continue;
         const base = path.basename(f, path.extname(f));
@@ -2161,32 +2179,119 @@ export async function runCli(argv: string[]): Promise<number> {
           continue;
         }
         const role = classifySampleRole(ctrlDs);
+        const parentDirLower = path.basename(path.dirname(path.resolve(f))).toLowerCase();
+        const inControlSubdir =
+          /(?:reference[\s_-]*group|(?:bead|cell|single|comp|spectral)[\s_-]*controls?|single[\s_-]*stains?)/i.test(
+            parentDirLower,
+          );
+        const isCells = /\(\s*cells?\s*\)|(?:^|[\s_-])cells?(?:[\s_-]+raw)?$/i.test(lowerBase);
+        const isBeads = /\(\s*beads?\s*\)|(?:^|[\s_-])beads?(?:[\s_-]+raw)?$/i.test(lowerBase);
+
         if (
           role === 'unstained' ||
           lowerBase.includes('unstained') ||
-          /(?:^|[\s_-])(?:af(?:[-_]?\d+)?|autofluorescence)(?:$|[\s_-])/i.test(lowerBase)
+          cytoCore.isAutofluorescenceName(base)
         ) {
-          if (!unstained) unstained = ctrlDs;
+          unstainedCandidates.push({
+            file: f,
+            base,
+            lowerBase,
+            ds: ctrlDs,
+            role,
+            isExplicitControl: true,
+            isCells,
+            isBeads,
+          });
           continue;
         }
         if (role === 'fmo' || /(?:^|[^a-z])fmo(?:$|[^a-z])/i.test(lowerBase)) {
           continue;
         }
-        // Skip obvious biological tubes when scanning a shared folder
+        // Skip universal positive-carrier calibration bead tubes and gating helper tubes (e.g. Dead_cells_for_gating)
         if (
-          role === 'sample' &&
-          /(?:healthy|stimulated|donor|patient|pbmc|sample)/i.test(lowerBase) &&
-          !/(?:ref|comp|single|bead|ctrl|control)/i.test(lowerBase)
+          /biolegend[\s_-]+positive[\s_-]+beads|universal[\s_-]+(?:positive|negative)[\s_-]+beads|for[\s_-]+gating/i.test(
+            lowerBase,
+          )
         ) {
           continue;
         }
-        const fluorName =
-          base
-            .replace(/^Reference\s+Group[-_\s]*[A-Z]\d+[\s_-]+/i, '')
-            .replace(/^(?:spectral[\s_-]*ref|single[\s_-]*(?:stain|color)|comp|ref|ctrl|control)[\s_-]+/i, '')
-            .replace(/[\s_-]*(?:\(?(?:beads?|cells?)\)?|raw|ctrl|control|ref)$/i, '')
-            .trim() || base;
-        singleStains[fluorName] = ctrlDs;
+
+        const isExplicitControl =
+          role === 'single_stain' ||
+          inControlSubdir ||
+          /^reference\s+group/i.test(base) ||
+          /(?:^|[\s_-])(?:spectral[\s_-]*ref|single[\s_-]*(?:stain|color)|comp|ref|ctrl|control)(?:$|[\s_-])/i.test(
+            lowerBase,
+          ) ||
+          /ctrl$/i.test(lowerBase) ||
+          isCells ||
+          isBeads;
+
+        // Skip obvious biological tubes when scanning a shared folder
+        if (
+          !isExplicitControl &&
+          role === 'sample' &&
+          /(?:healthy|stimulated|donor|patient|pbmc|sample|tumor|spleen|liver|lung|blood|buffy|mock|pbs|pdt|dead[\s_-]*cells)/i.test(
+            lowerBase,
+          )
+        ) {
+          continue;
+        }
+
+        stainCandidates.push({
+          file: f,
+          base,
+          lowerBase,
+          ds: ctrlDs,
+          role,
+          isExplicitControl,
+          isCells,
+          isBeads,
+        });
+      }
+
+      // In mixed sample+control directories (e.g. zenodo_17457137/files/ or zenodo_21507492/20260312/),
+      // if explicit reference/control files are present alongside unlabeled biological tubes, keep ONLY
+      // the explicit controls so multi-color samples are never ingested as single-stain fluorophores!
+      const explicitStains = stainCandidates.filter((c) => c.isExplicitControl);
+      const selectedStains =
+        explicitStains.length > 0 && !dirIsDedicatedControls ? explicitStains : stainCandidates;
+
+      // Prefer cell unstained over bead/generic unstained (e.g. G06 Unstained Cells over A01 Unstained Raw)
+      let unstained: FcsDataset | undefined;
+      let unstainedBeads: FcsDataset | undefined;
+      if (unstainedCandidates.length > 0) {
+        const cellUnst = unstainedCandidates.find((c) => c.isCells && !c.isBeads);
+        const beadUnst = unstainedCandidates.find((c) => c.isBeads || (!c.isCells && c !== cellUnst));
+        unstained = (cellUnst ?? unstainedCandidates[0]).ds;
+        if (beadUnst && beadUnst.ds !== unstained) {
+          unstainedBeads = beadUnst.ds;
+        }
+      }
+
+      const normalizeFluorName = (base: string): string =>
+        base
+          .replace(/^Reference\s+Group[-_\s]*/i, '')
+          .replace(/^(?:spectral[\s_-]*ref|single[\s_-]*(?:stain|color)|comp|ref|ctrl|control)[\s_-]+/i, '')
+          .replace(/^[A-H]\d{1,2}[\s_-]+/i, '')
+          .replace(/[\s_-]+(?:raw|ctrl|control|ref)$/i, '')
+          .replace(/[\s_-]*(?:\(\s*(?:beads?|cells?)\s*\)|\b(?:beads?|cells?)\b)$/i, '')
+          .replace(/[\s_-]+(?:raw|ctrl|control|ref)$/i, '')
+          .trim() || base;
+
+      // Deduplicate fluorophores cleanly across (Cells) and (Beads) duplicates, preferring (Cells) when both exist
+      const singleStains: Record<string, FcsDataset> = {};
+      const singleStainMeta: Record<string, ControlCandidate> = {};
+      for (const cand of selectedStains) {
+        const fluorName = normalizeFluorName(cand.base);
+        const existing = singleStainMeta[fluorName];
+        if (!existing) {
+          singleStains[fluorName] = cand.ds;
+          singleStainMeta[fluorName] = cand;
+        } else if (cand.isCells && !existing.isCells) {
+          singleStains[fluorName] = cand.ds;
+          singleStainMeta[fluorName] = cand;
+        }
       }
       if (Object.keys(singleStains).length === 0) {
         throw new CliError(`No single-stain reference controls found in "${controlsDir}"`, EXIT_USAGE);
@@ -2201,9 +2306,12 @@ export async function runCli(argv: string[]): Promise<number> {
       if (method !== 'ols' && method !== 'wls' && method !== 'nnls') {
         throw new CliError('--method must be "ols", "wls", or "nnls"', EXIT_USAGE);
       }
-      const includeAF = flags['no-autofluorescence'] ? false : Boolean(flags.autofluorescence || unstained);
+      // Make --autofluorescence explicitly opt-in rather than blindly collapsing non-AF panels whenever an unstained tube exists
+      const includeAF = flags['no-autofluorescence'] ? false : Boolean(flags.autofluorescence);
       const model = extractSpectralSignatures({
         unstained,
+        unstainedBeads,
+        referenceDataset: ds,
         singleStains,
         detectors,
         includeAutofluorescence: includeAF,

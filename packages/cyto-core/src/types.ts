@@ -273,6 +273,8 @@ export interface SpectralUnmixingModel {
   autofluorescenceSignature?: number[];
   /** All autofluorescence signature vectors across `detectors` when one or more AF endmembers exist */
   autofluorescenceSignatures?: number[][];
+  /** Reference detector voltages ($PnV) recorded on the single-stain controls when available */
+  referenceVoltages?: number[];
   conditionNumber: number;
   method: 'ols' | 'wls' | 'nnls';
   /** Diagnostic warnings emitted when building/parsing the spectral model (e.g. suspected pre-inverted matrix) */

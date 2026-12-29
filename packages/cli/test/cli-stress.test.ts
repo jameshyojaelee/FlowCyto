@@ -530,4 +530,39 @@ describe('@flowcyto/cli stress regressions', () => {
     const gitCfg = fs.readFileSync(path.join(gitRepo, '.git', 'config'), 'utf8');
     expect(gitCfg).toContain('--textconv');
   });
+
+  it('unmix --controls excludes biological tubes in mixed dirs, strips well prefixes, deduplicates Cells/Beads, prefers cell unstained, and keeps --autofluorescence opt-in', async () => {
+    const tmp = makeTmp('flowcyto-cli-unmix-controls-');
+    const aurora = generateSpectralAuroraBundle(250);
+    const mixedDir = path.join(tmp, 'mixed');
+    fs.mkdirSync(mixedDir, { recursive: true });
+
+    // Target sample + extra multi-color biological tubes that must NOT be ingested as fluorophores
+    const samplePath = path.join(mixedDir, 'PBS_001.fcs');
+    fs.writeFileSync(samplePath, aurora.files['Spectral_Aurora_PBMC.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'PBS_002.fcs'), aurora.files['Spectral_Aurora_PBMC.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'PDT_031.fcs'), aurora.files['Spectral_Aurora_PBMC.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'SFV-IFNg_012.fcs'), aurora.files['Spectral_Aurora_PBMC.fcs']);
+
+    // Reference Group controls with plate well prefixes + duplicate (Cells)/(Beads) + both bead & cell unstained
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-A01 Unstained Raw.fcs'), aurora.files['Spectral_Unstained.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-G06 Unstained Cells Raw.fcs'), aurora.files['Spectral_Unstained.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-C10 BV421 (Cells).fcs'), aurora.files['Spectral_Ref_BV421.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-G10 BV421 (Beads).fcs'), aurora.files['Spectral_Ref_BV421.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-D5 FITC (Cells).fcs'), aurora.files['Spectral_Ref_FITC.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-E2 PE (Beads).fcs'), aurora.files['Spectral_Ref_PE.fcs']);
+    fs.writeFileSync(path.join(mixedDir, 'Reference Group-F6 APC (Cells).fcs'), aurora.files['Spectral_Ref_APC.fcs']);
+
+    // Default (without --autofluorescence): opt-in AF stays off, well prefixes stripped, duplicates merged, biological tubes excluded!
+    const resNoAf = await captureCli(['unmix', samplePath, '--controls', mixedDir, '--method', 'ols', '--json']);
+    expect(resNoAf.code).toBe(EXIT_OK);
+    const jsonNoAf = JSON.parse(resNoAf.stdout);
+    expect(jsonNoAf.endmembers.sort()).toEqual(['APC', 'BV421', 'FITC', 'PE']);
+
+    // With --autofluorescence: adds Autofluorescence cleanly
+    const resAf = await captureCli(['unmix', samplePath, '--controls', mixedDir, '--method', 'ols', '--autofluorescence', '--json']);
+    expect(resAf.code).toBe(EXIT_OK);
+    const jsonAf = JSON.parse(resAf.stdout);
+    expect(jsonAf.endmembers.sort()).toEqual(['APC', 'Autofluorescence', 'BV421', 'FITC', 'PE']);
+  });
 });

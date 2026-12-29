@@ -1605,13 +1605,43 @@ export function detectBimodalThreshold(
   // Guard against the classic Logicle / Arcsinh Jacobian zero-pinch artifact:
   // when compensated zero-mean negative noise N(0, sigma) has sigma wider than the linear width near 0,
   // dy/dx peaks at 0 and splits the symmetric negative cloud into mirror lobes around raw 0 (-c*sigma vs +c*sigma).
+  // Distinguish true Jacobian pinch (unimodal in raw space, high raw density between the peaks) from
+  // genuinely bimodal baseline-subtracted distributions (e.g. neg=-150, pos=+300 with a deep raw-space valley).
   let isSymmetricZeroPinch = false;
   if (tx.type === 'logicle' || tx.type === 'hyperlog' || tx.type === 'arcsinh') {
     const rawLow = inverseTransformValue(lowPeak, tx);
     const rawHigh = inverseTransformValue(highPeak, tx);
     if (Number.isFinite(rawLow) && Number.isFinite(rawHigh)) {
-      if (rawHigh <= 0 || (rawLow < 0 && rawHigh <= Math.abs(rawLow) * 2.5)) {
+      if (rawHigh <= 0) {
         isSymmetricZeroPinch = true;
+      } else if (rawLow < 0 && rawHigh <= Math.abs(rawLow) * 2.5) {
+        // Verify whether raw-space density actually has a valley between rawLow and rawHigh.
+        // Partition [rawLow, rawHigh] into 3 equal raw-space thirds and compare middle vs outer thirds.
+        const rawSpan = rawHigh - rawLow;
+        const rawThird = rawSpan / 3;
+        const midLo = rawLow + rawThird;
+        const midHi = rawHigh - rawThird;
+        const lowBandLo = rawLow - rawThird * 0.5;
+        const lowBandHi = rawLow + rawThird * 0.5;
+        const highBandLo = rawHigh - rawThird * 0.5;
+        const highBandHi = rawHigh + rawThird * 0.5;
+        let lowBandCount = 0;
+        let midBandCount = 0;
+        let highBandCount = 0;
+        for (let i = 0; i < col.length; i++) {
+          if (mask && !mask[i]) continue;
+          const rv = col[i];
+          if (!Number.isFinite(rv)) continue;
+          if (rv >= lowBandLo && rv <= lowBandHi) lowBandCount++;
+          if (rv > midLo && rv < midHi) midBandCount++;
+          if (rv >= highBandLo && rv <= highBandHi) highBandCount++;
+        }
+        const minOuter = Math.min(lowBandCount, highBandCount);
+        // True zero-pinch has raw middle density comparable to or exceeding the outer lobes;
+        // a genuine baseline-subtracted bimodal control has a clear raw valley (mid < 0.55 * minOuter).
+        if (minOuter <= 0 || midBandCount >= 0.55 * minOuter) {
+          isSymmetricZeroPinch = true;
+        }
       }
     }
   }
