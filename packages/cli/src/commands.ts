@@ -944,8 +944,10 @@ function matchSimplePattern(text: string, pattern: string): boolean {
   const lowerText = text.toLowerCase();
   const lowerPat = pattern.toLowerCase();
   if (lowerPat.includes('*') || lowerPat.includes('?')) {
-    const escaped = lowerPat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-    return new RegExp(`^${escaped}$`, 'i').test(lowerText) || new RegExp(escaped, 'i').test(lowerText);
+    // A wildcard covers the whole file name, as in a shell: `low_*` must not take `slow_1.fcs` or a folder
+    // called low_runs. The extension may be left out.
+    const escaped = lowerPat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/\\\\]*').replace(/\?/g, '[^/\\\\]');
+    return new RegExp(`^(?:.*[/\\\\])?${escaped}(?:\\.(?:fcs|lmd))?$`).test(lowerText);
   }
   return lowerText.includes(lowerPat);
 }
