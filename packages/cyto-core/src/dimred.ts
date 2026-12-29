@@ -66,13 +66,41 @@ export function subsampleIndices(
         chosen.push(arr[Math.floor(rng.next() * arr.length)]);
       }
     } else {
-      // Largest-remainder exact quota allocation summing to exactly `limit` across all strata
+      // Exact proportional quota allocation (water-filling) with 1 <= quota[s] <= len[s] and sum(quota) == limit.
+      // Never strips a single stratum down to 1 while leaving an identical twin untouched (R08-P1-4).
       const quotas = new Int32Array(entries.length);
+      const locked = new Uint8Array(entries.length);
+      let remainingBudget = limit;
+      let remainingWeight = eligible.length;
+      while (true) {
+        let newlyLocked = false;
+        for (let s = 0; s < entries.length; s++) {
+          if (locked[s]) continue;
+          const len = entries[s][1].length;
+          const exact = remainingWeight > 0 ? (len / remainingWeight) * remainingBudget : 1;
+          if (exact <= 1) {
+            quotas[s] = 1;
+            locked[s] = 1;
+            remainingBudget -= 1;
+            remainingWeight -= len;
+            newlyLocked = true;
+          } else if (exact >= len) {
+            quotas[s] = len;
+            locked[s] = 1;
+            remainingBudget -= len;
+            remainingWeight -= len;
+            newlyLocked = true;
+          }
+        }
+        if (!newlyLocked) break;
+      }
+
       const remainders: Array<{ idx: number; rem: number; tie: number }> = [];
-      let allocated = 0;
+      let allocated = limit - remainingBudget;
       for (let s = 0; s < entries.length; s++) {
+        if (locked[s]) continue;
         const len = entries[s][1].length;
-        const exact = (len / eligible.length) * limit;
+        const exact = remainingWeight > 0 ? (len / remainingWeight) * remainingBudget : 1;
         const base = Math.min(len, Math.max(1, Math.floor(exact)));
         quotas[s] = base;
         allocated += base;
@@ -96,16 +124,22 @@ export function subsampleIndices(
           guard++;
         }
       } else if (allocated > limit) {
-        // Trim surplus from strata with quota > 1 (smallest fractional remainder first, never dropping any stratum)
+        // Round-robin 1-at-a-time trim across strata with quota > 1 (smallest remainder first)
         remainders.sort((a, b) => a.rem - b.rem || a.tie - b.tie);
         let excess = allocated - limit;
-        for (const r of remainders) {
-          if (excess <= 0) break;
-          if (quotas[r.idx] > 1) {
-            const cut = Math.min(excess, quotas[r.idx] - 1);
-            quotas[r.idx] -= cut;
-            excess -= cut;
+        let guard = 0;
+        while (excess > 0 && guard < entries.length * 4) {
+          let progressed = false;
+          for (const r of remainders) {
+            if (excess <= 0) break;
+            if (quotas[r.idx] > 1) {
+              quotas[r.idx]--;
+              excess--;
+              progressed = true;
+            }
           }
+          if (!progressed) break;
+          guard++;
         }
       }
 
@@ -152,6 +186,9 @@ const DIMRED_CYTOF_BEAD_ISOTOPE_RE =
 const DIMRED_BIO_MARKER_STAIN_RE =
   /(?:^|[^a-z0-9])(?:cd\d+|hla[\s_-]*dr|foxp3|ccr\d+|cxcr\d+|il[\s_-]*\d+|ifn|tnf|pd[\s_-]*1|ctla|tim[\s_-]*3|lag[\s_-]*3|ki[\s_-]*67|igm|igd|igg|tcr|bcr|ps6|perk|pstat|pplc|pnfkb|akt|mapk|s6|erk|stat|nfkb|creb|zap|slp|gata|tbet|ror|bcl|granz|perf|ic[o0]s|klrg|nkg|siglec|ly6|f4\/80|mhc|b220|thy1|nk1)/i;
 
+const DIMRED_AUTOFLUOR_OR_UNSTAINED_RE =
+  /^(?:af|af[\s_-]*(?:a|h|w|index|signature|channel|unmixed)|af[\s_-]+[1-9]\d?|autofluor(?:escence)?(?:[\s_-]*(?:a|h|w|index|\d+))?|unstained(?:[\s_-]*(?:a|h|w|\d+))?)$/i;
+
 function isExcludedTechnicalDimredChannel(
   ch: FcsDataset['channels'][number],
   modality: string,
@@ -160,6 +197,12 @@ function isExcludedTechnicalDimredChannel(
   const stain = ch.stain.trim();
   const combined = `${name} ${stain}`;
   if (ch.isScatterOrTime || DIMRED_EXCLUDE_META_RE.test(name)) return true;
+  if (DIMRED_AUTOFLUOR_OR_UNSTAINED_RE.test(name) || DIMRED_AUTOFLUOR_OR_UNSTAINED_RE.test(stain)) {
+    return true;
+  }
+  if (/(?:^|[^a-z0-9])(?:af[\s_-]*index|autofluor(?:escence)?)(?:$|[^a-z0-9])/i.test(combined)) {
+    return true;
+  }
   if (/(?:^|[^a-z0-9])(?:cell[\s_-]*length|event[\s_-]*length|bead[\s_-]*dist|file[\s_-]*num(?:ber)?|center|offset|width|residual)(?:$|[^a-z0-9])/i.test(combined)) {
     return true;
   }
@@ -191,7 +234,8 @@ function isExcludedTechnicalDimredChannel(
 }
 
 /**
- * Column indices used when no explicit channels are requested: every non-technical marker channel,
+ * Column indices used when no explicit channels are requested: every non-technical marker channel
+ * (excluding autofluorescence/unstained detectors when biological stains are annotated),
  * falling back to any non-scatter/non-metadata channel for minimal barcode/DNA-only files.
  */
 export function defaultFeatureChannelIndices(dataset: FcsDataset): number[] {
@@ -202,18 +246,36 @@ export function defaultFeatureChannelIndices(dataset: FcsDataset): number[] {
     if (!isExcludedTechnicalDimredChannel(ch, dataset.modality)) primary.push(i);
     if (!ch.isScatterOrTime && !DIMRED_EXCLUDE_META_RE.test(ch.name.trim())) fallback.push(i);
   }
-  return primary.length > 0 ? primary : fallback;
+  if (primary.length > 0) {
+    // When a panel annotates biological stains ($PnS), drop empty/unstained detector channels
+    // (e.g. Qdot 605-A with stain="" in 68983.fcs) while preserving synthetic panels where no channel has a stain.
+    const stainedPrimary = primary.filter((i) => {
+      const ch = dataset.channels[i];
+      const stain = ch.stain.trim();
+      return stain.length > 0 && stain.toLowerCase() !== ch.name.trim().toLowerCase();
+    });
+    if (stainedPrimary.length >= 2) return stainedPrimary;
+    return primary;
+  }
+  return fallback;
 }
 
-/** Extract standardized (z-scored) or unscaled transformed feature matrix X[row * d + col] for selected indices. */
+/** Extract standardized (z-scored) or unscaled transformed feature matrix X[row * d + col] for selected indices.
+ *  Drops rows containing any non-finite transformed value instead of mean-imputing them into phantom clusters. */
 function buildFeatureMatrix(
   dataset: FcsDataset,
   channels: readonly string[],
   indices: Uint32Array,
   transforms?: Record<string, TransformSpec>,
   scale = true,
-): { data: Float64Array; rawTransformed: Float32Array[]; d: number; resolvedChannels: string[] } {
-  const n = indices.length;
+): {
+  data: Float64Array;
+  rawTransformed: Float32Array[];
+  d: number;
+  resolvedChannels: string[];
+  validIndices: Uint32Array;
+} {
+  const nRaw = indices.length;
   const colIndices: number[] = [];
   const resolvedChannels: string[] = [];
   const seenIdx = new Set<number>();
@@ -235,47 +297,63 @@ function buildFeatureMatrix(
   const d = colIndices.length;
   if (d === 0) throw new Error('No valid feature channels found for high-dimensional analysis');
 
-  const rawTransformed: Float32Array[] = [];
-  const data = new Float64Array(n * d);
-
+  const subCols: Float32Array[] = [];
+  const rowValid = new Uint8Array(nRaw).fill(1);
   for (let j = 0; j < d; j++) {
     const ch = dataset.channels[colIndices[j]];
     const tx = transforms?.[ch.name] ?? defaultTransformForChannel(ch, dataset.modality);
     const fullCol = dataset.columns[colIndices[j]];
     // Subsample raw values FIRST so only the selected N events are transformed (critical for 1M-2M event files)
-    const rawSub = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
+    const rawSub = new Float32Array(nRaw);
+    for (let i = 0; i < nRaw; i++) {
       rawSub[i] = fullCol[indices[i]];
     }
     const subCol = transformColumn(rawSub, tx);
-    let sum = 0;
-    let validCount = 0;
-    for (let i = 0; i < n; i++) {
-      const v = subCol[i];
-      if (Number.isFinite(v)) {
-        sum += v;
-        validCount++;
-      }
+    for (let i = 0; i < nRaw; i++) {
+      if (!Number.isFinite(subCol[i])) rowValid[i] = 0;
     }
-    rawTransformed.push(subCol);
-    const mean = validCount > 0 ? sum / validCount : 0;
-    let varSum = 0;
-    for (let i = 0; i < n; i++) {
-      const v = subCol[i];
-      if (Number.isFinite(v)) {
-        const diff = v - mean;
-        varSum += diff * diff;
-      }
-    }
-    const sd = validCount > 1 ? Math.sqrt(varSum / (validCount - 1)) : 0;
-    const invSd = scale ? (sd > 1e-6 ? 1 / sd : 0) : 1;
-    for (let i = 0; i < n; i++) {
-      const v = subCol[i];
-      data[i * d + j] = Number.isFinite(v) ? (v - mean) * invSd : 0;
+    subCols.push(subCol);
+  }
+
+  let validN = 0;
+  for (let i = 0; i < nRaw; i++) {
+    if (rowValid[i]) validN++;
+  }
+
+  const validIndices = validN === nRaw ? indices : new Uint32Array(validN);
+  const rawTransformed: Float32Array[] =
+    validN === nRaw
+      ? subCols
+      : Array.from({ length: d }, () => new Float32Array(validN));
+  if (validN !== nRaw) {
+    let dst = 0;
+    for (let i = 0; i < nRaw; i++) {
+      if (!rowValid[i]) continue;
+      validIndices[dst] = indices[i];
+      for (let j = 0; j < d; j++) rawTransformed[j][dst] = subCols[j][i];
+      dst++;
     }
   }
 
-  return { data, rawTransformed, d, resolvedChannels };
+  const data = new Float64Array(validN * d);
+  for (let j = 0; j < d; j++) {
+    const subCol = rawTransformed[j];
+    let sum = 0;
+    for (let i = 0; i < validN; i++) sum += subCol[i];
+    const mean = validN > 0 ? sum / validN : 0;
+    let varSum = 0;
+    for (let i = 0; i < validN; i++) {
+      const diff = subCol[i] - mean;
+      varSum += diff * diff;
+    }
+    const sd = validN > 1 ? Math.sqrt(varSum / (validN - 1)) : 0;
+    const invSd = scale ? (sd > 1e-6 ? 1 / sd : 0) : 1;
+    for (let i = 0; i < validN; i++) {
+      data[i * d + j] = (subCol[i] - mean) * invSd;
+    }
+  }
+
+  return { data, rawTransformed, d, resolvedChannels, validIndices };
 }
 
 /** Symmetric cyclic Jacobi eigendecomposition returning sorted descending (eigenvalues, eigenvectors). */
@@ -431,20 +509,20 @@ export function runPca(
     mask: options.mask,
     seed: options.seed ?? 42,
   });
-  const n = indices.length;
-  const { data, d, resolvedChannels } = buildFeatureMatrix(
+  const { data, d, resolvedChannels, validIndices } = buildFeatureMatrix(
     dataset,
     options.channels ?? [],
     indices,
     options.transforms,
     options.scale ?? true,
   );
+  const n = validIndices.length;
   if (n === 0) {
     const k = Math.min(options.components ?? 2, d);
     return {
       method: 'pca',
       channels: resolvedChannels,
-      sampleIndices: indices,
+      sampleIndices: validIndices,
       embedding: Array.from({ length: k }, () => new Float32Array(0)),
       explainedVarianceRatio: new Array<number>(k).fill(0),
       loadings: [],
@@ -460,7 +538,7 @@ export function runPca(
   return {
     method: 'pca',
     channels: resolvedChannels,
-    sampleIndices: indices,
+    sampleIndices: validIndices,
     embedding,
     explainedVarianceRatio,
     loadings,
@@ -472,8 +550,19 @@ export function runPca(
  * psi(x) = 1 for x <= minDist else exp(-(x - minDist) / spread).
  */
 export function findUmapAbParams(spread = 1.0, minDist = 0.1): [number, number] {
+  if (!Number.isFinite(spread) || spread <= 0) {
+    throw new RangeError(`UMAP spread must be a finite positive number (received ${spread})`);
+  }
+  if (!Number.isFinite(minDist) || minDist < 0) {
+    throw new RangeError(`UMAP minDist must be a finite non-negative number (received ${minDist})`);
+  }
+  if (!(minDist < spread)) {
+    throw new RangeError(
+      `UMAP minDist (${minDist}) must be strictly less than spread (${spread})`,
+    );
+  }
   const s = Math.max(0.05, spread);
-  const md = Math.max(1e-4, Math.min(s * 0.99, minDist));
+  const md = minDist;
   const m = 300;
   const xs = new Float64Array(m);
   const ys = new Float64Array(m);
@@ -561,6 +650,26 @@ export interface KnnGraph {
 /** Largest event count for which the kNN graph is computed by exhaustive O(n^2) search. */
 export const KNN_EXACT_MAX_EVENTS = 512;
 
+/** Reject non-finite feature entries up front so NaNs/Infs never poison kNN, UMAP, or Leiden. */
+function assertFiniteMatrix(
+  data: Float64Array,
+  n: number,
+  d: number,
+  context: string,
+): void {
+  const expected = n * d;
+  if (data.length < expected) {
+    throw new RangeError(`${context}: expected at least ${expected} values, received ${data.length}`);
+  }
+  for (let i = 0; i < expected; i++) {
+    if (!Number.isFinite(data[i])) {
+      const row = d > 0 ? Math.floor(i / d) : 0;
+      const col = d > 0 ? i - row * d : 0;
+      throw new RangeError(`${context}: non-finite feature value at row ${row}, col ${col}`);
+    }
+  }
+}
+
 /**
  * k-nearest-neighbor graph (Euclidean) for UMAP & Leiden: exact for n <= 512 (or n <= 20k), seeded
  * NN-Descent above.
@@ -573,6 +682,7 @@ export function computeKnnGraph(
   k: number,
   seed = 42,
 ): KnnGraph {
+  assertFiniteMatrix(data, n, d, 'computeKnnGraph');
   return n <= KNN_EXACT_MAX_EVENTS
     ? computeExactKnnGraph(data, n, d, k)
     : computeNnDescentKnnGraph(data, n, d, k, seed);
@@ -585,6 +695,7 @@ export function computeExactKnnGraph(
   d: number,
   k: number,
 ): KnnGraph {
+  assertFiniteMatrix(data, n, d, 'computeExactKnnGraph');
   if (n <= 1) {
     return { knnIdx: new Int32Array(0), knnDist: new Float32Array(0) };
   }
@@ -644,8 +755,8 @@ function computeNnDescentKnnGraph(
   seed: number,
 ): KnnGraph {
   const kOut = Math.max(1, Math.min(Math.floor(k), n - 1));
-  // Very short rows converge poorly, so refine at least 10 neighbors and emit the closest kOut
-  const kk = Math.min(n - 1, Math.max(10, kOut));
+  // Very short rows (and high-dimensional spaces d >= 20) converge much better with extra working slots
+  const kk = Math.min(n - 1, Math.max(12, d >= 20 ? kOut + 8 : kOut));
   // Balanced halving keeps every leaf >= kk + 1 events, so the first tree already fills every row
   const leafMax = Math.max(30, 2 * (kk + 1));
   // When k is large relative to n, exhaustive search is both exact and faster than local joins
@@ -691,15 +802,16 @@ function computeNnDescentKnnGraph(
     return 1;
   };
 
-  // Phase 1: random-projection forest
-  const treeCount = Math.min(12, 4 + Math.round(Math.sqrt(n) / 25));
+  // Phase 1: random-projection forest with per-tree random tie-breaking (prevents zero-variance index-block cliques)
+  const treeCount = Math.min(16, 6 + Math.round(Math.sqrt(n) / 20));
   const perm = new Int32Array(n);
   const proj = new Float64Array(n);
+  const tieRank = new Int32Array(n);
   const dir = new Float64Array(d);
   const before = (a: number, b: number): boolean =>
-    proj[a] < proj[b] || (proj[a] === proj[b] && a < b);
+    proj[a] < proj[b] || (proj[a] === proj[b] && tieRank[a] < tieRank[b]);
 
-  /** Hoare quickselect placing the (mid - lo) smallest (projection, index) keys in perm[lo, mid). */
+  /** Hoare quickselect placing the (mid - lo) smallest (projection, randomTie) keys in perm[lo, mid). */
   const partitionAt = (lo: number, hi: number, mid: number): void => {
     let left = lo;
     let right = hi - 1;
@@ -725,7 +837,17 @@ function computeNnDescentKnnGraph(
   };
 
   for (let tree = 0; tree < treeCount; tree++) {
-    for (let i = 0; i < n; i++) perm[i] = i;
+    for (let i = 0; i < n; i++) {
+      perm[i] = i;
+      tieRank[i] = i;
+    }
+    // Independent seeded Fisher-Yates tie order per tree so zero-variance / duplicate points form 1 connected component
+    for (let i = n - 1; i > 0; i--) {
+      const j = Math.floor(rng.next() * (i + 1));
+      const tmp = tieRank[i];
+      tieRank[i] = tieRank[j];
+      tieRank[j] = tmp;
+    }
     const stack: Array<[number, number]> = [[0, n]];
     while (stack.length > 0) {
       const [lo, hi] = stack.pop()!;
@@ -767,8 +889,8 @@ function computeNnDescentKnnGraph(
     }
   }
 
-  // Phase 2: NN-Descent local joins over sampled new/old candidates
-  const maxCand = Math.max(12, Math.min(50, kk));
+  // Phase 2: NN-Descent local joins over sampled new/old candidates (matching Rust candidate budget)
+  const maxCand = Math.max(d >= 20 ? 48 : 32, Math.min(64, 3 * kk));
   const newCand = new Int32Array(n * maxCand);
   const oldCand = new Int32Array(n * maxCand);
   const newLen = new Int32Array(n);
@@ -797,8 +919,10 @@ function computeNnDescentKnnGraph(
     }
   };
 
-  const maxIters = Math.max(5, Math.round(Math.log2(n)));
-  const stopBelow = 0.001 * n * kk;
+  const maxIters = Math.max(10, Math.min(20, Math.ceil(Math.log2(n)) + 2));
+  // Tighten early stopping so tiny rare populations (<0.1%) finish hopping to their exact
+  // nearest bridge neighbors even after the dense majority clusters have already converged.
+  const stopBelow = Math.max(1, Math.floor(0.0002 * n * kk));
   for (let iter = 0; iter < maxIters; iter++) {
     newLen.fill(0);
     oldLen.fill(0);
@@ -813,6 +937,15 @@ function computeNnDescentKnnGraph(
         } else {
           offer(oldCand, oldLen, oldSeen, i, j);
           offer(oldCand, oldLen, oldSeen, j, i);
+        }
+      }
+      // On the first two iterations, inject random cross-cluster hub bridges so tiny isolated
+      // rare clusters (<0.1%) can jump into every equidistant major cluster and walk to its edge.
+      if (iter < 2) {
+        for (let p = 0; p < 3; p++) {
+          let hub = Math.floor(rng.next() * (n - 1));
+          if (hub >= i) hub++;
+          offer(newCand, newLen, newSeen, hub, i);
         }
       }
     }
@@ -848,7 +981,7 @@ function computeNnDescentKnnGraph(
         }
       }
     }
-    if (updates <= stopBelow) break;
+    if (updates === 0 || (iter >= 6 && updates <= stopBelow)) break;
   }
 
   const knnIdx = new Int32Array(n * kOut);
@@ -888,19 +1021,19 @@ export function runUmap(
     mask: options.mask,
     seed,
   });
-  const n = indices.length;
-  const { data, d, resolvedChannels } = buildFeatureMatrix(
+  const { data, d, resolvedChannels, validIndices } = buildFeatureMatrix(
     dataset,
     options.channels ?? [],
     indices,
     options.transforms,
     options.scale ?? true,
   );
+  const n = validIndices.length;
 
   return {
     method: 'umap',
     channels: resolvedChannels,
-    sampleIndices: indices,
+    sampleIndices: validIndices,
     embedding: computeUmapFromMatrix(data, n, d, { ...options, seed }),
   };
 }
@@ -910,15 +1043,16 @@ export function computeUmapFromMatrix(
   data: Float64Array,
   n: number,
   d: number,
-  options: { nNeighbors?: number; nEpochs?: number; minDist?: number; seed?: number } = {},
+  options: { nNeighbors?: number; nEpochs?: number; minDist?: number; spread?: number; seed?: number } = {},
 ): Float32Array[] {
   const seed = options.seed ?? 42;
+  assertFiniteMatrix(data, n, d, 'computeUmapFromMatrix');
   if (n <= 3) return [new Float32Array(n), new Float32Array(n)];
 
   const k = clampNeighborCount(options.nNeighbors, n);
   const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k, seed);
 
-  // Smooth kNN distance sigma via binary search for target perplexity log2(k)
+  // Smooth kNN distance sigma via McInnes et al. (2018) unbounded doubling + bisection for target log2(k)
   const target = Math.log2(k);
   const edgeHead: number[] = [];
   const edgeTail: number[] = [];
@@ -939,11 +1073,10 @@ export function computeUmapFromMatrix(
       }
     }
     const meanDist = distCnt > 0 ? distSum / distCnt : 1;
-    let lo = 1e-4;
-    let hi = 1000;
+    let lo = 0.0;
+    let hi = Infinity;
     let sigma = 1.0;
-    for (let iter = 0; iter < 24; iter++) {
-      sigma = 0.5 * (lo + hi);
+    for (let iter = 0; iter < 64; iter++) {
       let sum = 0;
       for (let m = 0; m < k; m++) {
         const j = knnIdx[off + m];
@@ -953,11 +1086,17 @@ export function computeUmapFromMatrix(
         const dist = dVal - rho;
         sum += dist <= 0 ? 1 : Math.exp(-dist / sigma);
       }
-      if (sum > target) hi = sigma;
-      else lo = sigma;
+      if (Math.abs(sum - target) < 1e-5) break;
+      if (sum > target) {
+        hi = sigma;
+        sigma = 0.5 * (lo + hi);
+      } else {
+        lo = sigma;
+        sigma = hi === Infinity ? sigma * 2 : 0.5 * (lo + hi);
+      }
     }
     const minSigma = 1e-3 * Math.max(1e-3, meanDist);
-    if (sigma < minSigma) sigma = minSigma;
+    if (!(sigma >= minSigma)) sigma = minSigma;
 
     for (let m = 0; m < k; m++) {
       const j = knnIdx[off + m];
@@ -965,8 +1104,9 @@ export function computeUmapFromMatrix(
       const dVal = knnDist[off + m];
       if (!Number.isFinite(dVal)) continue;
       const dist = dVal - rho;
-      const w = dist <= 0 ? 1 : Math.exp(-dist / Math.max(1e-6, sigma));
-      if (Number.isFinite(w) && w > 0.05) {
+      const w = dist <= 0 ? 1 : Math.exp(-dist / Math.max(1e-12, sigma));
+      // Preserve the full fuzzy simplicial set without aggressive w > 0.05 pre-symmetrization pruning
+      if (Number.isFinite(w) && w > 0) {
         edgeHead.push(i);
         edgeTail.push(j);
         edgeWeight.push(w);
@@ -995,7 +1135,7 @@ export function computeUmapFromMatrix(
     symW.push(w);
   }
 
-  // Deterministic initialization directly from the already-built subsampled feature matrix (no redundant dataset transform!)
+  // Deterministic initialization directly from the already-built subsampled feature matrix
   const pcaInit = computePcaFromMatrix(data, n, d, Math.min(2, d));
   const xEmb = Float32Array.from(pcaInit.embedding[0]);
   const yEmb =
@@ -1003,19 +1143,21 @@ export function computeUmapFromMatrix(
       ? Float32Array.from(pcaInit.embedding[1])
       : new Float32Array(n);
 
-  // Normalize initial embedding to [-5, 5]
-  let maxAbs = 1e-6;
+  // Normalize initial embedding to [-5, 5] and add tiny seeded jitter so rank-1 / d=1 / constant inputs
+  // never stay collapsed to y === 0 identically across SGD epochs (R08-P1-1).
+  let maxAbs = 0;
   for (let i = 0; i < n; i++) {
     maxAbs = Math.max(maxAbs, Math.abs(xEmb[i]), Math.abs(yEmb[i]));
   }
-  const initScale = 5 / maxAbs;
+  const initScale = maxAbs > 1e-6 ? 5 / maxAbs : 0;
+  const initRng = new SeededRng(seed + 4099);
   for (let i = 0; i < n; i++) {
-    xEmb[i] *= initScale;
-    yEmb[i] *= initScale;
+    xEmb[i] = xEmb[i] * initScale + initRng.normal(0, 1e-3);
+    yEmb[i] = yEmb[i] * initScale + initRng.normal(0, 1e-3);
   }
 
-  // Fit UMAP attraction/repulsion curve parameters (a, b) honoring minDist
-  const [aParam, bParam] = findUmapAbParams(1.0, options.minDist ?? 0.1);
+  // Fit UMAP attraction/repulsion curve parameters (a, b) honoring minDist & spread
+  const [aParam, bParam] = findUmapAbParams(options.spread ?? 1.0, options.minDist ?? 0.1);
   const nEpochs = Math.max(1, Math.floor(Number.isFinite(options.nEpochs) ? options.nEpochs! : 120));
   const negSamples = 5;
   const rng = new SeededRng(seed + 1337);
@@ -1152,110 +1294,202 @@ export function buildClusterHeatmap(
   return { clusterSizes, heatmapMedians, heatmapZScores };
 }
 
-/** Multi-restart deterministic k-means++ clustering returning lowest-SSE labels and centroids. */
-function kmeansPlusPlus(
-  vecs: Float64Array,
-  m: number,
-  d: number,
-  k: number,
-  rng: SeededRng,
-  restarts = 3,
-): { labels: Int32Array; centers: Float64Array } {
-  const kk = Math.max(1, Math.min(k, m));
-  let bestLabels = new Int32Array(m);
-  let bestCenters = new Float64Array(kk * d);
-  let bestSse = Infinity;
+const U64_MASK = 0xffffffffffffffffn;
+const U64_MOD = 0x10000000000000000n;
 
-  const runCount = m <= kk ? 1 : Math.max(1, restarts);
-  for (let run = 0; run < runCount; run++) {
-    const centers = new Float64Array(kk * d);
-    const first = Math.floor(rng.next() * m);
-    for (let f = 0; f < d; f++) centers[f] = vecs[first * d + f];
+/** Exact 64-bit SplitMix64 matching Rust `highdim_accel::SplitMix64` for bit-identical SOM initialization. */
+class SplitMix64 {
+  private state: bigint;
 
-    const minDistSq = new Float64Array(m).fill(Infinity);
-    for (let c = 1; c < kk; c++) {
-      let total = 0;
-      for (let i = 0; i < m; i++) {
-        let dist = 0;
-        const offI = i * d;
-        const offC = (c - 1) * d;
-        for (let f = 0; f < d; f++) {
-          const diff = vecs[offI + f] - centers[offC + f];
-          dist += diff * diff;
-        }
-        if (dist < minDistSq[i]) minDistSq[i] = dist;
-        total += minDistSq[i];
-      }
-      let chosen = c % m;
-      if (total > 0) {
-        let r = rng.next() * total;
-        chosen = m - 1;
-        for (let i = 0; i < m; i++) {
-          r -= minDistSq[i];
-          if (r <= 0) {
-            chosen = i;
-            break;
-          }
-        }
-      }
-      for (let f = 0; f < d; f++) centers[c * d + f] = vecs[chosen * d + f];
-    }
-
-    const labels = new Int32Array(m);
-    let sse = Infinity;
-    for (let iter = 0; iter < 40; iter++) {
-      let changed = false;
-      sse = 0;
-      const sums = new Float64Array(kk * d);
-      const counts = new Int32Array(kk);
-
-      for (let i = 0; i < m; i++) {
-        const offI = i * d;
-        let best = 0;
-        let bestD = Infinity;
-        for (let c = 0; c < kk; c++) {
-          const offC = c * d;
-          let dist = 0;
-          for (let f = 0; f < d; f++) {
-            const diff = vecs[offI + f] - centers[offC + f];
-            dist += diff * diff;
-          }
-          if (dist < bestD) {
-            bestD = dist;
-            best = c;
-          }
-        }
-        sse += bestD;
-        if (labels[i] !== best) {
-          labels[i] = best;
-          changed = true;
-        }
-        counts[best]++;
-        const offS = best * d;
-        for (let f = 0; f < d; f++) sums[offS + f] += vecs[offI + f];
-      }
-
-      for (let c = 0; c < kk; c++) {
-        if (counts[c] > 0) {
-          const offC = c * d;
-          for (let f = 0; f < d; f++) centers[offC + f] = sums[offC + f] / counts[c];
-        }
-      }
-      if (!changed) break;
-    }
-
-    if (sse < bestSse) {
-      bestSse = sse;
-      bestLabels = labels;
-      bestCenters = centers;
-    }
+  constructor(seed: number) {
+    const s = Number.isFinite(seed) ? Math.trunc(seed) : 42;
+    this.state = BigInt.asUintN(64, BigInt(s));
   }
 
-  return { labels: bestLabels, centers: bestCenters };
+  nextU64(): bigint {
+    this.state = (this.state + 0x9e3779b97f4a7c15n) & U64_MASK;
+    let z = this.state;
+    z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & U64_MASK;
+    z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & U64_MASK;
+    return z ^ (z >> 31n);
+  }
+
+  genRange(bound: number): number {
+    const b = BigInt(bound);
+    const threshold = (U64_MOD - b) % b;
+    while (true) {
+      const r = this.nextU64();
+      if (r >= threshold) return Number(r % b);
+    }
+  }
 }
 
 /**
- * FlowSOM Clustering: 2D Self-Organizing Map (SOM) codebook grid + k-means++ metaclustering
+ * Deterministic unweighted Ward agglomerative metaclustering on occupied SOM codebook nodes,
+ * matching Van Gassen et al. (2015) / Rust `ward_metacluster` so rare populations on 1 SOM node
+ * are never swallowed by event-count weighting (R08-P0-2).
+ */
+function wardMetaclusterUnweighted(
+  codebook: Float64Array,
+  nodeCounts: Int32Array,
+  numNodes: number,
+  d: number,
+  metaClusters: number,
+): { nodeToMetaCluster: Int32Array; effectiveK: number } {
+  const activeNodes: number[] = [];
+  for (let u = 0; u < numNodes; u++) {
+    if (nodeCounts[u] > 0) activeNodes.push(u);
+  }
+  const seedNodes = activeNodes.length > 0 ? activeNodes : Array.from({ length: numNodes }, (_, u) => u);
+  const m = seedNodes.length;
+  const effectiveK = Math.max(1, Math.min(metaClusters, m));
+
+  const alive = new Uint8Array(m).fill(1);
+  // Unweighted Ward: every occupied SOM node carries unit weight 1.0 (not event count).
+  const weights = new Float64Array(m).fill(1.0);
+  const centroids: Float64Array[] = seedNodes.map((u) =>
+    Float64Array.from(codebook.subarray(u * d, (u + 1) * d)),
+  );
+  const members: number[][] = seedNodes.map((u) => [u]);
+
+  const wardCost = (wa: number, ca: Float64Array, wb: number, cb: Float64Array): number => {
+    let distSq = 0;
+    for (let f = 0; f < d; f++) {
+      const diff = ca[f] - cb[f];
+      distSq += diff * diff;
+    }
+    return ((wa * wb) / (wa + wb)) * distSq;
+  };
+
+  const bestPartner = new Int32Array(m).fill(-1);
+  const bestCost = new Float64Array(m).fill(Infinity);
+
+  const recomputeBest = (i: number): void => {
+    let bp = -1;
+    let bc = Infinity;
+    const wi = weights[i];
+    const ci = centroids[i];
+    for (let j = 0; j < m; j++) {
+      if (j === i || !alive[j]) continue;
+      const c = wardCost(wi, ci, weights[j], centroids[j]);
+      if (c < bc || (c === bc && (bp === -1 || j < bp))) {
+        bc = c;
+        bp = j;
+      }
+    }
+    bestPartner[i] = bp;
+    bestCost[i] = bc;
+  };
+
+  for (let i = 0; i < m; i++) recomputeBest(i);
+
+  let remaining = m;
+  while (remaining > effectiveK) {
+    let minCost = Infinity;
+    let mergeA = -1;
+    let mergeB = -1;
+    for (let i = 0; i < m; i++) {
+      if (!alive[i]) continue;
+      const j = bestPartner[i];
+      if (j < 0 || !alive[j]) continue;
+      const lo = i < j ? i : j;
+      const hi = i < j ? j : i;
+      const c = bestCost[i];
+      if (
+        c < minCost ||
+        (c === minCost && (mergeA === -1 || lo < mergeA || (lo === mergeA && hi < mergeB)))
+      ) {
+        minCost = c;
+        mergeA = lo;
+        mergeB = hi;
+      }
+    }
+    if (mergeA < 0 || mergeB < 0) break;
+
+    const wa = weights[mergeA];
+    const wb = weights[mergeB];
+    const wNew = wa + wb;
+    const ca = centroids[mergeA];
+    const cb = centroids[mergeB];
+    for (let f = 0; f < d; f++) {
+      ca[f] = (wa * ca[f] + wb * cb[f]) / wNew;
+    }
+    weights[mergeA] = wNew;
+    for (const u of members[mergeB]) members[mergeA].push(u);
+    members[mergeB] = [];
+    alive[mergeB] = 0;
+    bestPartner[mergeB] = -1;
+    bestCost[mergeB] = Infinity;
+    remaining--;
+
+    recomputeBest(mergeA);
+    for (let k = 0; k < m; k++) {
+      if (!alive[k] || k === mergeA) continue;
+      if (bestPartner[k] === mergeA || bestPartner[k] === mergeB) {
+        recomputeBest(k);
+      } else {
+        const c = wardCost(weights[k], centroids[k], weights[mergeA], centroids[mergeA]);
+        if (c < bestCost[k] || (c === bestCost[k] && mergeA < bestPartner[k])) {
+          bestCost[k] = c;
+          bestPartner[k] = mergeA;
+        }
+      }
+    }
+  }
+
+  // Canonical deterministic cluster IDs: descending total event count, tie-break by lowest SOM node index.
+  const finalClusters: Array<{ totalEvents: number; minNode: number; nodes: number[] }> = [];
+  for (let i = 0; i < m; i++) {
+    if (!alive[i]) continue;
+    const nodes = members[i];
+    nodes.sort((a, b) => a - b);
+    let totalEvents = 0;
+    for (const u of nodes) totalEvents += nodeCounts[u];
+    finalClusters.push({ totalEvents, minNode: nodes[0], nodes });
+  }
+  finalClusters.sort((a, b) => b.totalEvents - a.totalEvents || a.minNode - b.minNode);
+
+  const nodeMeta = new Int32Array(numNodes).fill(-1);
+  for (let cid = 0; cid < finalClusters.length; cid++) {
+    for (const u of finalClusters[cid].nodes) {
+      nodeMeta[u] = cid;
+    }
+  }
+
+  // Empty SOM nodes inherit the metacluster of their nearest populated codebook node in Float64.
+  if (activeNodes.length > 0 && activeNodes.length < numNodes) {
+    for (let u = 0; u < numNodes; u++) {
+      if (nodeMeta[u] !== -1) continue;
+      const offU = u * d;
+      let bestActive = activeNodes[0];
+      let bestDist = Infinity;
+      for (let idx = 0; idx < activeNodes.length; idx++) {
+        const a = activeNodes[idx];
+        const offA = a * d;
+        let dist = 0;
+        for (let f = 0; f < d; f++) {
+          const diff = codebook[offU + f] - codebook[offA + f];
+          dist += diff * diff;
+        }
+        if (dist < bestDist || (dist === bestDist && a < bestActive)) {
+          bestDist = dist;
+          bestActive = a;
+        }
+      }
+      nodeMeta[u] = nodeMeta[bestActive];
+    }
+  } else {
+    for (let u = 0; u < numNodes; u++) {
+      if (nodeMeta[u] === -1) nodeMeta[u] = 0;
+    }
+  }
+
+  return { nodeToMetaCluster: nodeMeta, effectiveK: finalClusters.length };
+}
+
+/**
+ * FlowSOM Clustering: 2D Batch Self-Organizing Map (10x10 default grid) + unweighted Ward
+ * hierarchical metaclustering (unified with Rust `highdim_accel::run_flowsom_parallel`),
  * returning cluster IDs and cluster x marker expression heatmaps.
  */
 export function runFlowSom(
@@ -1264,6 +1498,7 @@ export function runFlowSom(
     channels?: string[];
     gridSize?: number;
     metaClusters?: number;
+    epochs?: number;
     maxEvents?: number;
     mask?: Uint8Array | null;
     seed?: number;
@@ -1276,20 +1511,20 @@ export function runFlowSom(
     mask: options.mask,
     seed,
   });
-  const n = indices.length;
-  const { data, rawTransformed, d, resolvedChannels } = buildFeatureMatrix(
+  const { data, rawTransformed, d, resolvedChannels, validIndices } = buildFeatureMatrix(
     dataset,
     options.channels ?? [],
     indices,
     options.transforms,
     options.scale ?? true,
   );
+  const n = validIndices.length;
 
   if (n === 0) {
     return {
       method: 'flowsom',
       channels: resolvedChannels,
-      sampleIndices: indices,
+      sampleIndices: validIndices,
       clusterIds: new Int32Array(0),
       clusterCount: 0,
       clusterSizes: [],
@@ -1308,7 +1543,7 @@ export function runFlowSom(
   return {
     method: 'flowsom',
     channels: resolvedChannels,
-    sampleIndices: indices,
+    sampleIndices: validIndices,
     clusterIds,
     clusterCount: metaClusterCount,
     clusterSizes,
@@ -1342,12 +1577,16 @@ export function nearestSomNode(
   return bmu;
 }
 
-/** Train a FlowSOM grid + metaclusters directly on an already-standardized n x d feature matrix (n >= 1). */
+/**
+ * Train a FlowSOM grid + unweighted Ward metaclusters directly on an n x d feature matrix (n >= 1).
+ * Unified with Rust `highdim_accel::run_flowsom_parallel` (10x10 default grid, 10-epoch deterministic
+ * Batch SOM, SplitMix64 sampling without replacement, Float64 unweighted Ward on occupied nodes).
+ */
 export function trainFlowSomFromMatrix(
   data: Float64Array,
   n: number,
   d: number,
-  options: { gridSize?: number; metaClusters?: number; seed?: number } = {},
+  options: { gridSize?: number; metaClusters?: number; epochs?: number; seed?: number } = {},
 ): {
   gridSize: number;
   metaClusterCount: number;
@@ -1356,66 +1595,107 @@ export function trainFlowSomFromMatrix(
   nodeToMetaCluster: Int32Array;
   clusterIds: Int32Array;
 } {
-  const rng = new SeededRng(options.seed ?? 42);
-  const rawGrid = options.gridSize ?? 8;
-  const gridSize = Math.max(1, Math.min(32, Math.floor(Number.isFinite(rawGrid) && rawGrid > 0 ? rawGrid : 8)));
+  const seed = options.seed ?? 42;
+  const rawGrid = options.gridSize ?? 10;
+  const gridSize = Math.max(
+    1,
+    Math.min(32, Math.floor(Number.isFinite(rawGrid) && rawGrid > 0 ? rawGrid : 10)),
+  );
   const numNodes = gridSize * gridSize;
   const rawMeta = options.metaClusters ?? 8;
   const requestedMeta = Math.floor(Number.isFinite(rawMeta) && rawMeta > 0 ? rawMeta : 8);
   const metaK = Math.max(1, Math.min(requestedMeta, numNodes, n));
+  const rawEpochs = options.epochs ?? 10;
+  const epochs = Math.max(
+    1,
+    Math.min(200, Math.floor(Number.isFinite(rawEpochs) && rawEpochs > 0 ? rawEpochs : 10)),
+  );
 
-  // Initialize SOM codebook vectors from deterministic sample points
-  const codebook = new Float64Array(numNodes * d);
-  for (let u = 0; u < numNodes; u++) {
-    const src = Math.floor(rng.next() * n);
-    for (let f = 0; f < d; f++) codebook[u * d + f] = data[src * d + f];
-  }
-
-  // Train 2D rectangular SOM grid with shuffled event order per epoch (eliminates acquisition-order recency bias)
-  const epochs = 6;
-  const totalSteps = epochs * n;
-  const initRadius = gridSize / 2;
-  const trainOrder = Int32Array.from({ length: n }, (_, i) => i);
-
-  for (let epoch = 0; epoch < epochs; epoch++) {
-    for (let i = n - 1; i > 0; i--) {
-      const j = Math.floor(rng.next() * (i + 1));
-      const tmp = trainOrder[i];
-      trainOrder[i] = trainOrder[j];
-      trainOrder[j] = tmp;
-    }
-
-    for (let stepIdx = 0; stepIdx < n; stepIdx++) {
-      const i = trainOrder[stepIdx];
-      const step = epoch * n + stepIdx;
-      const frac = step / Math.max(1, totalSteps);
-      const lr = 0.05 * (1 - frac) + 0.005;
-      const radius = Math.max(0.6, initRadius * (1 - frac));
-      const rad2 = 2 * radius * radius;
-
-      // Find Best Matching Unit (BMU)
-      const offI = i * d;
-      const bmu = nearestSomNode(data, offI, codebook, numNodes, d);
-
-      const bmuX = bmu % gridSize;
-      const bmuY = Math.floor(bmu / gridSize);
-
-      // Update neighborhood nodes
-      for (let u = 0; u < numNodes; u++) {
-        const ux = u % gridSize;
-        const uy = Math.floor(u / gridSize);
-        const gridDistSq = (ux - bmuX) ** 2 + (uy - bmuY) ** 2;
-        if (gridDistSq > radius * radius * 4) continue;
-        const infl = lr * Math.exp(-gridDistSq / rad2);
-        const offU = u * d;
-        for (let f = 0; f < d; f++) {
-          codebook[offU + f] += infl * (data[offI + f] - codebook[offU + f]);
-        }
+  // 1. Deterministic SplitMix64 initialization matching Rust `init_som_codebook`
+  const rng = new SplitMix64(seed);
+  const selected: number[] = [];
+  if (n >= numNodes) {
+    const picked = new Set<number>();
+    while (selected.length < numNodes) {
+      const idx = rng.genRange(n);
+      if (!picked.has(idx)) {
+        picked.add(idx);
+        selected.push(idx);
       }
     }
+  } else {
+    for (let u = 0; u < numNodes; u++) {
+      selected.push(u < n ? u : rng.genRange(n));
+    }
   }
 
-  // Assign each event to its trained BMU first so empty/dead SOM nodes never hijack metacluster centroids
+  let codebook = new Float64Array(numNodes * d);
+  for (let u = 0; u < numNodes; u++) {
+    const srcOff = selected[u] * d;
+    const dstOff = u * d;
+    for (let f = 0; f < d; f++) codebook[dstOff + f] = data[srcOff + f];
+  }
+
+  // Precompute squared 2D lattice distances between all SOM grid nodes
+  const gridDistSq = new Float64Array(numNodes * numNodes);
+  for (let u = 0; u < numNodes; u++) {
+    const ur = Math.floor(u / gridSize);
+    const uc = u % gridSize;
+    for (let v = 0; v < numNodes; v++) {
+      const dr = ur - Math.floor(v / gridSize);
+      const dc = uc - (v % gridSize);
+      gridDistSq[u * numNodes + v] = dr * dr + dc * dc;
+    }
+  }
+
+  // 2. Deterministic Batch SOM training (order-invariant, identical to Rust `run_flowsom_parallel`).
+  // Decay final neighborhood radius to 0.12 so the closing epoch settles each SOM node onto its own
+  // cell centroid instead of allowing dense neighbors (h(1)=0.135 at r=0.5) to pull rare-pop nodes back.
+  const rStart = Math.max(1.0, gridSize * 0.5);
+  const rEnd = 0.12;
+  const totalSums = new Float64Array(numNodes * d);
+  const totalCounts = new Int32Array(numNodes);
+  const numBuf = new Float64Array(d);
+
+  for (let epoch = 0; epoch < epochs; epoch++) {
+    const t = epochs <= 1 ? 1.0 : epoch / (epochs - 1);
+    const radius = rStart * Math.pow(rEnd / rStart, t);
+    const invTwoSigmaSq = 1.0 / (2.0 * radius * radius);
+
+    totalSums.fill(0);
+    totalCounts.fill(0);
+    for (let i = 0; i < n; i++) {
+      const offI = i * d;
+      const bmu = nearestSomNode(data, offI, codebook, numNodes, d);
+      totalCounts[bmu]++;
+      const offB = bmu * d;
+      for (let f = 0; f < d; f++) totalSums[offB + f] += data[offI + f];
+    }
+
+    const nextCodebook = Float64Array.from(codebook);
+    for (let j = 0; j < numNodes; j++) {
+      let denom = 0;
+      numBuf.fill(0);
+      const rowOff = j * numNodes;
+      for (let u = 0; u < numNodes; u++) {
+        const c = totalCounts[u];
+        if (c === 0) continue;
+        const h = Math.exp(-gridDistSq[rowOff + u] * invTwoSigmaSq);
+        if (h < 1e-12) continue;
+        denom += h * c;
+        const srcOff = u * d;
+        for (let f = 0; f < d; f++) numBuf[f] += h * totalSums[srcOff + f];
+      }
+      if (denom > 1e-12) {
+        const invDenom = 1.0 / denom;
+        const dstOff = j * d;
+        for (let f = 0; f < d; f++) nextCodebook[dstOff + f] = numBuf[f] * invDenom;
+      }
+    }
+    codebook = nextCodebook;
+  }
+
+  // 3. Final BMU assignment in Float64 precision
   const eventBmu = new Int32Array(n);
   const nodeEventCounts = new Int32Array(numNodes);
   for (let i = 0; i < n; i++) {
@@ -1424,51 +1704,34 @@ export function trainFlowSomFromMatrix(
     nodeEventCounts[bmu]++;
   }
 
-  const populatedNodes: number[] = [];
-  for (let u = 0; u < numNodes; u++) {
-    if (nodeEventCounts[u] > 0) populatedNodes.push(u);
-  }
-
-  const nodeMeta = new Int32Array(numNodes);
-  const effectiveK = Math.max(1, Math.min(metaK, populatedNodes.length || numNodes));
-  if (populatedNodes.length > 0) {
-    const popCodebook = new Float64Array(populatedNodes.length * d);
-    for (let p = 0; p < populatedNodes.length; p++) {
-      const u = populatedNodes[p];
-      for (let f = 0; f < d; f++) popCodebook[p * d + f] = codebook[u * d + f];
-    }
-    const { labels: popLabels } = kmeansPlusPlus(popCodebook, populatedNodes.length, d, effectiveK, rng, 3);
-    for (let p = 0; p < populatedNodes.length; p++) {
-      nodeMeta[populatedNodes[p]] = popLabels[p];
-    }
-    // Nodes without training events inherit the metacluster of their nearest populated node, so later
-    // events projected onto them are never silently assigned to metacluster 0
-    for (let u = 0; u < numNodes; u++) {
-      if (nodeEventCounts[u] > 0) continue;
-      const p = nearestSomNode(codebook, u * d, popCodebook, populatedNodes.length, d);
-      nodeMeta[u] = popLabels[p];
-    }
-  }
+  // 4. Unweighted Ward hierarchical metaclustering on populated SOM nodes
+  const { nodeToMetaCluster, effectiveK } = wardMetaclusterUnweighted(
+    codebook,
+    nodeEventCounts,
+    numNodes,
+    d,
+    metaK,
+  );
 
   const clusterIds = new Int32Array(n);
   for (let i = 0; i < n; i++) {
-    clusterIds[i] = nodeMeta[eventBmu[i]];
+    clusterIds[i] = nodeToMetaCluster[eventBmu[i]];
   }
 
   return {
     gridSize,
     metaClusterCount: effectiveK,
     codebook,
-    nodeToMetaCluster: nodeMeta,
+    nodeToMetaCluster,
     clusterIds,
   };
 }
 
 /**
- * Multi-level Leiden-style modularity community detection over a kNN similarity graph:
- * 1. Local modularity moving
- * 2. Connected-component refinement within each community (ensures no disconnected clusters)
- * 3. Super-node graph aggregation repeated across hierarchy levels until convergence.
+ * Traag, Waltman & van Eck (2019) Leiden modularity community detection over a kNN similarity graph:
+ * 1. Queue-based fast local moving (`MoveNodesFast`, including empty singleton moves)
+ * 2. gamma-well-connected refinement (`RefinePartition`) splitting weakly bridged sub-communities
+ * 3. Aggregation on the refined partition initialized from the unrefined partition, iterated to convergence.
  */
 export function runLeidenClustering(
   dataset: FcsDataset,
@@ -1488,14 +1751,14 @@ export function runLeidenClustering(
     mask: options.mask,
     seed,
   });
-  const n = indices.length;
-  const { data, rawTransformed, d, resolvedChannels } = buildFeatureMatrix(
+  const { data, rawTransformed, d, resolvedChannels, validIndices } = buildFeatureMatrix(
     dataset,
     options.channels ?? [],
     indices,
     options.transforms,
     options.scale ?? true,
   );
+  const n = validIndices.length;
 
   const { clusterIds, clusterCount } = computeLeidenFromMatrix(data, n, d, { ...options, seed });
   const { clusterSizes, heatmapMedians, heatmapZScores } = buildClusterHeatmap(
@@ -1507,7 +1770,7 @@ export function runLeidenClustering(
   return {
     method: 'leiden',
     channels: resolvedChannels,
-    sampleIndices: indices,
+    sampleIndices: validIndices,
     clusterIds,
     clusterCount,
     clusterSizes,
@@ -1516,7 +1779,425 @@ export function runLeidenClustering(
   };
 }
 
-/** Run Leiden-style community detection directly on an already-standardized n x d feature matrix. */
+interface WeightedCsrGraph {
+  n: number;
+  /** CSR row offsets of length n + 1 (excludes self-loops) */
+  offsets: Int32Array;
+  /** Target vertex IDs for off-diagonal edges */
+  targets: Int32Array;
+  /** Positive symmetric edge weights for off-diagonal edges */
+  weights: Float64Array;
+  /** Total vertex degree k_u including self-loop contribution (sum_u degree[u] === 2m) */
+  degree: Float64Array;
+  /** Internal self-loop weight contribution 2*W_uu stored per vertex (for exact Q computation) */
+  selfLoop: Float64Array;
+}
+
+function buildCsrFromAdjacency(
+  adj: Array<Map<number, number>>,
+  degree: Float64Array,
+  selfLoop: Float64Array,
+): WeightedCsrGraph {
+  const n = adj.length;
+  const offsets = new Int32Array(n + 1);
+  let totalEdges = 0;
+  for (let u = 0; u < n; u++) {
+    offsets[u] = totalEdges;
+    for (const [v, w] of adj[u]) {
+      if (v !== u && w > 0) totalEdges++;
+    }
+  }
+  offsets[n] = totalEdges;
+  const targets = new Int32Array(totalEdges);
+  const weights = new Float64Array(totalEdges);
+  let ptr = 0;
+  for (let u = 0; u < n; u++) {
+    for (const [v, w] of adj[u]) {
+      if (v !== u && w > 0) {
+        targets[ptr] = v;
+        weights[ptr] = w;
+        ptr++;
+      }
+    }
+  }
+  return { n, offsets, targets, weights, degree, selfLoop };
+}
+
+function computeGraphModularity(
+  g: WeightedCsrGraph,
+  comm: Int32Array,
+  gamma: number,
+  inv2M: number,
+): number {
+  if (inv2M === 0) return 0;
+  const commTot = new Map<number, number>();
+  let inWeight = 0;
+  for (let u = 0; u < g.n; u++) {
+    const cu = comm[u];
+    commTot.set(cu, (commTot.get(cu) ?? 0) + g.degree[u]);
+    inWeight += g.selfLoop[u];
+    const start = g.offsets[u];
+    const end = g.offsets[u + 1];
+    for (let e = start; e < end; e++) {
+      if (comm[g.targets[e]] === cu) inWeight += g.weights[e];
+    }
+  }
+  let pen = 0;
+  for (const tot of commTot.values()) {
+    const frac = tot * inv2M;
+    pen += frac * frac;
+  }
+  return inWeight * inv2M - gamma * pen;
+}
+
+/** Compact arbitrary community labels to contiguous 0..numComms-1 in place. */
+function compactLabels(comm: Int32Array): number {
+  const n = comm.length;
+  const map = new Int32Array(n).fill(-1);
+  let nextId = 0;
+  for (let i = 0; i < n; i++) {
+    const c = comm[i];
+    if (c >= 0 && c < n) {
+      let mapped = map[c];
+      if (mapped === -1) {
+        mapped = nextId++;
+        map[c] = mapped;
+      }
+      comm[i] = mapped;
+    } else {
+      // Fallback for out-of-range labels
+      const fallback = new Map<number, number>();
+      let nid = 0;
+      for (let j = 0; j < n; j++) {
+        let m = fallback.get(comm[j]);
+        if (m === undefined) {
+          m = nid++;
+          fallback.set(comm[j], m);
+        }
+        comm[j] = m;
+      }
+      return nid;
+    }
+  }
+  return nextId;
+}
+
+/**
+ * Traag et al. (2019) Algorithm A.2 `MoveNodesFast`: queue-based local modularity optimization
+ * allowing moves to empty singleton communities, converging strictly to 0 suboptimal nodes.
+ */
+function leidenMoveNodesFast(
+  g: WeightedCsrGraph,
+  comm: Int32Array,
+  rng: SeededRng,
+  gamma: number,
+  inv2M: number,
+): boolean {
+  const n = g.n;
+  if (n <= 1 || inv2M === 0) return false;
+  compactLabels(comm);
+
+  const commTot = new Float64Array(n);
+  const commSize = new Int32Array(n);
+  for (let u = 0; u < n; u++) {
+    const c = comm[u];
+    commTot[c] += g.degree[u];
+    commSize[c]++;
+  }
+
+  // Stack of currently empty community IDs in 0..n-1 for O(1) singleton creation
+  const emptyStack = new Int32Array(n);
+  let emptyTop = 0;
+  for (let c = n - 1; c >= 0; c--) {
+    if (commSize[c] === 0) emptyStack[emptyTop++] = c;
+  }
+
+  // Initial queue contains all vertices in seeded random order
+  const queue = new Int32Array(n);
+  const inQueue = new Uint8Array(n).fill(1);
+  for (let i = 0; i < n; i++) queue[i] = i;
+  for (let i = n - 1; i > 0; i--) {
+    const j = Math.floor(rng.next() * (i + 1));
+    const tmp = queue[i];
+    queue[i] = queue[j];
+    queue[j] = tmp;
+  }
+
+  let qHead = 0;
+  let qTail = 0;
+  let qCount = n;
+
+  const commWeights = new Float64Array(n);
+  const touched = new Int32Array(n);
+  const touchedFlag = new Uint8Array(n);
+
+  let anyMove = false;
+  const maxPops = Math.max(200_000, 128 * n);
+  let pops = 0;
+
+  while (qCount > 0 && pops < maxPops) {
+    const u = queue[qHead];
+    qHead++;
+    if (qHead === n) qHead = 0;
+    qCount--;
+    inQueue[u] = 0;
+    pops++;
+
+    const curC = comm[u];
+    const ku = g.degree[u];
+    commTot[curC] -= ku;
+    commSize[curC]--;
+
+    let touchedLen = 0;
+    const start = g.offsets[u];
+    const end = g.offsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const c = comm[g.targets[e]];
+      commWeights[c] += g.weights[e];
+      if (!touchedFlag[c]) {
+        touchedFlag[c] = 1;
+        touched[touchedLen++] = c;
+      }
+    }
+
+    const curGain = commWeights[curC] - gamma * ku * commTot[curC] * inv2M;
+    let bestC = curC;
+    let bestGain = curGain;
+
+    // Allow splitting out into a new empty singleton community (gain = 0) when curGain < 0
+    if (commSize[curC] > 0 && 0 > bestGain + 1e-12) {
+      bestGain = 0;
+      bestC = -1;
+    }
+
+    for (let t = 0; t < touchedLen; t++) {
+      const c = touched[t];
+      if (c === curC) continue;
+      const gain = commWeights[c] - gamma * ku * commTot[c] * inv2M;
+      if (gain > bestGain + 1e-12) {
+        bestGain = gain;
+        bestC = c;
+      }
+    }
+
+    for (let t = 0; t < touchedLen; t++) {
+      const c = touched[t];
+      commWeights[c] = 0;
+      touchedFlag[c] = 0;
+    }
+
+    if (bestC === -1) {
+      bestC = emptyStack[--emptyTop];
+    }
+
+    comm[u] = bestC;
+    commTot[bestC] += ku;
+    commSize[bestC]++;
+
+    if (bestC !== curC) {
+      if (commSize[curC] === 0) {
+        emptyStack[emptyTop++] = curC;
+      }
+      anyMove = true;
+      for (let e = start; e < end; e++) {
+        const v = g.targets[e];
+        if (comm[v] !== bestC && !inQueue[v]) {
+          inQueue[v] = 1;
+          queue[qTail] = v;
+          qTail++;
+          if (qTail === n) qTail = 0;
+          qCount++;
+        }
+      }
+    }
+  }
+
+  return anyMove;
+}
+
+/**
+ * Traag et al. (2019) Algorithm A.3 `RefinePartition`:
+ * Within each parent community S, starts from singletons and stochastically merges only
+ * gamma-well-connected vertices/sub-communities (e(R, S \ R) >= gamma * K_R * (K_S - K_R) / (2m)),
+ * guaranteeing every refined sub-community is connected and gamma-well-connected.
+ */
+function leidenRefinePartition(
+  g: WeightedCsrGraph,
+  parentComm: Int32Array,
+  numParents: number,
+  rng: SeededRng,
+  gamma: number,
+  inv2M: number,
+  theta = 0.01,
+): { refComm: Int32Array; nRef: number } {
+  const n = g.n;
+  const refComm = new Int32Array(n);
+  const refSize = new Int32Array(n).fill(1);
+  const subTot = new Float64Array(n);
+  const subExtInS = new Float64Array(n);
+  const extInS = new Float64Array(n);
+
+  // Group vertices by parent community
+  const parentCounts = new Int32Array(numParents);
+  const parentTot = new Float64Array(numParents);
+  for (let u = 0; u < n; u++) {
+    refComm[u] = u;
+    subTot[u] = g.degree[u];
+    const p = parentComm[u];
+    parentCounts[p]++;
+    parentTot[p] += g.degree[u];
+  }
+  const parentOff = new Int32Array(numParents + 1);
+  for (let p = 0; p < numParents; p++) parentOff[p + 1] = parentOff[p] + parentCounts[p];
+  const parentCursor = Int32Array.from(parentOff);
+  const parentMembers = new Int32Array(n);
+  for (let u = 0; u < n; u++) {
+    const p = parentComm[u];
+    parentMembers[parentCursor[p]++] = u;
+    const start = g.offsets[u];
+    const end = g.offsets[u + 1];
+    let ext = 0;
+    for (let e = start; e < end; e++) {
+      if (parentComm[g.targets[e]] === p) ext += g.weights[e];
+    }
+    extInS[u] = ext;
+    subExtInS[u] = ext;
+  }
+
+  const subWeights = new Float64Array(n);
+  const touched = new Int32Array(n);
+  const touchedFlag = new Uint8Array(n);
+  const candSub = new Int32Array(n);
+  const candGain = new Float64Array(n);
+
+  for (let p = 0; p < numParents; p++) {
+    const pStart = parentOff[p];
+    const pEnd = parentOff[p + 1];
+    const pSize = pEnd - pStart;
+    if (pSize <= 1) continue;
+    const Ks = parentTot[p];
+
+    // Seeded random traversal order within community S
+    for (let i = pEnd - 1; i > pStart; i--) {
+      const j = pStart + Math.floor(rng.next() * (i - pStart + 1));
+      const tmp = parentMembers[i];
+      parentMembers[i] = parentMembers[j];
+      parentMembers[j] = tmp;
+    }
+
+    for (let idx = pStart; idx < pEnd; idx++) {
+      const v = parentMembers[idx];
+      const curR = refComm[v];
+      // Only consider vertices that are still singletons and gamma-well-connected within S
+      if (refSize[curR] !== 1) continue;
+      const kv = g.degree[v];
+      if (extInS[v] + 1e-12 < gamma * kv * (Ks - kv) * inv2M) continue;
+
+      let touchedLen = 0;
+      const start = g.offsets[v];
+      const end = g.offsets[v + 1];
+      for (let e = start; e < end; e++) {
+        const u = g.targets[e];
+        if (parentComm[u] !== p) continue;
+        const r = refComm[u];
+        if (r === curR) continue;
+        subWeights[r] += g.weights[e];
+        if (!touchedFlag[r]) {
+          touchedFlag[r] = 1;
+          touched[touchedLen++] = r;
+        }
+      }
+
+      let candLen = 0;
+      let maxScaled = -Infinity;
+      for (let t = 0; t < touchedLen; t++) {
+        const r = touched[t];
+        const kr = subTot[r];
+        if (subExtInS[r] + 1e-12 < gamma * kr * (Ks - kr) * inv2M) continue;
+        const gain = subWeights[r] - gamma * kv * kr * inv2M;
+        if (gain >= -1e-12) {
+          const scaledDeltaQ = (Math.max(0, gain) * 2 * inv2M) / theta;
+          candSub[candLen] = r;
+          candGain[candLen] = scaledDeltaQ;
+          if (scaledDeltaQ > maxScaled) maxScaled = scaledDeltaQ;
+          candLen++;
+        }
+      }
+
+      if (candLen > 0) {
+        let chosenR = candSub[0];
+        if (candLen > 1) {
+          let sumExp = 0;
+          for (let c = 0; c < candLen; c++) {
+            const z = candGain[c] - maxScaled;
+            const w = z > -700 ? Math.exp(z) : 0;
+            candGain[c] = w;
+            sumExp += w;
+          }
+          if (sumExp > 0) {
+            let draw = rng.next() * sumExp;
+            chosenR = candSub[candLen - 1];
+            for (let c = 0; c < candLen; c++) {
+              draw -= candGain[c];
+              if (draw <= 0) {
+                chosenR = candSub[c];
+                break;
+              }
+            }
+          }
+        }
+
+        // Merge singleton v into chosenR and update subTot & subExtInS in O(1)
+        const wToR = subWeights[chosenR];
+        refComm[v] = chosenR;
+        refSize[curR] = 0;
+        refSize[chosenR]++;
+        subTot[chosenR] += kv;
+        subExtInS[chosenR] = Math.max(0, subExtInS[chosenR] + extInS[v] - 2 * wToR);
+      }
+
+      for (let t = 0; t < touchedLen; t++) {
+        const r = touched[t];
+        subWeights[r] = 0;
+        touchedFlag[r] = 0;
+      }
+    }
+  }
+
+  const nRef = compactLabels(refComm);
+  return { refComm, nRef };
+}
+
+function aggregateWeightedGraph(
+  g: WeightedCsrGraph,
+  refComm: Int32Array,
+  nRef: number,
+): WeightedCsrGraph {
+  const adj: Array<Map<number, number>> = Array.from({ length: nRef }, () => new Map());
+  const degree = new Float64Array(nRef);
+  const selfLoop = new Float64Array(nRef);
+
+  for (let u = 0; u < g.n; u++) {
+    const cu = refComm[u];
+    degree[cu] += g.degree[u];
+    selfLoop[cu] += g.selfLoop[u];
+    const start = g.offsets[u];
+    const end = g.offsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const cv = refComm[g.targets[e]];
+      const w = g.weights[e];
+      if (cu === cv) {
+        selfLoop[cu] += w;
+      } else {
+        adj[cu].set(cv, (adj[cu].get(cv) ?? 0) + w);
+      }
+    }
+  }
+
+  return buildCsrFromAdjacency(adj, degree, selfLoop);
+}
+
+/** Run Traag, Waltman & van Eck (2019) Leiden modularity clustering on an n x d feature matrix. */
 export function computeLeidenFromMatrix(
   data: Float64Array,
   n: number,
@@ -1524,6 +2205,7 @@ export function computeLeidenFromMatrix(
   options: { nNeighbors?: number; resolution?: number; seed?: number } = {},
 ): { clusterIds: Int32Array; clusterCount: number } {
   const seed = options.seed ?? 42;
+  assertFiniteMatrix(data, n, d, 'computeLeidenFromMatrix');
   if (n <= 1) return { clusterIds: new Int32Array(n), clusterCount: n };
 
   const k = clampNeighborCount(options.nNeighbors, n);
@@ -1531,142 +2213,135 @@ export function computeLeidenFromMatrix(
   const resolution = Number.isFinite(rawRes) && rawRes >= 0 ? rawRes : 0.8;
   const { knnIdx, knnDist } = computeKnnGraph(data, n, d, k, seed);
 
-  // Build undirected weighted adjacency list
-  let curN = n;
-  let curAdj: Array<Map<number, number>> = Array.from({ length: n }, () => new Map());
-  let totalWeight2M = 0;
+  // Compute global median positive kNN distance as rail-saturation fallback (R08-P1-5)
+  const posSample: number[] = [];
+  for (let i = 0; i < knnDist.length; i++) {
+    const dv = knnDist[i];
+    if (dv > 1e-9) posSample.push(dv);
+  }
+  let fallbackScale = 1.0;
+  if (posSample.length > 0) {
+    posSample.sort((a, b) => a - b);
+    fallbackScale = posSample[posSample.length >>> 1];
+  }
 
+  // Build undirected weighted level-0 adjacency graph without rail-saturation weight underflow
+  const adj0: Array<Map<number, number>> = Array.from({ length: n }, () => new Map());
   for (let i = 0; i < n; i++) {
     const off = i * k;
-    const scale = Math.max(1e-6, knnDist[off + Math.min(k - 1, 4)]);
+    const refIdx = Math.min(k - 1, 4);
+    let scale = knnDist[off + refIdx];
+    if (!(scale > 1e-9)) {
+      // Duplicate / rail-saturated events have knnDist[off + 4] === 0; pick the 5th (or last) positive
+      // neighbor distance, or global median positive distance, so edges never underflow to 0.0.
+      let posSeen = 0;
+      let chosenPos = 0;
+      for (let m = 0; m < k; m++) {
+        const dv = knnDist[off + m];
+        if (dv > 1e-9) {
+          chosenPos = dv;
+          posSeen++;
+          if (posSeen === 5) break;
+        }
+      }
+      scale = chosenPos > 1e-9 ? chosenPos : fallbackScale;
+    }
     for (let m = 0; m < k; m++) {
       const j = knnIdx[off + m];
       if (j < 0 || j === i) continue;
       const w = Math.exp(-knnDist[off + m] / scale);
-      curAdj[i].set(j, (curAdj[i].get(j) ?? 0) + w);
-      curAdj[j].set(i, (curAdj[j].get(i) ?? 0) + w);
+      if (!(w > 0)) continue;
+      adj0[i].set(j, (adj0[i].get(j) ?? 0) + w);
+      adj0[j].set(i, (adj0[j].get(i) ?? 0) + w);
     }
   }
-  let curDegree = new Float64Array(n);
+
+  const deg0 = new Float64Array(n);
+  let totalWeight2M = 0;
   for (let i = 0; i < n; i++) {
     let deg = 0;
-    for (const w of curAdj[i].values()) deg += w;
-    curDegree[i] = deg;
+    for (const w of adj0[i].values()) deg += w;
+    deg0[i] = deg;
     totalWeight2M += deg;
   }
   const inv2M = totalWeight2M > 0 ? 1 / totalWeight2M : 0;
+  const g0 = buildCsrFromAdjacency(adj0, deg0, new Float64Array(n));
 
-  // Map each original event -> current super-node index
-  const origToNode = Int32Array.from({ length: n }, (_, i) => i);
   const rng = new SeededRng(seed + 77);
+  let bestComm = Int32Array.from({ length: n }, (_, i) => i);
+  let bestQ = computeGraphModularity(g0, bestComm, resolution, inv2M);
 
-  for (let level = 0; level < 6; level++) {
-    // Phase 1: Local modularity moving on current graph
-    const comm = new Int32Array(curN);
-    const commTot = new Float64Array(curN);
-    for (let i = 0; i < curN; i++) {
-      comm[i] = i;
-      commTot[i] = curDegree[i];
-    }
-    const order = Array.from({ length: curN }, (_, i) => i);
-    let anyMove = false;
+  // Outer Leiden iterations (matching igraph n_iterations = -1 convergence)
+  for (let outer = 0; outer < 12; outer++) {
+    let curG = g0;
+    let curComm = Int32Array.from(bestComm);
+    const origToCur = Int32Array.from({ length: n }, (_, i) => i);
+    let movedAtAnyLevel = false;
 
-    for (let pass = 0; pass < 15; pass++) {
-      for (let i = curN - 1; i > 0; i--) {
-        const j = Math.floor(rng.next() * (i + 1));
-        const tmp = order[i];
-        order[i] = order[j];
-        order[j] = tmp;
+    for (let level = 0; level < 16; level++) {
+      const moved = leidenMoveNodesFast(curG, curComm, rng, resolution, inv2M);
+      if (moved) movedAtAnyLevel = true;
+      const numComms = compactLabels(curComm);
+      if (numComms >= curG.n) break;
+
+      const { refComm, nRef } = leidenRefinePartition(
+        curG,
+        curComm,
+        numComms,
+        rng,
+        resolution,
+        inv2M,
+        0.01,
+      );
+      if (nRef >= curG.n) break;
+
+      // Aggregate graph on the REFINED partition while initializing communities from the UNREFINED partition
+      const nextG = aggregateWeightedGraph(curG, refComm, nRef);
+      const nextComm = new Int32Array(nRef);
+      for (let u = 0; u < curG.n; u++) {
+        nextComm[refComm[u]] = curComm[u];
+      }
+      compactLabels(nextComm);
+
+      for (let i = 0; i < n; i++) {
+        origToCur[i] = refComm[origToCur[i]];
       }
 
-      let moved = 0;
-      for (const i of order) {
-        const curC = comm[i];
-        const ki = curDegree[i];
-        commTot[curC] -= ki;
-
-        const neighWeights = new Map<number, number>();
-        neighWeights.set(curC, 0);
-        for (const [j, w] of curAdj[i]) {
-          if (j === i) continue; // self-loops are invariant across community moves
-          const cj = comm[j];
-          neighWeights.set(cj, (neighWeights.get(cj) ?? 0) + w);
-        }
-
-        let bestC = curC;
-        let bestGain = -Infinity;
-        for (const [c, wIn] of neighWeights) {
-          const gain = wIn - resolution * ki * commTot[c] * inv2M;
-          if (gain > bestGain + 1e-12) {
-            bestGain = gain;
-            bestC = c;
-          }
-        }
-
-        comm[i] = bestC;
-        commTot[bestC] += ki;
-        if (bestC !== curC) {
-          moved++;
-          anyMove = true;
-        }
-      }
-      if (moved <= Math.max(1, curN * 0.002)) break;
+      curG = nextG;
+      curComm = nextComm;
     }
 
-    // Phase 2: Leiden connected-component refinement inside each community
-    const refinedComm = new Int32Array(curN).fill(-1);
-    let nextRefinedId = 0;
-    const queue = new Int32Array(curN);
-    for (let start = 0; start < curN; start++) {
-      if (refinedComm[start] !== -1) continue;
-      const targetC = comm[start];
-      const rid = nextRefinedId++;
-      refinedComm[start] = rid;
-      let qHead = 0;
-      let qTail = 0;
-      queue[qTail++] = start;
-      while (qHead < qTail) {
-        const u = queue[qHead++];
-        for (const [v, w] of curAdj[u]) {
-          if (w > 0 && refinedComm[v] === -1 && comm[v] === targetC) {
-            refinedComm[v] = rid;
-            queue[qTail++] = v;
-          }
-        }
-      }
-    }
-
-    // Project original event labels onto refined super-nodes
+    const candComm = new Int32Array(n);
     for (let i = 0; i < n; i++) {
-      origToNode[i] = refinedComm[origToNode[i]];
+      candComm[i] = curComm[origToCur[i]];
     }
+    compactLabels(candComm);
 
-    // Stop when aggregation cannot compress the graph further
-    if (!anyMove || nextRefinedId >= curN || nextRefinedId <= 1) break;
-
-    // Phase 3: Aggregate into coarsened super-node graph preserving total weight 2M
-    const nextAdj: Array<Map<number, number>> = Array.from({ length: nextRefinedId }, () => new Map());
-    const nextDegree = new Float64Array(nextRefinedId);
-    for (let u = 0; u < curN; u++) {
-      const cu = refinedComm[u];
-      nextDegree[cu] += curDegree[u];
-      for (const [v, w] of curAdj[u]) {
-        const cv = refinedComm[v];
-        nextAdj[cu].set(cv, (nextAdj[cu].get(cv) ?? 0) + w);
-      }
+    const candQ = computeGraphModularity(g0, candComm, resolution, inv2M);
+    if (!movedAtAnyLevel) {
+      bestComm = candComm;
+      break;
     }
-    curN = nextRefinedId;
-    curAdj = nextAdj;
-    curDegree = nextDegree;
+    if (candQ > bestQ + 1e-12) {
+      bestComm = candComm;
+      bestQ = candQ;
+    } else {
+      // Final local optimality guarantee on level-0 graph
+      leidenMoveNodesFast(g0, bestComm, rng, resolution, inv2M);
+      break;
+    }
   }
+
+  // Final strict local-optimality verification pass on level-0 graph
+  leidenMoveNodesFast(g0, bestComm, rng, resolution, inv2M);
 
   // Relabel active communities to contiguous 0..C-1 sorted by descending size
   const counts = new Map<number, number>();
-  for (let i = 0; i < n; i++) counts.set(origToNode[i], (counts.get(origToNode[i]) ?? 0) + 1);
-  const sortedComms = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+  for (let i = 0; i < n; i++) counts.set(bestComm[i], (counts.get(bestComm[i]) ?? 0) + 1);
+  const sortedComms = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([id]) => id);
   const remap = new Map(sortedComms.map((id, idx) => [id, idx]));
   const clusterIds = new Int32Array(n);
-  for (let i = 0; i < n; i++) clusterIds[i] = remap.get(origToNode[i]) ?? 0;
+  for (let i = 0; i < n; i++) clusterIds[i] = remap.get(bestComm[i]) ?? 0;
 
   return { clusterIds, clusterCount: sortedComms.length };
 }

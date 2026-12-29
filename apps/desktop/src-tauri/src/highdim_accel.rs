@@ -257,21 +257,6 @@ fn find_bmu_f64(event: &[f32], codebook_flat: &[f64], n_nodes: usize, n_dims: us
     best_node
 }
 
-#[inline]
-fn find_bmu_f32(event: &[f32], codebook_flat: &[f32], n_nodes: usize, n_dims: usize) -> usize {
-    let mut best_node = 0usize;
-    let mut best_dist = f64::INFINITY;
-    for node in 0..n_nodes {
-        let start = node * n_dims;
-        let dist = squared_dist_f32(event, &codebook_flat[start..start + n_dims]);
-        if dist < best_dist {
-            best_dist = dist;
-            best_node = node;
-        }
-    }
-    best_node
-}
-
 /// Deterministic seeded SOM codebook initialization by sampling distinct dataset events
 /// (without replacement when `n_events >= n_nodes`, or with replacement otherwise).
 fn init_som_codebook(
@@ -315,24 +300,26 @@ fn init_som_codebook(
     codebook
 }
 
-/// Deterministic Ward's agglomerative metaclustering of `n_nodes` SOM codebook vectors into
-/// `meta_clusters` clusters.
+/// Deterministic unweighted Ward's agglomerative metaclustering of `n_nodes` SOM codebook vectors
+/// into `meta_clusters` clusters (unified with TS `wardMetaclusterUnweighted` and Van Gassen et al.
+/// 2015).
 ///
-/// When at least `meta_clusters` SOM nodes are populated (`node_counts[u] > 0`), Ward clustering
-/// runs on the populated nodes weighted by event count (preventing empty bridge nodes from
-/// distorting cluster boundaries), and any empty node is assigned to its nearest populated node's
-/// metacluster. Otherwise, uniform-weight Ward clustering runs on all `n_nodes`.
+/// When at least `meta_clusters` SOM nodes are populated (`node_counts[u] > 0`), unweighted Ward
+/// clustering (unit weight `1.0` per occupied SOM node, NOT event-count weighted) runs on the
+/// populated nodes in full `f64` precision so rare populations on 1 SOM node are preserved rather
+/// than swallowed by major clouds, and empty nodes inherit their nearest populated node's
+/// metacluster. Otherwise, unweighted Ward clustering runs on all `n_nodes`.
 fn ward_metacluster(
-    codebook_flat: &[f32],
+    codebook_flat: &[f64],
     node_counts: &[u32],
     n_nodes: usize,
     n_dims: usize,
     meta_clusters: usize,
 ) -> Vec<u16> {
     let active_nodes: Vec<usize> = (0..n_nodes).filter(|&u| node_counts[u] > 0).collect();
-    let use_active_weighted = active_nodes.len() >= meta_clusters;
+    let use_active_only = active_nodes.len() >= meta_clusters;
 
-    let seed_nodes: Vec<usize> = if use_active_weighted {
+    let seed_nodes: Vec<usize> = if use_active_only {
         active_nodes.clone()
     } else {
         (0..n_nodes).collect()
@@ -340,24 +327,11 @@ fn ward_metacluster(
 
     let m = seed_nodes.len();
     let mut alive = vec![true; m];
-    let mut weights: Vec<f64> = seed_nodes
-        .iter()
-        .map(|&u| {
-            if use_active_weighted {
-                node_counts[u] as f64
-            } else {
-                1.0_f64
-            }
-        })
-        .collect();
+    // Unweighted Ward: every SOM node starts with unit weight 1.0 (matches FlowSOM / TS).
+    let mut weights: Vec<f64> = vec![1.0_f64; m];
     let mut centroids: Vec<Vec<f64>> = seed_nodes
         .iter()
-        .map(|&u| {
-            codebook_flat[u * n_dims..(u + 1) * n_dims]
-                .iter()
-                .map(|&v| v as f64)
-                .collect()
-        })
+        .map(|&u| codebook_flat[u * n_dims..(u + 1) * n_dims].to_vec())
         .collect();
     let mut members: Vec<Vec<usize>> = seed_nodes.iter().map(|&u| vec![u]).collect();
 
@@ -503,8 +477,8 @@ fn ward_metacluster(
         }
     }
 
-    // Assign any inactive SOM nodes to the cluster of their nearest populated codebook node.
-    if use_active_weighted && active_nodes.len() < n_nodes {
+    // Assign any inactive SOM nodes to the cluster of their nearest populated codebook node (in f64).
+    if use_active_only && active_nodes.len() < n_nodes {
         for u in 0..n_nodes {
             if node_to_cluster[u] != u16::MAX {
                 continue;
@@ -514,7 +488,7 @@ fn ward_metacluster(
             let mut best_dist = f64::INFINITY;
             for &a in &active_nodes {
                 let a_vec = &codebook_flat[a * n_dims..(a + 1) * n_dims];
-                let d = squared_dist_f32(u_vec, a_vec);
+                let d = squared_dist_f64(u_vec, a_vec);
                 if d < best_dist || (d == best_dist && a < best_active) {
                     best_dist = d;
                     best_active = a;
@@ -577,7 +551,9 @@ pub fn run_flowsom_parallel(
     }
 
     let r_start = ((grid_size as f64) * 0.5).max(1.0);
-    let r_end = 0.5_f64;
+    // Decay final neighborhood radius to 0.12 so the closing epoch settles each SOM node onto its
+    // own cell centroid rather than allowing dense lattice neighbors to pull rare-pop nodes back.
+    let r_end = 0.12_f64;
     let chunk_floats = FLOWSOM_CHUNK_EVENTS * n_dims;
 
     // 2. Deterministic Rayon-parallel Batch SOM training.
@@ -656,10 +632,8 @@ pub fn run_flowsom_parallel(
         codebook_f64 = next_codebook;
     }
 
-    // Finalize f32 codebook so BMU assignments and metaclustering match the returned codebook.
-    let codebook_f32_flat: Vec<f32> = codebook_f64.iter().map(|&v| v as f32).collect();
-
-    // 3. Final parallel BMU assignment + deterministic per-node sums/counts.
+    // 3. Final parallel BMU assignment + deterministic per-node sums/counts in full f64 precision
+    // (avoids premature f32 codebook truncation before final BMU and Ward metaclustering, R08-P2-3).
     let final_chunk_results: Vec<(Vec<u16>, Vec<f64>, Vec<u32>)> = features
         .par_chunks(chunk_floats)
         .map(|chunk| {
@@ -668,7 +642,7 @@ pub fn run_flowsom_parallel(
             let mut local_sums = vec![0.0_f64; n_nodes * n_dims];
             let mut local_counts = vec![0_u32; n_nodes];
             for event in chunk.chunks_exact(n_dims) {
-                let bmu = find_bmu_f32(event, &codebook_f32_flat, n_nodes, n_dims);
+                let bmu = find_bmu_f64(event, &codebook_f64, n_nodes, n_dims);
                 bmus.push(bmu as u16);
                 local_counts[bmu] += 1;
                 let dst = &mut local_sums[bmu * n_dims..(bmu + 1) * n_dims];
@@ -693,9 +667,9 @@ pub fn run_flowsom_parallel(
         }
     }
 
-    // 4. Deterministic Ward agglomerative metaclustering on the SOM codebook.
+    // 4. Deterministic unweighted Ward agglomerative metaclustering on the f64 SOM codebook.
     let node_to_cluster = ward_metacluster(
-        &codebook_f32_flat,
+        &codebook_f64,
         &final_node_counts,
         n_nodes,
         n_dims,
@@ -739,9 +713,9 @@ pub fn run_flowsom_parallel(
         })
         .collect();
 
-    let codebook: Vec<Vec<f32>> = codebook_f32_flat
+    let codebook: Vec<Vec<f32>> = codebook_f64
         .chunks_exact(n_dims)
-        .map(|row| row.to_vec())
+        .map(|row| row.iter().map(|&v| v as f32).collect())
         .collect();
 
     Ok(FlowSomAccelResult {
@@ -1047,9 +1021,8 @@ pub fn build_knn_nndescent_parallel(
                 if incoming.is_empty() {
                     return 0usize;
                 }
-                incoming.sort_by(|a, b| cmp_dist_id(a.1, a.0, b.1, b.0));
-                // Deduplicate incoming proposals by candidate id (keep smallest distance).
-                // First sort by (id, dist) to drop duplicate ids cleanly, then re-sort by (dist, id).
+                // Deduplicate incoming proposals by candidate id (keep smallest distance),
+                // then order by (dist, id) for early-exit top-k merge (R08-P2-3).
                 incoming.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
                 incoming.dedup_by_key(|item| item.0);
                 incoming.sort_by(|a, b| cmp_dist_id(a.1, a.0, b.1, b.0));
@@ -1432,5 +1405,73 @@ mod tests {
         assert!(knn_extreme.distances.iter().all(|d| d.is_finite()));
         let json = serde_json::to_string(&knn_extreme).unwrap();
         assert!(!json.contains("null"));
+    }
+
+    #[test]
+    fn flowsom_unweighted_ward_isolates_rare_0p3pct_population_across_5_seeds() {
+        let mut rng = SplitMix64::new(2026);
+        let n_events = 10_000usize;
+        let n_dims = 10usize;
+        let counts_pop = [5_000usize, 3_000, 1_970, 30];
+        let mut features = vec![0.0_f32; n_events * n_dims];
+        let mut truth = vec![0usize; n_events];
+
+        let next_norm = |r: &mut SplitMix64| -> f64 {
+            let u1 = r.next_f64().max(1e-12);
+            let u2 = r.next_f64();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+
+        let mut ptr = 0usize;
+        for (p, &cnt) in counts_pop.iter().enumerate() {
+            for _ in 0..cnt {
+                truth[ptr] = p;
+                for j in 0..n_dims {
+                    let mut mu = 0.0;
+                    let mut sd = 1.0;
+                    if p == 1 && j == 0 {
+                        mu = 6.0;
+                    } else if p == 2 && j == 1 {
+                        mu = 6.0;
+                    } else if p == 3 {
+                        sd = 0.5;
+                        if j == 2 || j == 3 {
+                            mu = 10.0;
+                        }
+                    }
+                    features[ptr * n_dims + j] = (mu + sd * next_norm(&mut rng)) as f32;
+                }
+                ptr += 1;
+            }
+        }
+
+        for seed in [1u64, 7, 42, 99, 2026] {
+            let res = run_flowsom_parallel(&features, n_events, n_dims, 10, 4, 10, seed).unwrap();
+            let mut best_f1 = 0.0_f64;
+            for c in 0..4u16 {
+                let mut tp = 0usize;
+                let mut sz = 0usize;
+                for i in 0..n_events {
+                    if res.cluster_ids[i] == c {
+                        sz += 1;
+                        if truth[i] == 3 {
+                            tp += 1;
+                        }
+                    }
+                }
+                if sz > 0 && tp > 0 {
+                    let prec = tp as f64 / sz as f64;
+                    let rec = tp as f64 / 30.0;
+                    let f1 = 2.0 * prec * rec / (prec + rec);
+                    if f1 > best_f1 {
+                        best_f1 = f1;
+                    }
+                }
+            }
+            assert!(
+                best_f1 >= 0.95,
+                "seed {seed}: expected rare 0.3% population F1 >= 0.95, got {best_f1:.4}"
+            );
+        }
     }
 }

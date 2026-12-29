@@ -45,6 +45,8 @@ export interface CohortConcatResult {
   /** Row-major totalEvents x channels.length matrix of transformed (not z-scored) values */
   data: Float32Array;
   channels: string[];
+  /** Biological $PnS marker labels aligned to `channels` (empty string when unannotated) */
+  stains?: string[];
   totalEvents: number;
   /** Per row: index into `sampleSummaries` (NOT an event index, unlike DimRedResult.sampleIndices) */
   sampleIndices: Uint32Array;
@@ -61,6 +63,10 @@ export interface CohortConcatResult {
 export interface FlowSomCodebook {
   schemaVersion: 1;
   channels: string[];
+  /** Biological $PnS marker labels aligned to `channels` (checked on projection to block fluorochrome swaps) */
+  stains?: string[];
+  /** Compensation / spectral-unmixing state of training samples (warned on mismatch at projection) */
+  compensated?: boolean;
   transforms: Record<string, TransformSpec>;
   gridWidth: number;
   gridHeight: number;
@@ -85,6 +91,8 @@ export interface FlowSomAssignment {
   clusterCounts: number[];
   /** Percent of assigned events per metacluster */
   clusterPct: number[];
+  /** Projection provenance/QC warnings (compensation mismatch, ignored zero-SD channels, overridden stain mismatch) */
+  warnings?: string[];
 }
 
 export interface CohortConditionSummary {
@@ -186,10 +194,16 @@ export interface ConcatenateCohortOptions {
 export interface TrainFlowSomCodebookOptions {
   /** Channel name per matrix column */
   channels: string[];
+  /** Optional biological $PnS marker names aligned to `channels` */
+  stains?: string[];
+  /** Optional compensation/unmixing provenance flag for the training samples */
+  compensated?: boolean;
   /** Transform already applied to each column of `data` */
   transforms: Record<string, TransformSpec>;
   gridSize?: number;
   metaClusters?: number;
+  /** Z-score channels before SOM training (default true; pass false to preserve transformed scale) */
+  scale?: boolean;
   seed?: number;
   clusterLabels?: string[];
 }
@@ -199,6 +213,8 @@ export interface RunCohortHighDimOptions extends ConcatenateCohortOptions {
   clusterMethod?: 'flowsom' | 'leiden';
   metaClusters?: number;
   gridSize?: number;
+  /** Z-score channels before embedding/clustering (default true; pass false to preserve transformed scale) */
+  scale?: boolean;
   nNeighbors?: number;
   nEpochs?: number;
   minDist?: number;
@@ -238,11 +254,24 @@ function countEligible(sample: CohortSampleInput): number {
   return count;
 }
 
+function isDatasetCompensated(ds: FcsDataset): boolean {
+  return (
+    ds.keywords?.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true' ||
+    ds.keywords?.FLOWCYTO_UNMIXED?.toLowerCase() === 'true'
+  );
+}
+
+function normalizeStainLabel(stain: string | undefined): string {
+  return (stain ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 interface CohortFeature {
   /** Query that resolves to the intended column in every sample */
   label: string;
   /** Channel or marker name as originally requested */
   query: string;
+  /** Canonical biological $PnS stain label (empty if unannotated or inconsistent across samples) */
+  stain: string;
   /** Column index per sample */
   columns: number[];
 }
@@ -280,17 +309,17 @@ function resolveCohortFeatures(
     const name = metas[0].name;
     const nameIsStable = samples.every((s, idx) => resolveChannelIndex(s.dataset, name) === columns[idx]);
     const label = nameIsStable ? name : query;
-    const stains = new Set(
-      metas.map((m) => m.stain.trim().toLowerCase().replace(/[^a-z0-9]/g, '')).filter((v) => v.length > 0),
-    );
+    const rawStains = metas.map((m) => m.stain.trim()).filter((v) => v.length > 0);
+    const stains = new Set(rawStains.map((v) => normalizeStainLabel(v)).filter((v) => v.length > 0));
     if (stains.size > 1) {
       warnings.push(
         `Channel "${label}" carries different marker labels across samples (${[
-          ...new Set(metas.map((m) => m.stain.trim()).filter((v) => v.length > 0)),
+          ...new Set(rawStains),
         ].join(', ')}); confirm the panels match.`,
       );
     }
-    features.push({ label, query, columns });
+    const canonicalStain = stains.size === 1 ? rawStains[0] : '';
+    features.push({ label, query, stain: canonicalStain, columns });
   }
   if (dropped.length > 0) {
     warnings.push(`Skipped channel(s) absent from one or more samples: ${dropped.join(', ')}.`);
@@ -344,9 +373,7 @@ export function concatenateCohort(
   if (new Set(samples.map((s) => s.dataset.modality)).size > 1) {
     warnings.push('Cohort mixes acquisition modalities; one transform per channel is applied to all samples.');
   }
-  if (
-    new Set(samples.map((s) => s.dataset.keywords?.FLOWCYTO_COMPENSATED?.toLowerCase() === 'true')).size > 1
-  ) {
+  if (new Set(samples.map((s) => isDatasetCompensated(s.dataset))).size > 1) {
     warnings.push('Cohort mixes compensated and uncompensated samples; compensate all of them first.');
   }
 
@@ -355,6 +382,11 @@ export function concatenateCohort(
   const maxTotal = positiveIntOr(options.maxTotalEvents, Infinity, 'maxTotalEvents');
   let quotas: number[];
   if ((options.mode ?? 'equal') === 'equal') {
+    if (maxTotal < samples.length) {
+      throw new Error(
+        `maxTotalEvents (${maxTotal}) must be at least the number of samples (${samples.length}) in equal mode`,
+      );
+    }
     const cap = Math.min(perSample, Math.floor(maxTotal / samples.length));
     quotas = eligible.map((e) => Math.min(e, cap));
     const short = samples.filter((_, s) => eligible[s] < cap && cap !== Infinity).map((s) => s.sampleId);
@@ -410,6 +442,7 @@ export function concatenateCohort(
   return {
     data,
     channels: features.map((f) => f.label),
+    stains: features.map((f) => f.stain),
     totalEvents: n,
     sampleIndices,
     eventIndices,
@@ -490,6 +523,12 @@ export function trainFlowSomCodebook(
   if (options.channels.length !== d) {
     throw new Error(`Expected ${d} channel names, received ${options.channels.length}`);
   }
+  if (new Set(options.channels).size !== d) {
+    throw new Error('FlowSOM codebook channels must be unique');
+  }
+  if (options.stains !== undefined && options.stains.length !== d) {
+    throw new Error(`Expected ${d} stain labels, received ${options.stains.length}`);
+  }
   const transforms: Record<string, TransformSpec> = {};
   for (const ch of options.channels) {
     const tx = ownValue(options.transforms, ch);
@@ -498,7 +537,9 @@ export function trainFlowSomCodebook(
   }
 
   const seed = options.seed ?? 42;
-  const { means, sds } = featureScaling(data, n, d);
+  const rawScaling = featureScaling(data, n, d);
+  const means = rawScaling.means;
+  const sds = (options.scale ?? true) ? rawScaling.sds : rawScaling.sds.map((sd) => (sd > 0 ? 1 : 0));
   const som = trainFlowSomFromMatrix(standardize(data, n, d, means, sds), n, d, {
     gridSize: options.gridSize,
     metaClusters: options.metaClusters,
@@ -512,6 +553,8 @@ export function trainFlowSomCodebook(
   return {
     schemaVersion: 1,
     channels: [...options.channels],
+    ...(options.stains !== undefined ? { stains: [...options.stains] } : {}),
+    ...(options.compensated !== undefined ? { compensated: options.compensated } : {}),
     transforms,
     gridWidth: som.gridSize,
     gridHeight: som.gridSize,
@@ -532,12 +575,31 @@ function assertValidCodebook(codebook: FlowSomCodebook): void {
     throw new Error(`Invalid FlowSOM codebook: ${why}`);
   };
   if (codebook.schemaVersion !== 1) fail(`unsupported schemaVersion ${codebook.schemaVersion}`);
+  if (!Array.isArray(codebook.channels)) fail('missing channels array');
   const d = codebook.channels.length;
+  if (d === 0) fail('no channels');
+  if (new Set(codebook.channels).size !== d) fail('duplicate channel names');
+  if (
+    !Number.isInteger(codebook.gridWidth) ||
+    codebook.gridWidth <= 0 ||
+    !Number.isInteger(codebook.gridHeight) ||
+    codebook.gridHeight <= 0
+  ) {
+    fail(`gridWidth (${codebook.gridWidth}) and gridHeight (${codebook.gridHeight}) must be positive integers`);
+  }
+  if (!Number.isInteger(codebook.metaClusterCount) || codebook.metaClusterCount <= 0) {
+    fail(`metaClusterCount (${codebook.metaClusterCount}) must be a positive integer`);
+  }
+  if (codebook.stains !== undefined) {
+    if (!Array.isArray(codebook.stains) || codebook.stains.length !== d) {
+      fail('stains length must match channels length');
+    }
+  }
   const nodes = codebook.gridWidth * codebook.gridHeight;
   const finiteRow = (row: readonly number[] | undefined): boolean =>
     Array.isArray(row) && row.length === d && row.every(Number.isFinite);
-  if (d === 0) fail('no channels');
   if (!finiteRow(codebook.featureMeans) || !finiteRow(codebook.featureSds)) fail('bad feature scaling');
+  if (codebook.featureSds.some((sd) => sd < 0)) fail('featureSds must be non-negative');
   if (codebook.codebookWeights.length !== nodes || !codebook.codebookWeights.every(finiteRow)) {
     fail('node weights do not match the grid and channels');
   }
@@ -567,7 +629,11 @@ function assignTransformedRows(
   }
 }
 
-function summarizeAssignment(nodeIds: Int32Array, codebook: FlowSomCodebook): FlowSomAssignment {
+function summarizeAssignment(
+  nodeIds: Int32Array,
+  codebook: FlowSomCodebook,
+  warnings?: string[],
+): FlowSomAssignment {
   const clusterIds = new Int32Array(nodeIds.length).fill(-1);
   const clusterCounts = new Array<number>(codebook.metaClusterCount).fill(0);
   let assignedCount = 0;
@@ -584,32 +650,72 @@ function summarizeAssignment(nodeIds: Int32Array, codebook: FlowSomCodebook): Fl
     assignedCount,
     clusterCounts,
     clusterPct: clusterCounts.map((c) => (assignedCount > 0 ? (100 * c) / assignedCount : 0)),
+    ...(warnings && warnings.length > 0 ? { warnings } : {}),
   };
 }
 
 /**
  * Project every eligible event of a new or reloaded sample onto a persisted codebook. Uses only the
  * codebook's own transforms and scaling, so training events always return to their original cluster.
- * The dataset must be in the same compensation state as the training samples.
+ * Validates biological stain correspondence (throwing on fluorochrome-swapped panels unless
+ * `allowStainMismatch: true`) and warns on compensation mismatch or ignored zero-SD channels.
  */
 export function assignEventsToFlowSomCodebook(
   dataset: FcsDataset,
   codebook: FlowSomCodebook,
-  options: { mask?: Uint8Array | null } = {},
+  options: { mask?: Uint8Array | null; allowStainMismatch?: boolean } = {},
 ): FlowSomAssignment {
   assertValidCodebook(codebook);
   const mask = options.mask ?? null;
   if (mask && mask.length !== dataset.eventCount) {
     throw new Error(`Mask length ${mask.length} does not match ${dataset.eventCount} events`);
   }
-  const columns = codebook.channels.map((ch) => {
+  const warnings: string[] = [];
+  const colIndices = codebook.channels.map((ch) => {
     const idx = resolveChannelIndex(dataset, ch);
     if (idx < 0) throw new Error(`Sample "${dataset.sampleName}" lacks FlowSOM codebook channel "${ch}"`);
-    return dataset.columns[idx];
+    return idx;
   });
+  if (new Set(colIndices).size !== colIndices.length) {
+    throw new Error(
+      `FlowSOM codebook channels resolve to duplicate columns in sample "${dataset.sampleName}"`,
+    );
+  }
+  if (codebook.stains) {
+    for (let j = 0; j < codebook.channels.length; j++) {
+      const cbStain = codebook.stains[j]?.trim() ?? '';
+      const dsStain = dataset.channels[colIndices[j]].stain.trim();
+      const cbNorm = normalizeStainLabel(cbStain);
+      const dsNorm = normalizeStainLabel(dsStain);
+      if (cbNorm.length > 0 && dsNorm.length > 0 && cbNorm !== dsNorm) {
+        const msg =
+          `FlowSOM codebook stain mismatch on channel "${codebook.channels[j]}": ` +
+          `codebook expects biological marker "${cbStain}", but sample "${dataset.sampleName}" carries "${dsStain}"`;
+        if (!options.allowStainMismatch) {
+          throw new Error(`${msg} (possible fluorochrome panel swap; pass allowStainMismatch: true to override)`);
+        }
+        warnings.push(msg);
+      }
+    }
+  }
+  if (codebook.compensated !== undefined) {
+    const targetComp = isDatasetCompensated(dataset);
+    if (targetComp !== codebook.compensated) {
+      warnings.push(
+        `Compensation provenance mismatch: FlowSOM codebook was trained on ${
+          codebook.compensated ? 'compensated/unmixed' : 'uncompensated'
+        } data, but sample "${dataset.sampleName}" is ${
+          targetComp ? 'compensated/unmixed' : 'uncompensated'
+        }.`,
+      );
+    }
+  }
+
+  const columns = colIndices.map((idx) => dataset.columns[idx]);
   const d = columns.length;
   const weights = Float64Array.from(codebook.codebookWeights.flat());
   const nodeIds = new Int32Array(dataset.eventCount).fill(-1);
+  const zeroSdMaxDeviation = new Float64Array(d);
 
   const eligible = new Uint32Array(Math.min(PROJECTION_CHUNK_EVENTS, dataset.eventCount));
   let next = 0;
@@ -624,11 +730,27 @@ export function assignEventsToFlowSomCodebook(
     for (let j = 0; j < d; j++) {
       for (let i = 0; i < count; i++) raw[i] = columns[j][eligible[i]];
       const transformed = transformColumn(raw, codebook.transforms[codebook.channels[j]]);
-      for (let i = 0; i < count; i++) chunk[i * d + j] = transformed[i];
+      const isZeroSd = codebook.featureSds[j] === 0;
+      const meanJ = codebook.featureMeans[j];
+      for (let i = 0; i < count; i++) {
+        const v = transformed[i];
+        chunk[i * d + j] = v;
+        if (isZeroSd && Number.isFinite(v)) {
+          const dev = Math.abs(v - meanJ);
+          if (dev > zeroSdMaxDeviation[j]) zeroSdMaxDeviation[j] = dev;
+        }
+      }
     }
     assignTransformedRows(chunk, count, codebook, weights, nodeIds, (i) => eligible[i]);
   }
-  return summarizeAssignment(nodeIds, codebook);
+  for (let j = 0; j < d; j++) {
+    if (codebook.featureSds[j] === 0 && zeroSdMaxDeviation[j] > 1e-6) {
+      warnings.push(
+        `Channel "${codebook.channels[j]}" had zero variance during codebook training (featureSd = 0) and is ignored during projection, despite non-zero signal deviation (${zeroSdMaxDeviation[j].toFixed(4)}) in sample "${dataset.sampleName}".`,
+      );
+    }
+  }
+  return summarizeAssignment(nodeIds, codebook, warnings);
 }
 
 function mean(values: readonly number[]): number {
@@ -718,7 +840,10 @@ export function runCohortHighDim(
   const d = concat.channels.length;
   if (n === 0) throw new Error('No eligible events in any cohort sample');
   const seed = concat.seed;
-  const { means, sds } = featureScaling(concat.data, n, d);
+  const scale = options.scale ?? true;
+  const rawScaling = featureScaling(concat.data, n, d);
+  const means = rawScaling.means;
+  const sds = scale ? rawScaling.sds : rawScaling.sds.map((sd) => (sd > 0 ? 1 : 0));
   const z = standardize(concat.data, n, d, means, sds);
 
   const embeddingMethod = options.embeddingMethod ?? 'umap';
@@ -737,11 +862,15 @@ export function runCohortHighDim(
   let clusterCount: number;
   let codebook: FlowSomCodebook | undefined;
   if (clusterMethod === 'flowsom') {
+    const compensated = samples.every((s) => isDatasetCompensated(s.dataset));
     codebook = trainFlowSomCodebook(concat.data, n, d, {
       channels: concat.channels,
+      stains: concat.stains,
+      compensated,
       transforms: concat.transforms,
       gridSize: options.gridSize,
       metaClusters: options.metaClusters,
+      scale,
       seed,
     });
     // Label training events through the same path used for later projection
