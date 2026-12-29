@@ -1214,7 +1214,7 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
   });
 
   describe('assays.ts (H-19, M-17, L-5)', () => {
-    it('H-19: constant DNA reports 100% G0/G1 and 0% S-phase (never 100% S-phase)', () => {
+    it('H-19: constant DNA reports invalid fitQuality, rSquared=0, and g2g1Ratio=NaN (never fabricated R²=1/ratio=2)', () => {
       const ds = makeDataset(
         [{ name: 'PI-A', stain: 'DNA', isScatterOrTime: false }],
         [new Float32Array(500).fill(60000)],
@@ -1224,7 +1224,10 @@ describe('Math & Scientific Engine Adversarial Regressions', () => {
       expect(cc.pctS).toBe(0);
       expect(cc.pctG2M).toBe(0);
       expect(cc.g0g1Mean).toBe(60000);
-      expect(Number.isFinite(cc.g2g1Ratio)).toBe(true);
+      expect(Number.isNaN(cc.g2g1Ratio)).toBe(true);
+      expect(cc.rSquared).toBe(0);
+      expect(cc.fitQuality).toBe('invalid');
+      expect(cc.warnings.length).toBeGreaterThan(0);
     });
 
     it('M-17 & L-5: guards 0-channel datasets, invalid proliferation params, and negative c in 4PL', () => {

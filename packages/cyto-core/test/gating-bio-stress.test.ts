@@ -624,7 +624,7 @@ describe('Gating, Bio-Modality, Assay, Agentic, Tools & Export Stress Regression
       expect(unstRes.warnings.length).toBeGreaterThan(0);
     });
 
-    it('analyzeMultiplexBeads prefers -A over -H, trims scatter outliers for 2D A/B split, and never outputs NaN peGMFI', () => {
+    it('analyzeMultiplexBeads prefers -A over -H, trims scatter outliers for 2D A/B split, and aligns blank peGMFI/peRCV with stats.ts', () => {
       const n = 1200;
       const rng = makeRng(77);
       const gauss = makeGaussian(rng);
@@ -675,8 +675,14 @@ describe('Gating, Bio-Modality, Assay, Agentic, Tools & Export Stress Regression
       for (const a of res.analytes) {
         expect(Number.isFinite(a.apcMedian)).toBe(true);
         expect(Number.isFinite(a.peMedian)).toBe(true);
-        expect(Number.isFinite(a.peGMFI)).toBe(true);
-        expect(Number.isFinite(a.peRCV)).toBe(true);
+        if (a.peMedian > 0) {
+          expect(Number.isFinite(a.peGMFI)).toBe(true);
+          expect(Number.isFinite(a.peRCV)).toBe(true);
+        } else {
+          // All-negative blank bead reports NaN peGMFI & peRCV (aligned with stats.ts)
+          expect(Number.isNaN(a.peGMFI)).toBe(true);
+          expect(Number.isNaN(a.peRCV)).toBe(true);
+        }
       }
       // Bright cluster with 1 negative PE outlier retains ~40k peGMFI instead of NaN
       const brightB = res.analytes.find((a) => a.peMedian > 30000);

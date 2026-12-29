@@ -425,10 +425,48 @@ export interface ProliferationResult {
   divisionIndex: number;
   /** Average number of divisions among cells that divided at least once */
   proliferationIndex: number;
+  /** Fold expansion of the total population (sum(N_i) / sum(N_i / 2^i), Roederer 2011) */
+  expansionIndex: number;
+  /** Fold expansion of dividing cells (sum_{i>=1}(N_i) / sum_{i>=1}(N_i / 2^i), Roederer 2011) */
+  replicationIndex: number;
   /** Percentage of original precursor cells that divided at least once */
   percentDivided: number;
   /** Percentage of final observed cells in generations >= 1 */
   percentDividedEvents: number;
+  /** Effective per-generation fluorescence halving ratio fitted in log2 space (nominal 2.0) */
+  halvingRatio?: number;
+}
+
+export type FourPLWeighting = '1/y^2' | '1/y' | 'none';
+
+export type FourPLInterpolationStatus =
+  | 'in_range'
+  | 'below_asymptote'
+  | 'above_asymptote'
+  | 'below_lloq'
+  | 'above_uloq'
+  | 'invalid_params'
+  | 'invalid_input';
+
+export interface FourPLInterpolationResult {
+  concentration?: number;
+  status: FourPLInterpolationStatus;
+}
+
+export interface FourPLStandardPoint {
+  concentration: number;
+  response: number;
+}
+
+export interface FourPLFitOptions {
+  /** Heteroscedastic weighting scheme (default: '1/y^2' for bead immunoassays) */
+  weighting?: FourPLWeighting;
+  /** Maximum damped Levenberg-Marquardt iterations per start (default: 150) */
+  maxIterations?: number;
+  /** Curve direction: increasing (sandwich assay), decreasing (competitive), or auto-detected */
+  monotonic?: 'increasing' | 'decreasing' | 'auto';
+  /** Fractional back-calculated recovery tolerance for LLOQ/ULOQ (default: 0.20 => 80-120%) */
+  recoveryTolerance?: number;
 }
 
 export interface BeadAnalyteResult {
@@ -441,17 +479,46 @@ export interface BeadAnalyteResult {
   peGMFI: number;
   peRCV: number;
   concentration?: number;
+  concentrationStatus?: FourPLInterpolationStatus;
 }
 
 export interface FourPLParams {
-  /** Bottom asymptote */
+  /** Bottom asymptote (response at x -> 0 for b > 0) */
   a: number;
   /** Hill slope */
   b: number;
   /** EC50 inflection */
   c: number;
-  /** Top asymptote */
+  /** Top asymptote (response at x -> +Inf for b > 0) */
   d: number;
+  /** Lower Limit of Quantification in concentration units */
+  lloq?: number;
+  /** Upper Limit of Quantification in concentration units */
+  uloq?: number;
+  /** Limit of Detection estimated from blank standards */
+  lod?: number;
+}
+
+export interface FourPLFitResult extends FourPLParams {
+  /** Weighted coefficient of determination (R^2) */
+  rSquared: number;
+  /** Weighting scheme used during regression */
+  weighting: FourPLWeighting;
+  /** Lower Limit of Quantification */
+  lloq: number;
+  /** Upper Limit of Quantification */
+  uloq: number;
+  /** Limit of Detection estimated from blank standards, if blanks were supplied */
+  lod?: number;
+  /** True when Levenberg-Marquardt reached step/gradient convergence */
+  converged: boolean;
+  /** Back-calculated recovery percentages for positive standards */
+  standardRecoveries?: Array<{
+    concentration: number;
+    response: number;
+    backCalculated?: number;
+    recoveryPct?: number;
+  }>;
 }
 
 export interface BeadAssayResult {

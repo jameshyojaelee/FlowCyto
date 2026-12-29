@@ -572,8 +572,34 @@ export const TOOL_SCHEMAS = {
       sampleId: z.string().optional(),
       apcChannel: z.string().optional(),
       peChannel: z.string().optional(),
-      analyteCount: z.number().int().min(2).max(30).optional(),
+      fscChannel: z.string().optional(),
+      sscChannel: z.string().optional(),
+      gateId: z.string().optional(),
+      analyteCount: z.number().int().min(1).max(30).optional(),
       analyteNames: z.array(z.string()).optional(),
+      panelLayout: z
+        .object({
+          beadACount: z.number().int().min(0),
+          beadBCount: z.number().int().min(0),
+        })
+        .strict()
+        .optional(),
+      standardCurves: z
+        .record(
+          z.string(),
+          z
+            .object({
+              a: z.number().finite(),
+              b: z.number().finite(),
+              c: z.number().positive().finite(),
+              d: z.number().finite(),
+              lloq: z.number().nonnegative().finite().optional(),
+              uloq: z.number().positive().finite().optional(),
+              lod: z.number().nonnegative().finite().optional(),
+            })
+            .strict(),
+        )
+        .optional(),
     })
     .strict(),
   plot: z
@@ -1274,7 +1300,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   cell_cycle: {
     name: 'cell_cycle',
     description:
-      'Fit Watson/Dean-Jett-Fox DNA cell cycle model (%G0/G1, %S, %G2/M, G2/G1 ratio, CV_G1).',
+      'Fit broadened-polynomial DNA cell cycle model (Gaussian G0/G1 & G2/M + 4-compartment broadened S-phase: %G0/G1, %S, %G2/M, G2/G1 ratio, CV_G1).',
     inputSchema: TOOL_SCHEMAS.cell_cycle,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
@@ -1292,7 +1318,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   proliferation: {
     name: 'proliferation',
     description:
-      'Fit CFSE/CTV halving generations (G0..Gn) and compute Division Index, Proliferation Index, and % Divided.',
+      'Fit CFSE/CTV halving generations (G0..Gn) and compute Roederer 2011 Division, Proliferation, Expansion, and Replication Indices plus % Divided.',
     inputSchema: TOOL_SCHEMAS.proliferation,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
@@ -1315,15 +1341,27 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
   bead_assay: {
     name: 'bead_assay',
     description:
-      'Identify multiplex cytokine bead clusters (LEGENDplex/CBA) and compute PE reporter MFI/gMFI/rCV.',
+      'Identify multiplex cytokine bead clusters (LEGENDplex/CBA) across FSC/SSC and APC, compute PE reporter MFI/gMFI/rCV, and interpolate optional 4PL standard curves.',
     inputSchema: TOOL_SCHEMAS.bead_assay,
     execute(input, ctx) {
       const ds = getDataset(ctx, input.sampleId);
+      let mask: Uint8Array | null = null;
+      if (input.gateId) {
+        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
+          transforms: ctx.workspace.transforms,
+        });
+        mask = ev.masks.get(input.gateId) ?? null;
+      }
       return analyzeMultiplexBeads(ds, {
         apcChannel: input.apcChannel,
         peChannel: input.peChannel,
+        fscChannel: input.fscChannel,
+        sscChannel: input.sscChannel,
         analyteCount: input.analyteCount,
         analyteNames: input.analyteNames,
+        panelLayout: input.panelLayout,
+        standardCurves: input.standardCurves,
+        mask,
       });
     },
   },

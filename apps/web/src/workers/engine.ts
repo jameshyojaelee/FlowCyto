@@ -1255,14 +1255,24 @@ function stats(
       };
     });
   const hasDnaChannel = ds.channels.some(
-    (ch) => /^(PI|DAPI|DNA|7-?AAD|Hoechst|FxCycle|DRAQ)/i.test(ch.name) || /\b(dna|propidium|dapi)\b/i.test(ch.stain),
+    (ch) =>
+      /^(PI|DAPI|DNA|7-?AAD|Hoechst|FxCycle|DRAQ|SYTOX)/i.test(ch.name) ||
+      /\b(dna|propidium|dapi|sytox)\b/i.test(ch.stain),
   );
   const hasProlifChannel = ds.channels.some((ch) =>
-    /(?:cfse|ctv|celltrace|violet[\s_-]*prolif|efluor)/i.test(`${ch.name} ${ch.stain}`),
+    /(?:cfse|ctv|celltrace|cpd|pkh26|pkh67|violet[\s_-]*prolif|efluor)/i.test(`${ch.name} ${ch.stain}`),
   );
   const hasBeadChannels =
-    ds.channels.some((ch) => /\b(apc|bead)\b|apc-/i.test(`${ch.name} ${ch.stain}`)) &&
-    ds.channels.some((ch) => /\b(pe|reporter)\b|pe-/i.test(`${ch.name} ${ch.stain}`));
+    ds.channels.some(
+      (ch) =>
+        !/\bapc[-_\s]*(?:cy|h7|r\d+|fire|efluor|vio|alexa|af)/i.test(`${ch.name} ${ch.stain}`) &&
+        /\b(apc|bead)\b/i.test(`${ch.name} ${ch.stain}`),
+    ) &&
+    ds.channels.some(
+      (ch) =>
+        !/\bpe[-_\s]*(?:cy|tx|texas|cf\d*|dazzle|fire|vio|efluor|alexa|af)/i.test(`${ch.name} ${ch.stain}`) &&
+        /\b(pe|reporter)\b/i.test(`${ch.name} ${ch.stain}`),
+    );
 
   let cycle: c.CellCycleResult | undefined;
   let proliferation: c.ProliferationResult | undefined;
@@ -1276,7 +1286,7 @@ function stats(
   }
   if ((ds.modality === 'cell_cycle' || hasProlifChannel) && hasProlifChannel) {
     try {
-      proliferation = c.analyzeProliferation(ds, { maxGenerations: 6, mask: rootMask });
+      proliferation = c.analyzeProliferation(ds, { mask: rootMask });
     } catch {
       proliferation = undefined;
     }

@@ -605,8 +605,38 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       filePath: { type: 'string' },
       apcChannel: { type: 'string' },
       peChannel: { type: 'string' },
+      fscChannel: { type: 'string' },
+      sscChannel: { type: 'string' },
+      gateId: { type: 'string' },
       analyteCount: { type: 'integer' },
       analyteNames: { type: 'array', items: { type: 'string' } },
+      panelLayout: {
+        type: 'object',
+        properties: {
+          beadACount: { type: 'integer' },
+          beadBCount: { type: 'integer' },
+        },
+        required: ['beadACount', 'beadBCount'],
+        additionalProperties: false,
+      },
+      standardCurves: {
+        type: 'object',
+        description: 'Map of analyte name -> 4PL standard curve parameters { a, b, c, d, lloq?, uloq?, lod? }',
+        additionalProperties: {
+          type: 'object',
+          properties: {
+            a: { type: 'number' },
+            b: { type: 'number' },
+            c: { type: 'number' },
+            d: { type: 'number' },
+            lloq: { type: 'number' },
+            uloq: { type: 'number' },
+            lod: { type: 'number' },
+          },
+          required: ['a', 'b', 'c', 'd'],
+          additionalProperties: false,
+        },
+      },
     },
   },
   plot: {

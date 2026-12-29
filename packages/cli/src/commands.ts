@@ -3313,7 +3313,7 @@ export async function runCli(argv: string[]): Promise<number> {
         mask,
       });
       const humanLines = [
-        `${ds.sampleName} (${res.dnaChannel}): G0/G1=${res.pctG0G1.toFixed(1)}%, S=${res.pctS.toFixed(1)}%, G2/M=${res.pctG2M.toFixed(1)}%, G2/G1=${res.g2g1Ratio.toFixed(2)}, CV_G1=${res.cvG1.toFixed(2)}% [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
+        `${ds.sampleName} (${res.dnaChannel}): G0/G1=${res.pctG0G1.toFixed(1)}%, S=${res.pctS.toFixed(1)}%, G2/M=${res.pctG2M.toFixed(1)}%, G2/G1=${Number.isFinite(res.g2g1Ratio) ? res.g2g1Ratio.toFixed(2) : 'N/A'}, CV_G1=${Number.isFinite(res.cvG1) ? res.cvG1.toFixed(2) : 'N/A'}% [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
         ...res.warnings.map((w) => `  [WARN] ${w}`),
       ];
       emitOutput(parsed, { sampleName: ds.sampleName, ...res }, humanLines.join('\n'));
@@ -3345,7 +3345,7 @@ export async function runCli(argv: string[]): Promise<number> {
         mask,
       });
       const humanLines = [
-        `${ds.sampleName} (${res.dyeChannel}): DivIdx=${res.divisionIndex.toFixed(3)}, ProlifIdx=${res.proliferationIndex.toFixed(3)}, %Divided=${res.percentDivided.toFixed(1)}% (${res.generations.length} generations) [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
+        `${ds.sampleName} (${res.dyeChannel}): DivIdx=${res.divisionIndex.toFixed(3)}, ProlifIdx=${res.proliferationIndex.toFixed(3)}, ExpIdx=${res.expansionIndex.toFixed(3)}, ReplIdx=${res.replicationIndex.toFixed(3)}, %Divided=${res.percentDivided.toFixed(1)}% (${res.generations.length} generations) [fitQuality=${res.fitQuality}, R^2=${Number.isFinite(res.rSquared) ? res.rSquared.toFixed(3) : 'N/A'}]`,
         ...res.warnings.map((w) => `  [WARN] ${w}`),
       ];
       emitOutput(parsed, { sampleName: ds.sampleName, ...res }, humanLines.join('\n'));
@@ -3355,7 +3355,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'bead-assay': {
       if (positionals.length === 0) {
         throw new CliError(
-          'Usage: flowcyto bead-assay <sample.fcs> [--apc-channel <ch>] [--pe-channel <ch>] [--fsc-channel <ch>] [--gate <id>] [--workspace <file>] [--analyte-count <n>] [--analyte-names a,b,c] [--json]',
+          'Usage: flowcyto bead-assay <sample.fcs> [--apc-channel <ch>] [--pe-channel <ch>] [--fsc-channel <ch>] [--ssc-channel <ch>] [--gate <id>] [--workspace <file>] [--analyte-count <n>] [--analyte-names a,b,c] [--panel-layout nA,nB] [--standard-curves <file.json|json>] [--json]',
           EXIT_USAGE,
         );
       }
@@ -3374,12 +3374,42 @@ export async function runCli(argv: string[]): Promise<number> {
         ?.split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      let panelLayout: { beadACount: number; beadBCount: number } | undefined;
+      const layoutStr = strFlag(flags, 'panel-layout');
+      if (layoutStr) {
+        const parts = layoutStr.split(',').map((v) => Number.parseInt(v.trim(), 10));
+        if (parts.length !== 2 || !Number.isInteger(parts[0]) || !Number.isInteger(parts[1])) {
+          throw new CliError(
+            `Invalid --panel-layout "${layoutStr}": expected two comma-separated integers "<beadACount>,<beadBCount>"`,
+            EXIT_USAGE,
+          );
+        }
+        panelLayout = { beadACount: parts[0], beadBCount: parts[1] };
+      }
+      let standardCurves: Record<string, { a: number; b: number; c: number; d: number; lloq?: number; uloq?: number; lod?: number }> | undefined;
+      const curvesArg = strFlag(flags, 'standard-curves');
+      if (curvesArg) {
+        try {
+          const rawText = fs.existsSync(path.resolve(curvesArg))
+            ? fs.readFileSync(path.resolve(curvesArg), 'utf8')
+            : curvesArg;
+          standardCurves = JSON.parse(rawText) as typeof standardCurves;
+        } catch (err) {
+          throw new CliError(
+            `Failed to parse --standard-curves: ${err instanceof Error ? err.message : String(err)}`,
+            EXIT_USAGE,
+          );
+        }
+      }
       const res = analyzeMultiplexBeads(ds, {
         apcChannel: strFlag(flags, 'apc-channel'),
         peChannel: strFlag(flags, 'pe-channel'),
         fscChannel: strFlag(flags, 'fsc-channel'),
+        sscChannel: strFlag(flags, 'ssc-channel'),
         analyteCount: numFlag(flags, 'analyte-count'),
         analyteNames,
+        panelLayout,
+        standardCurves,
         mask,
       });
       const fitQuality: 'good' | 'poor' | 'invalid' =
@@ -3391,10 +3421,15 @@ export async function runCli(argv: string[]): Promise<number> {
       const fmtVal = (v: number): string => (Number.isFinite(v) ? v.toFixed(1) : 'N/A');
       const human = [
         `${ds.sampleName} (${res.apcChannel} -> ${res.peChannel}, ${res.analytes.length} analytes, fitQuality=${fitQuality}):`,
-        ...res.analytes.map(
-          (a) =>
-            `  ${a.name.padEnd(16)} count=${String(a.count).padStart(5)}  median=${fmtVal(a.peMedian).padStart(8)}  gMFI=${fmtVal(a.peGMFI).padStart(8)}  rCV=${fmtVal(a.peRCV)}%`,
-        ),
+        ...res.analytes.map((a) => {
+          const concPart =
+            a.concentration !== undefined
+              ? `  conc=${a.concentration}`
+              : a.concentrationStatus
+                ? `  conc=${a.concentrationStatus}`
+                : '';
+          return `  ${a.name.padEnd(16)} count=${String(a.count).padStart(5)}  median=${fmtVal(a.peMedian).padStart(8)}  gMFI=${fmtVal(a.peGMFI).padStart(8)}  rCV=${fmtVal(a.peRCV)}%${concPart}`;
+        }),
         ...res.warnings.map((w) => `  [WARN] ${w}`),
       ].join('\n');
       emitOutput(parsed, { sampleName: ds.sampleName, fitQuality, ...res }, human);

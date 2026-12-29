@@ -297,7 +297,7 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
       <div className={'grid gap-3 assayFit ' + (a && b ? 'grid-cols-2' : 'grid-cols-1')}>
         {a && (
           <section className="card blockPanel">
-            <h2>Cell-Cycle DNA Fit (Watson-Pragmatic Model)</h2>
+            <h2>Cell-Cycle DNA Fit (Broadened-Polynomial Model)</h2>
             <p>
               {a.dnaChannel} · Fitted fractions: G0/G1 {num(a.pctG0G1, 1)}% · S {num(a.pctS, 1)}% · G2/M{' '}
               {num(a.pctG2M, 1)}%
@@ -330,7 +330,8 @@ function Assays({ cycle: a, proliferation: b, beads }: Result) {
             <h2>CFSE Proliferation Generations</h2>
             <p>
               {b.dyeChannel} · Division index {num(b.divisionIndex, 2)} · Proliferation index{' '}
-              {num(b.proliferationIndex, 2)} · {num(b.percentDivided, 1)}% precursor-weighted divided (bars show
+              {num(b.proliferationIndex, 2)} · Expansion index {num(b.expansionIndex, 2)} · Replication index{' '}
+              {num(b.replicationIndex, 2)} · {num(b.percentDivided, 1)}% precursor-weighted divided (bars show
               fitted event fraction per generation, distinct from raw CFSE-low gate %)
             </p>
             {b.generations.map((g) => {
