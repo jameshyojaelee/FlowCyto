@@ -8,6 +8,7 @@ import {
   analyzeStudy,
   applyCompensation,
   buildCompensationMatrix,
+  canonicalJsonStringify,
   checkFmoBoundary,
   classifySampleRole,
   compareSamples,
@@ -258,6 +259,20 @@ const TRANSFORM_SPEC_JSON_SCHEMA: Record<string, unknown> = {
       required: ['type', 'T', 'W', 'M', 'A'],
       additionalProperties: false,
     },
+    {
+      type: 'object',
+      properties: {
+        type: { const: 'hyperlog' },
+        T: { type: 'number' },
+        W: { type: 'number' },
+        M: { type: 'number' },
+        A: { type: 'number' },
+        boundMin: { type: 'number' },
+        boundMax: { type: 'number' },
+      },
+      required: ['type', 'T', 'W', 'M', 'A'],
+      additionalProperties: false,
+    },
   ],
 };
 
@@ -272,6 +287,8 @@ const BASE_GATE_COMMON_PROPS: Record<string, unknown> = {
   complement: { type: 'boolean' },
   halfOpenMax: { type: 'boolean' },
   compensationRef: { type: 'string' },
+  xCompensationRef: { type: 'string' },
+  yCompensationRef: { type: 'string' },
   extraDimensions: {
     type: 'array',
     items: {
@@ -281,6 +298,7 @@ const BASE_GATE_COMMON_PROPS: Record<string, unknown> = {
         min: { type: ['number', 'string', 'null'] },
         max: { type: ['number', 'string', 'null'] },
         transform: TRANSFORM_SPEC_JSON_SCHEMA,
+        compensationRef: { type: 'string' },
         boundMin: { type: 'number' },
         boundMax: { type: 'number' },
       },
@@ -296,6 +314,7 @@ const BASE_GATE_COMMON_PROPS: Record<string, unknown> = {
       covariance: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
       distanceSquare: { type: 'number' },
       transforms: { type: 'array', items: TRANSFORM_SPEC_JSON_SCHEMA },
+      compensationRefs: { type: 'array', items: { type: 'string' } },
     },
     required: ['channels', 'mean', 'covariance', 'distanceSquare'],
     additionalProperties: false,
@@ -1707,6 +1726,8 @@ export class FlowCytoMcpEngine {
     FcsDataset,
     { modelKey: string; dataset: FcsDataset }
   >();
+  /** Maps derived (pre-compensated / pre-unmixed) datasets reloaded from workspace back to their raw source FcsDataset. */
+  private readonly derivedRawDatasets = new WeakMap<FcsDataset, FcsDataset>();
   private connectedClient: {
     clientId: string;
     clientName: string;
@@ -2066,7 +2087,28 @@ export class FlowCytoMcpEngine {
     }
     const unmixModel = this.selectUnmixModelForDataset(ds, sampleKey);
     if (unmixModel) {
-      const modelKey = `${unmixModel.id}:${unmixModel.method}:${unmixModel.endmembers.join(',')}`;
+      const alreadyUnmixed = /^(true|1)$/i.test(
+        String(ds.keywords.FLOWCYTO_UNMIXED ?? ds.keywords.$FLOWCYTO_UNMIXED ?? '').trim(),
+      );
+      if (alreadyUnmixed) {
+        return {
+          dataset: ds,
+          compensated: false,
+          unmixed: true,
+          unmixingModel: unmixModel,
+        };
+      }
+      const modelKey = sha256Hex(
+        canonicalJsonStringify({
+          id: unmixModel.id,
+          method: unmixModel.method,
+          detectors: unmixModel.detectors,
+          endmembers: unmixModel.endmembers,
+          includeAutofluorescence: Boolean(unmixModel.includeAutofluorescence),
+          signatures: unmixModel.signatures,
+          autofluorescenceSignature: unmixModel.autofluorescenceSignature ?? null,
+        }),
+      );
       const cached = this.unmixedCache.get(ds);
       if (cached && cached.modelKey === modelKey) {
         return {
@@ -2091,7 +2133,15 @@ export class FlowCytoMcpEngine {
       return { dataset: ds, compensated: true, compMatrix: comp, unmixed: false };
     }
     if (comp) {
-      const compKey = `${comp.id}:${comp.channels.join(',')}`;
+      const compKey = sha256Hex(
+        canonicalJsonStringify({
+          id: comp.id,
+          channels: comp.channels,
+          spillover: comp.spillover,
+          inverse: comp.inverse,
+          regularized: Boolean(comp.regularized),
+        }),
+      );
       const cached = this.compensatedCache.get(ds);
       if (cached && cached.compKey === compKey) {
         return { dataset: cached.dataset, compensated: true, compMatrix: comp, unmixed: false };
@@ -2101,6 +2151,20 @@ export class FlowCytoMcpEngine {
       return { dataset: compensatedDs, compensated: true, compMatrix: comp, unmixed: false };
     }
     return { dataset: ds, compensated: false, unmixed: false };
+  }
+
+  private resolveSampleGatesForKey(
+    rawDs: FcsDataset,
+    sampleKey: string,
+  ): ReturnType<typeof resolveWorkspaceSampleGates> {
+    const first = resolveWorkspaceSampleGates(this.context.workspace, rawDs, sampleKey);
+    if (first.sampleRef || first.usingSampleGates) return first;
+    const relPath = this.samplePaths.get(sampleKey);
+    if (relPath && relPath !== sampleKey) {
+      const byPath = resolveWorkspaceSampleGates(this.context.workspace, rawDs, relPath);
+      if (byPath.sampleRef || byPath.usingSampleGates) return byPath;
+    }
+    return first;
   }
 
   private buildCompensatedContext(): CytoToolContext {
@@ -2463,11 +2527,13 @@ export class FlowCytoMcpEngine {
                 const model = ws.unmixingModels.find((m) => m.id === targetUnmixId);
                 if (model && canApplyUnmixModel(rawDs, model)) {
                   finalDs = unmixSpectral(rawDs, model).dataset;
+                  this.derivedRawDatasets.set(finalDs, rawDs);
                 }
               } else if (targetCompId && !isDatasetAlreadyCompensated(rawDs)) {
                 const comp = ws.compensationMatrices.find((m) => m.id === targetCompId);
                 if (comp && canApplyCompMatrix(rawDs, comp)) {
                   finalDs = applyCompensation(rawDs, comp);
+                  this.derivedRawDatasets.set(finalDs, rawDs);
                 }
               }
             }
@@ -3548,7 +3614,7 @@ export class FlowCytoMcpEngine {
               args.sampleId = resolvedEntry.key;
             }
 
-            // Validate explicit gateId exists in workspace before evaluating plot/dimred/cell_cycle/proliferation
+            // Validate explicit gateId exists in workspace (global or per-sample sampleGates) before evaluating
             if (
               (toolName === 'plot' ||
                 toolName === 'dimred' ||
@@ -3557,7 +3623,11 @@ export class FlowCytoMcpEngine {
               typeof args.gateId === 'string' &&
               args.gateId.length > 0
             ) {
-              if (!this.context.workspace.gates.some((g) => g.id === args.gateId)) {
+              const allKnownGateIds = new Set(this.context.workspace.gates.map((g) => g.id));
+              for (const sgList of Object.values(this.context.workspace.sampleGates ?? {})) {
+                for (const sg of sgList) allKnownGateIds.add(sg.id);
+              }
+              if (!allKnownGateIds.has(args.gateId)) {
                 throw new Error(`Gate "${args.gateId}" not found in workspace`);
               }
             }
@@ -3569,18 +3639,23 @@ export class FlowCytoMcpEngine {
                 throw new Error('plot xChannel must not be empty');
               }
               const { key: plotKey, dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
+              const resolvedSample = this.resolveSampleGatesForKey(rawDs, plotKey);
               const {
                 dataset: ds,
                 compensated,
                 compMatrix,
                 unmixed,
                 unmixingModel,
-              } = this.getEvaluatedDataset(rawDs, plotKey);
-              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              } = this.getEvaluatedDataset(rawDs, resolvedSample.sampleRef?.id ?? plotKey);
+              const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
+              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(trueRawDs).mask : null;
               let mask: Uint8Array | null = rootMask;
               if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
-                const ev = evaluateGateDag(ds, this.context.workspace.gates, {
-                  transforms: this.context.workspace.transforms,
+                const ev = evaluateGateDag(ds, resolvedSample.gates, {
+                  transforms: resolvedSample.transforms,
+                  compensationMatrices: this.context.workspace.compensationMatrices,
+                  unmixingModels: this.context.workspace.unmixingModels,
+                  uncompensatedDataset: trueRawDs,
                   rootMask,
                 });
                 mask = ev.masks.get(parsedPlot.gateId) ?? null;
@@ -3593,8 +3668,8 @@ export class FlowCytoMcpEngine {
               const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
               const xTransform =
                 parsedPlot.xTransform ??
-                this.context.workspace.transforms[xChName] ??
-                this.context.workspace.transforms[parsedPlot.xChannel];
+                resolvedSample.transforms[xChName] ??
+                resolvedSample.transforms[parsedPlot.xChannel];
 
               let yChName = parsedPlot.yChannel;
               let yTransform = parsedPlot.yTransform;
@@ -3603,8 +3678,8 @@ export class FlowCytoMcpEngine {
                 yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
                 yTransform =
                   yTransform ??
-                  this.context.workspace.transforms[yChName] ??
-                  this.context.workspace.transforms[parsedPlot.yChannel];
+                  resolvedSample.transforms[yChName] ??
+                  resolvedSample.transforms[parsedPlot.yChannel];
               }
 
               let rawFileBytes: Uint8Array | undefined;
@@ -3622,7 +3697,7 @@ export class FlowCytoMcpEngine {
 
               const bundle = exportOsiSvgPanelHandoffV2({
                 dataset: ds,
-                rawDataset: rawDs,
+                rawDataset: trueRawDs,
                 rawFileBytes,
                 plot: {
                   xChannel: xChName,
@@ -3632,13 +3707,18 @@ export class FlowCytoMcpEngine {
                   plotType: parsedPlot.plotType,
                   theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
                   colormap: parsedPlot.colormap as ColormapName | undefined,
-                  gates: this.context.workspace.gates,
+                  gates: resolvedSample.gates,
                   mask,
                 },
+                transforms: resolvedSample.transforms,
+                excludeQc: Boolean(parsedPlot.excludeQc),
+                rootMask: rootMask ?? undefined,
                 toApp: parsedPlot.toApp ?? 'figsmith',
                 label: parsedPlot.label,
                 compensation: compensated ? compMatrix : undefined,
+                compensationMatrices: this.context.workspace.compensationMatrices,
                 unmixing: unmixed ? unmixingModel : undefined,
+                unmixingModels: this.context.workspace.unmixingModels,
               });
               rawResult = {
                 format: 'osi-handoff-v2',
@@ -3657,12 +3737,20 @@ export class FlowCytoMcpEngine {
                 throw new Error('plot xChannel must not be empty');
               }
               const { key: plotKey, dataset: rawDs } = this.resolveDatasetEntry(parsedPlot.sampleId);
-              const { dataset: ds } = this.getEvaluatedDataset(rawDs, plotKey);
-              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              const resolvedSample = this.resolveSampleGatesForKey(rawDs, plotKey);
+              const { dataset: ds } = this.getEvaluatedDataset(
+                rawDs,
+                resolvedSample.sampleRef?.id ?? plotKey,
+              );
+              const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
+              const rootMask = parsedPlot.excludeQc ? runTimeSeriesQc(trueRawDs).mask : null;
               let mask: Uint8Array | null = rootMask;
               if (typeof parsedPlot.gateId === 'string' && parsedPlot.gateId.length > 0) {
-                const ev = evaluateGateDag(ds, this.context.workspace.gates, {
-                  transforms: this.context.workspace.transforms,
+                const ev = evaluateGateDag(ds, resolvedSample.gates, {
+                  transforms: resolvedSample.transforms,
+                  compensationMatrices: this.context.workspace.compensationMatrices,
+                  unmixingModels: this.context.workspace.unmixingModels,
+                  uncompensatedDataset: trueRawDs,
                   rootMask,
                 });
                 mask = ev.masks.get(parsedPlot.gateId) ?? null;
@@ -3675,8 +3763,8 @@ export class FlowCytoMcpEngine {
               const xChName = xIdx >= 0 ? ds.channels[xIdx].name : parsedPlot.xChannel;
               const xTransform =
                 parsedPlot.xTransform ??
-                this.context.workspace.transforms[xChName] ??
-                this.context.workspace.transforms[parsedPlot.xChannel];
+                resolvedSample.transforms[xChName] ??
+                resolvedSample.transforms[parsedPlot.xChannel];
 
               let yChName = parsedPlot.yChannel;
               let yTransform = parsedPlot.yTransform;
@@ -3685,8 +3773,8 @@ export class FlowCytoMcpEngine {
                 yChName = yIdx >= 0 ? ds.channels[yIdx].name : parsedPlot.yChannel;
                 yTransform =
                   yTransform ??
-                  this.context.workspace.transforms[yChName] ??
-                  this.context.workspace.transforms[parsedPlot.yChannel];
+                  resolvedSample.transforms[yChName] ??
+                  resolvedSample.transforms[parsedPlot.yChannel];
               }
 
               const bytes = exportPlotPng(ds, {
@@ -3698,7 +3786,7 @@ export class FlowCytoMcpEngine {
                 theme: parsedPlot.theme === 'dark' ? 'dark' : 'light',
                 colormap: parsedPlot.colormap as ColormapName | undefined,
                 size: 512,
-                gates: this.context.workspace.gates,
+                gates: resolvedSample.gates,
                 mask,
               });
               rawResult = { format: 'png', maskDigest, byteLength: bytes.length, bytes };
@@ -3817,40 +3905,53 @@ export class FlowCytoMcpEngine {
             } else if (toolName === 'verify_reproducibility') {
               const parsedVerify = TOOL_SCHEMAS.verify_reproducibility.parse(args);
               const { key, dataset: rawDs } = this.resolveDatasetEntry(parsedVerify.sampleId);
-              const resolvedSample = resolveWorkspaceSampleGates(
-                this.context.workspace,
-                rawDs,
-                key,
-              );
+              const resolvedSample = this.resolveSampleGatesForKey(rawDs, key);
               const { dataset, compensated, compMatrix, unmixed, unmixingModel } =
                 this.getEvaluatedDataset(rawDs, resolvedSample.sampleRef?.id ?? key);
+              const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
               const relPath = this.samplePaths.get(key);
               let fileBytes: Uint8Array | undefined;
+              let missingDiskError: string | undefined;
               if (relPath) {
                 try {
                   const safePath = resolveSafeWorkspacePath(this.workspaceRoot, relPath);
                   if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
                     fileBytes = readFileBytesZeroCopy(safePath);
+                  } else {
+                    missingDiskError = `Backing FCS/LMD file "${path.basename(relPath)}" is missing on disk; rawBytesReplay cannot be verified`;
                   }
-                } catch {
-                  fileBytes = undefined;
+                } catch (err) {
+                  missingDiskError = `Failed to read backing FCS/LMD file "${path.basename(relPath)}" on disk: ${err instanceof Error ? err.message : String(err)}`;
                 }
               }
               const excludeQc = Boolean(parsedVerify.excludeQc);
-              const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
-              rawResult = verifyGatingReproducibility({
+              const rootMask = excludeQc ? runTimeSeriesQc(trueRawDs).mask : undefined;
+              const verifyRes = verifyGatingReproducibility({
                 dataset,
-                rawDataset: rawDs,
+                rawDataset: trueRawDs,
                 gates: resolvedSample.gates,
                 transforms: resolvedSample.transforms,
                 compensation: compensated && compMatrix ? compMatrix : undefined,
                 unmixing: unmixed && unmixingModel ? unmixingModel : undefined,
+                compensationMatrices: this.context.workspace.compensationMatrices,
+                unmixingModels: this.context.workspace.unmixingModels,
                 workspace: this.context.workspace,
                 fileBytes,
                 repeats: parsedVerify.repeats,
                 excludeQc,
                 rootMask,
               });
+              if (missingDiskError) {
+                verifyRes.passed = false;
+                verifyRes.checks.rawBytesReplay = {
+                  passed: false,
+                  checkedGates: resolvedSample.gates.length,
+                  maxEventDrift: -1,
+                  detail: missingDiskError,
+                };
+                verifyRes.summary = `FAIL: ${verifyRes.sampleName} failed reproducibility audit (raw-bytes-replay: ${missingDiskError})`;
+              }
+              rawResult = verifyRes;
             } else if (toolName === 'diagnose_panel') {
               const { key: diagKey, dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
               const { dataset: evalDs, compensated, compMatrix, unmixed, unmixingModel } =
@@ -3887,12 +3988,20 @@ export class FlowCytoMcpEngine {
                     ? parsedStats.sampleIds
                     : [parsedStats.sampleId];
                 const handoffSamples: OsiPopulationSampleInput[] = [];
+                const resolvedSamples: Array<ReturnType<typeof resolveWorkspaceSampleGates>> = [];
                 let activeComp: CompensationMatrix | undefined;
                 let activeUnmix: SpectralUnmixingModel | undefined;
                 let anySampleCompensated = false;
+                let allHaveDiskRawSha = true;
                 for (const ref of targetRefs) {
                   const { key: sKey, dataset: rawDs } = this.resolveDatasetEntry(ref);
-                  const evalInfo = this.getEvaluatedDataset(rawDs, sKey);
+                  const resolvedSample = this.resolveSampleGatesForKey(rawDs, sKey);
+                  resolvedSamples.push(resolvedSample);
+                  const evalInfo = this.getEvaluatedDataset(
+                    rawDs,
+                    resolvedSample.sampleRef?.id ?? sKey,
+                  );
+                  const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
                   if (evalInfo.compensated) {
                     anySampleCompensated = true;
                     if (evalInfo.compMatrix && !activeComp) {
@@ -3902,13 +4011,13 @@ export class FlowCytoMcpEngine {
                   if (evalInfo.unmixed && evalInfo.unmixingModel && !activeUnmix) {
                     activeUnmix = evalInfo.unmixingModel;
                   }
-                  const qcRes = parsedStats.excludeQc ? runTimeSeriesQc(rawDs) : undefined;
+                  const qcRes = parsedStats.excludeQc ? runTimeSeriesQc(trueRawDs) : undefined;
                   const sampleStats = computePopulationStats(
                     evalInfo.dataset,
-                    this.context.workspace.gates,
+                    resolvedSample.gates,
                     {
                       channels: parsedStats.channels,
-                      transforms: this.context.workspace.transforms,
+                      transforms: resolvedSample.transforms,
                       rootMask: qcRes ? qcRes.mask : null,
                       includeRoot: false,
                     },
@@ -3925,29 +4034,41 @@ export class FlowCytoMcpEngine {
                       rawSha256 = undefined;
                     }
                   }
+                  if (!rawSha256) allHaveDiskRawSha = false;
                   handoffSamples.push({
                     sampleId: sKey,
                     sampleName: evalInfo.dataset.sampleName,
                     dataset: evalInfo.dataset,
-                    rawDataset: rawDs,
+                    rawDataset: trueRawDs,
                     ...(rawSha256 ? { rawSha256 } : {}),
                     stats: sampleStats,
-                    ...(qcRes ? { qcPassed: qcRes.passed } : {}),
+                    ...(qcRes ? { rootMask: qcRes.mask, qcPassed: qcRes.passed } : {}),
                   });
                 }
+                const primaryGates =
+                  resolvedSamples.length === 1
+                    ? resolvedSamples[0].gates
+                    : this.context.workspace.gates;
+                const primaryTransforms =
+                  resolvedSamples.length === 1
+                    ? resolvedSamples[0].transforms
+                    : this.context.workspace.transforms;
                 const bundle = exportOsiPopulationHandoffV2({
                   samples: handoffSamples,
-                  gates: this.context.workspace.gates,
-                  transforms: this.context.workspace.transforms,
+                  gates: primaryGates,
+                  transforms: primaryTransforms,
                   sampleMetadata: this.context.workspace.sampleMetadata,
                   studyTitle: parsedStats.studyTitle ?? this.context.workspace.name,
                   qcFilterApplied: Boolean(parsedStats.excludeQc),
                   compensation: activeComp,
+                  compensationMatrices: this.context.workspace.compensationMatrices,
                   compensationApplied: anySampleCompensated,
                   unmixing: activeUnmix,
+                  unmixingModels: this.context.workspace.unmixingModels,
                   toApp: parsedStats.toApp ?? 'sigcurve',
                   payloadFormat: parsedStats.payloadFormat ?? 'json',
-                  rawInputSha256s: parsedStats.rawInputSha256s,
+                  // Never let caller-supplied rawInputSha256s overwrite verified on-disk FCS SHA-256s
+                  rawInputSha256s: allHaveDiskRawSha ? undefined : parsedStats.rawInputSha256s,
                 });
                 rawResult = {
                   format: 'osi-handoff-v2',
@@ -3962,11 +4083,16 @@ export class FlowCytoMcpEngine {
                 };
               } else {
                 const { key: statsKey, dataset: rawDs } = this.resolveDatasetEntry(parsedStats.sampleId);
-                const { dataset: evalDs } = this.getEvaluatedDataset(rawDs, statsKey);
-                const rootMask = runTimeSeriesQc(rawDs).mask;
-                const stats = computePopulationStats(evalDs, this.context.workspace.gates, {
+                const resolvedSample = this.resolveSampleGatesForKey(rawDs, statsKey);
+                const { dataset: evalDs } = this.getEvaluatedDataset(
+                  rawDs,
+                  resolvedSample.sampleRef?.id ?? statsKey,
+                );
+                const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
+                const rootMask = runTimeSeriesQc(trueRawDs).mask;
+                const stats = computePopulationStats(evalDs, resolvedSample.gates, {
                   channels: parsedStats.channels,
-                  transforms: this.context.workspace.transforms,
+                  transforms: resolvedSample.transforms,
                   rootMask,
                 });
                 if (fmt === 'csv' || fmt === 'tsv') {
@@ -3999,18 +4125,26 @@ export class FlowCytoMcpEngine {
             } else if (toolName === 'convert') {
               const parsedConvert = TOOL_SCHEMAS.convert.parse(args);
               const { key: convKey, dataset: rawDs } = this.resolveDatasetEntry(parsedConvert.sampleId);
-              const { dataset: evalDs, compensated, unmixed } = this.getEvaluatedDataset(rawDs, convKey);
-              const rootMask = parsedConvert.excludeQc ? runTimeSeriesQc(rawDs).mask : null;
+              const resolvedSample = this.resolveSampleGatesForKey(rawDs, convKey);
+              const { dataset: evalDs, compensated, unmixed } = this.getEvaluatedDataset(
+                rawDs,
+                resolvedSample.sampleRef?.id ?? convKey,
+              );
+              const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
+              const rootMask = parsedConvert.excludeQc ? runTimeSeriesQc(trueRawDs).mask : null;
               let mask: Uint8Array | null = rootMask;
               let gateName: string | undefined;
               if (parsedConvert.gateId) {
-                const targetGate = this.context.workspace.gates.find((g) => g.id === parsedConvert.gateId);
+                const targetGate = resolvedSample.gates.find((g) => g.id === parsedConvert.gateId);
                 if (!targetGate) {
                   throw new Error(`Gate "${parsedConvert.gateId}" not found in workspace`);
                 }
                 gateName = targetGate.name;
-                const ev = evaluateGateDag(evalDs, this.context.workspace.gates, {
-                  transforms: this.context.workspace.transforms,
+                const ev = evaluateGateDag(evalDs, resolvedSample.gates, {
+                  transforms: resolvedSample.transforms,
+                  compensationMatrices: this.context.workspace.compensationMatrices,
+                  unmixingModels: this.context.workspace.unmixingModels,
+                  uncompensatedDataset: trueRawDs,
                   rootMask,
                 });
                 mask = ev.masks.get(parsedConvert.gateId) ?? rootMask;
@@ -4100,6 +4234,10 @@ export class FlowCytoMcpEngine {
                     srcRef?.filePath;
                   if (outId) {
                     const outDs = this.context.datasets.get(outId);
+                    const srcDs = sourceKeyBefore ? this.context.datasets.get(sourceKeyBefore) : undefined;
+                    if (outDs && srcDs) {
+                      this.derivedRawDatasets.set(outDs, this.derivedRawDatasets.get(srcDs) ?? srcDs);
+                    }
                     if (srcPath) this.samplePaths.set(outId, srcPath);
                     const existingOutIdx = this.context.workspace.samples.findIndex((s) => s.id === outId);
                     const outRef = {
@@ -4143,6 +4281,10 @@ export class FlowCytoMcpEngine {
                     srcRef?.filePath;
                   if (outId) {
                     const outDs = this.context.datasets.get(outId);
+                    const srcDs = sourceKeyBefore ? this.context.datasets.get(sourceKeyBefore) : undefined;
+                    if (outDs && srcDs) {
+                      this.derivedRawDatasets.set(outDs, this.derivedRawDatasets.get(srcDs) ?? srcDs);
+                    }
                     if (srcPath) this.samplePaths.set(outId, srcPath);
                     const existingOutIdx = this.context.workspace.samples.findIndex((s) => s.id === outId);
                     const outRef = {
@@ -4692,16 +4834,21 @@ export class FlowCytoMcpEngine {
             };
           } else if (uri === 'flowcyto://workspace/stats') {
             const { key, dataset: rawDs } = this.resolveDatasetEntry();
-            const { dataset, compensated } = this.getEvaluatedDataset(rawDs, key);
-            const qc = runTimeSeriesQc(rawDs);
+            const resolvedSample = this.resolveSampleGatesForKey(rawDs, key);
+            const { dataset, compensated } = this.getEvaluatedDataset(
+              rawDs,
+              resolvedSample.sampleRef?.id ?? key,
+            );
+            const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
+            const qc = runTimeSeriesQc(trueRawDs);
             payload = {
               sampleId: key,
               sampleName: dataset.sampleName,
               compensated,
               qcPassed: qc.passed,
               qcGoodFraction: qc.goodEventFraction,
-              populations: computePopulationStats(dataset, this.context.workspace.gates, {
-                transforms: this.context.workspace.transforms,
+              populations: computePopulationStats(dataset, resolvedSample.gates, {
+                transforms: resolvedSample.transforms,
                 rootMask: qc.mask,
               }),
             };

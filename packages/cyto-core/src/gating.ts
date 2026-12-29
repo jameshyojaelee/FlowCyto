@@ -1098,7 +1098,10 @@ function createColumnAccessor(
               fluorToDet: 'fluorochromeToDetector' in entry ? entry.fluorochromeToDetector : undefined,
             });
           } else if ('spillover' in entry && Array.isArray(entry.spillover)) {
-            compEntries.set(entry.id, { matrix: entry as CompensationMatrix });
+            compEntries.set(entry.id, {
+              matrix: entry as CompensationMatrix,
+              fluorToDet: 'fluorochromeToDetector' in entry ? entry.fluorochromeToDetector : undefined,
+            });
           }
         }
       }
@@ -1114,7 +1117,10 @@ function createColumnAccessor(
             fluorToDet: 'fluorochromeToDetector' in val ? val.fluorochromeToDetector : undefined,
           });
         } else if ('spillover' in val || 'matrix' in val) {
-          compEntries.set(id, { matrix: val as CompensationMatrix | SpilloverMatrixData });
+          compEntries.set(id, {
+            matrix: val as CompensationMatrix | SpilloverMatrixData,
+            fluorToDet: 'fluorochromeToDetector' in val ? (val as CompensationMatrix).fluorochromeToDetector : undefined,
+          });
         }
       }
     }

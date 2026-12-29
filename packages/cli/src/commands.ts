@@ -611,6 +611,17 @@ function isDatasetAlreadyCompensated(ds: FcsDataset): boolean {
   return alreadyComp === 'true' || alreadyComp === '1';
 }
 
+function isDatasetAlreadyUnmixed(ds: FcsDataset): boolean {
+  const unmixEntry = Object.entries(ds.keywords).find(([k]) => {
+    const upper = k.trim().toUpperCase();
+    return upper === 'FLOWCYTO_UNMIXED' || upper === '$FLOWCYTO_UNMIXED';
+  });
+  const alreadyUnmixed = String(unmixEntry?.[1] ?? '')
+    .trim()
+    .toLowerCase();
+  return alreadyUnmixed === 'true' || alreadyUnmixed === '1';
+}
+
 function matchesCompChannel(ds: FcsDataset, name: string): boolean {
   if (ds.channels.some((c) => c.name === name)) return true;
   const stripped = name.replace(/^(?:FJ)?Comp-/i, '');
@@ -734,6 +745,16 @@ function prepareDatasetForEvaluation(
     };
   }
 
+  if (isDatasetAlreadyUnmixed(ds)) {
+    return {
+      dataset: ds,
+      compensated: false,
+      unmixed: true,
+      unmixingModel: selectUnmixModelForDataset(ds, ws, options.sampleKey),
+      appliedEmbeddedSpillover: false,
+    };
+  }
+
   const unmixModel = selectUnmixModelForDataset(ds, ws, options.sampleKey);
   if (unmixModel) {
     return {
@@ -807,17 +828,25 @@ function resolveGateMaskOrThrow(
   ws: FlowCytoWorkspace,
   gateId: string | undefined,
   rootMask?: Uint8Array | null,
+  gatesOverride?: readonly cytoCore.GateNode[],
+  transformsOverride?: Record<string, cytoCore.TransformSpec>,
+  rawDs?: FcsDataset,
 ): Uint8Array | null {
   if (!gateId) return rootMask ?? null;
-  if (!ws.gates.some((g) => g.id === gateId)) {
-    const available = ws.gates.map((g) => g.id).join(', ');
+  const activeGates = gatesOverride ?? ws.gates;
+  const activeTransforms = transformsOverride ?? ws.transforms;
+  if (!activeGates.some((g) => g.id === gateId)) {
+    const available = activeGates.map((g) => g.id).join(', ');
     throw new CliError(
       `Gate "${gateId}" not found in workspace${available ? ` (available: ${available})` : ' (no gates loaded; pass --workspace <file>)'}`,
       EXIT_USAGE,
     );
   }
-  const ev = evaluateGateDag(ds, ws.gates, {
-    transforms: ws.transforms,
+  const ev = evaluateGateDag(ds, activeGates, {
+    transforms: activeTransforms,
+    compensationMatrices: ws.compensationMatrices,
+    unmixingModels: ws.unmixingModels,
+    uncompensatedDataset: rawDs ?? ds,
     rootMask: rootMask ?? null,
   });
   const mask = ev.masks.get(gateId);
@@ -1547,7 +1576,7 @@ function listFcsFiles(
     const re = new RegExp(reStr, 'i');
     return fs
       .readdirSync(resolvedDir)
-      .filter((f) => re.test(f) && /\.(fcs|lmd|acs)$/i.test(f))
+      .filter((f) => re.test(f) && extRe.test(f))
       .sort()
       .map((f) => path.join(resolvedDir, f));
   }
@@ -2600,11 +2629,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
       let activeCompMatrix: cytoCore.CompensationMatrix | undefined;
       let activeUnmixModel: cytoCore.SpectralUnmixingModel | undefined;
-      const perSample = loadedEntries.map(({ key, rawDs, fileBytes }) => {
+      const perSample = loadedEntries.map(({ fp, key, rawDs, fileBytes }) => {
+        const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, fp);
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag,
           hasExplicitWorkspace: hasExistingWs,
-          sampleKey: key,
+          sampleKey: resolvedSample.sampleRef?.id ?? fp,
         });
         if (!rawFlag && prep.compensated && prep.compMatrix && !activeCompMatrix) {
           activeCompMatrix = prep.compMatrix;
@@ -2615,9 +2645,9 @@ export async function runCli(argv: string[]): Promise<number> {
         const ds = prep.dataset;
         const qcRes = excludeQc ? runTimeSeriesQc(rawDs) : undefined;
         const rootMask = qcRes ? qcRes.mask : undefined;
-        const stats = computePopulationStats(ds, ws.gates, {
+        const stats = computePopulationStats(ds, resolvedSample.gates, {
           channels,
-          transforms: ws.transforms,
+          transforms: resolvedSample.transforms,
           rootMask,
           includeRoot: format !== 'osi-handoff-v2',
         });
@@ -2629,7 +2659,10 @@ export async function runCli(argv: string[]): Promise<number> {
           dataset: ds,
           rawDataset: rawDs,
           rawSha256: sha256Hex(fileBytes),
+          rootMask,
           qcPassed: qcRes?.passed,
+          resolvedGates: resolvedSample.gates,
+          resolvedTransforms: resolvedSample.transforms,
           compensated: !rawFlag && ds !== rawDs && prep.compensated,
           isCompensatedData: !rawFlag && prep.compensated,
           unmixed: !rawFlag && prep.unmixed,
@@ -2651,6 +2684,9 @@ export async function runCli(argv: string[]): Promise<number> {
             EXIT_USAGE,
           );
         }
+        const primaryGates = perSample.length === 1 ? perSample[0].resolvedGates : ws.gates;
+        const primaryTransforms =
+          perSample.length === 1 ? perSample[0].resolvedTransforms : ws.transforms;
         const bundle = exportOsiPopulationHandoffV2({
           samples: perSample.map((s) => ({
             sampleId: path.basename(s.key),
@@ -2658,11 +2694,12 @@ export async function runCli(argv: string[]): Promise<number> {
             dataset: s.dataset,
             rawDataset: s.rawDataset,
             rawSha256: s.rawSha256,
+            rootMask: s.rootMask,
             qcPassed: s.qcPassed,
             stats: s.stats,
           })),
-          gates: ws.gates,
-          transforms: ws.transforms,
+          gates: primaryGates,
+          transforms: primaryTransforms,
           sampleMetadata: ws.sampleMetadata?.map((m) => ({
             ...m,
             sampleId: path.basename(m.sampleId),
@@ -2671,8 +2708,10 @@ export async function runCli(argv: string[]): Promise<number> {
           studyTitle: ws.name,
           qcFilterApplied: excludeQc,
           compensation: anyComp ? activeCompMatrix : undefined,
+          compensationMatrices: ws.compensationMatrices,
           compensationApplied: anyComp,
           unmixing: anyUnmix ? activeUnmixModel : undefined,
+          unmixingModels: ws.unmixingModels,
           toApp: strFlag(flags, 'to-app') ?? 'sigcurve',
           payloadFormat: (payloadFormatFlag as 'json' | 'csv' | undefined) ?? 'json',
           label: strFlag(flags, 'label'),
@@ -3267,10 +3306,11 @@ export async function runCli(argv: string[]): Promise<number> {
       const rawFlag = Boolean(flags.raw);
       const excludeQc = Boolean(flags['exclude-qc']);
       const { dataset: rawDs, fileBytes: rawFileBytes } = loadDatasetFileWithBytes(positionals[0]);
+      const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, positionals[0]);
       const prep = prepareDatasetForEvaluation(rawDs, ws, {
         rawFlag,
         hasExplicitWorkspace: hasExistingWs,
-        sampleKey: path.basename(positionals[0]),
+        sampleKey: resolvedSample.sampleRef?.id ?? positionals[0],
       });
       const ds = prep.dataset;
       const xChannel = strFlag(flags, 'x') ?? ds.channels[0].name;
@@ -3283,15 +3323,24 @@ export async function runCli(argv: string[]): Promise<number> {
       const outPath = strFlag(flags, 'out');
 
       const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : null;
-      const mask = resolveGateMaskOrThrow(ds, ws, gateId, rootMask);
+      const mask = resolveGateMaskOrThrow(
+        ds,
+        ws,
+        gateId,
+        rootMask,
+        resolvedSample.gates,
+        resolvedSample.transforms,
+        rawDs,
+      );
       const maskDigest = computeMaskDigest(mask, ds.eventCount);
       const xIdx = resolveChannelIndex(ds, xChannel);
       const xChName = xIdx >= 0 ? ds.channels[xIdx].name : xChannel;
-      const xTransform = ws.transforms[xChName] ?? ws.transforms[xChannel];
+      const xTransform = resolvedSample.transforms[xChName] ?? resolvedSample.transforms[xChannel];
       const yIdx = yChannel ? resolveChannelIndex(ds, yChannel) : -1;
       const yChName = yChannel && yIdx >= 0 ? ds.channels[yIdx].name : yChannel;
       const yTransform = yChName
-        ? ws.transforms[yChName] ?? (yChannel ? ws.transforms[yChannel] : undefined)
+        ? resolvedSample.transforms[yChName] ??
+          (yChannel ? resolvedSample.transforms[yChannel] : undefined)
         : undefined;
 
       await maybeSync(parsed, 'plot:focus', {
@@ -3317,7 +3366,7 @@ export async function runCli(argv: string[]): Promise<number> {
           theme,
           plotType,
           colormap,
-          gates: ws.gates,
+          gates: resolvedSample.gates,
           mask,
         });
         if (outPath) writeCliOutputFile(outPath, svg);
@@ -3337,7 +3386,7 @@ export async function runCli(argv: string[]): Promise<number> {
           theme,
           plotType,
           colormap,
-          gates: ws.gates,
+          gates: resolvedSample.gates,
           mask,
         });
         if (outPath) writeCliOutputFile(outPath, pdf);
@@ -3358,7 +3407,7 @@ export async function runCli(argv: string[]): Promise<number> {
           theme,
           colormap,
           size: 512,
-          gates: ws.gates,
+          gates: resolvedSample.gates,
           mask,
         });
         if (outPath) writeCliOutputFile(outPath, png);
@@ -3382,13 +3431,18 @@ export async function runCli(argv: string[]): Promise<number> {
             theme,
             plotType,
             colormap,
-            gates: ws.gates,
+            gates: resolvedSample.gates,
             mask,
           },
+          transforms: resolvedSample.transforms,
+          excludeQc,
+          rootMask: rootMask ?? undefined,
           toApp: strFlag(flags, 'to-app') ?? 'figsmith',
           label: strFlag(flags, 'label'),
           compensation: !rawFlag && prep.compensated ? prep.compMatrix : undefined,
+          compensationMatrices: ws.compensationMatrices,
           unmixing: !rawFlag && prep.unmixed ? prep.unmixingModel : undefined,
+          unmixingModels: ws.unmixingModels,
         });
         const outDirFlag = strFlag(flags, 'out-dir');
         const vaultDirTarget =
@@ -3451,9 +3505,13 @@ export async function runCli(argv: string[]): Promise<number> {
       const rawFlag = Boolean(flags.raw);
       const excludeQc = Boolean(flags['exclude-qc']);
       const gateId = strFlag(flags, 'gate');
-      const gateNode = gateId ? ws.gates.find((g) => g.id === gateId) : undefined;
+      const allKnownGates = [
+        ...ws.gates,
+        ...Object.values(ws.sampleGates ?? {}).flat(),
+      ];
+      const gateNode = gateId ? allKnownGates.find((g) => g.id === gateId) : undefined;
       if (gateId && !gateNode) {
-        const available = ws.gates.map((g) => g.id).join(', ');
+        const available = [...new Set(allKnownGates.map((g) => g.id))].join(', ');
         throw new CliError(
           `Gate "${gateId}" not found in workspace${available ? ` (available: ${available})` : ' (no gates loaded; pass --workspace <file>)'}`,
           EXIT_USAGE,
@@ -3464,20 +3522,32 @@ export async function runCli(argv: string[]): Promise<number> {
 
       const prepareExportDataset = (fp: string, sampleKey: string) => {
         const rawDs = loadDatasetFile(fp);
+        const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, fp);
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag: false,
           hasExplicitWorkspace: hasExistingWs,
-          sampleKey,
+          sampleKey: resolvedSample.sampleRef?.id ?? sampleKey,
         });
         const evalDs = prep.dataset;
         const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : null;
-        const mask = resolveGateMaskOrThrow(evalDs, ws, gateId, rootMask);
+        const sampleGateNode = gateId
+          ? resolvedSample.gates.find((g) => g.id === gateId)
+          : undefined;
+        const mask = resolveGateMaskOrThrow(
+          evalDs,
+          ws,
+          gateId,
+          rootMask,
+          resolvedSample.gates,
+          resolvedSample.transforms,
+          rawDs,
+        );
         const maskDigest = computeMaskDigest(mask, evalDs.eventCount);
         const baseDs = rawFlag ? rawDs : evalDs;
         const needsSubset = Boolean(mask || maxEvents !== undefined || gateId || excludeQc);
         const exportDs = needsSubset
           ? subsetDataset(baseDs, mask, {
-              gateName: gateNode?.name,
+              gateName: sampleGateNode?.name ?? gateNode?.name,
               gateId,
               qcExcluded: excludeQc,
               maxEvents,
@@ -4529,20 +4599,21 @@ export async function runCli(argv: string[]): Promise<number> {
       if (files.length === 0) {
         throw new CliError('No FCS/LMD files found for verify', EXIT_USAGE);
       }
-      const results = files.map((fp) => {
+      const disambiguated = disambiguateSampleFiles(files);
+      const results = disambiguated.map(({ fp, key }) => {
         const { dataset: rawDs, fileBytes } = loadDatasetFileWithBytes(fp);
-        const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, path.basename(fp));
+        const resolvedSample = resolveWorkspaceSampleGates(ws, rawDs, fp);
         const prep = prepareDatasetForEvaluation(rawDs, ws, {
           rawFlag,
           hasExplicitWorkspace: hasExistingWs,
-          sampleKey: resolvedSample.sampleRef?.id ?? path.basename(fp),
+          sampleKey: resolvedSample.sampleRef?.id ?? fp,
         });
         const ds = prep.dataset;
         const activeComp = !rawFlag && prep.compensated ? prep.compMatrix : undefined;
         const activeUnmix = !rawFlag && prep.unmixed ? prep.unmixingModel : undefined;
         const rootMask = excludeQc ? runTimeSeriesQc(rawDs).mask : undefined;
         return {
-          file: path.basename(fp),
+          file: key,
           compensated: !rawFlag && ds !== rawDs && prep.compensated,
           unmixed: !rawFlag && prep.unmixed,
           ...(resolvedSample.matchedSampleKey
@@ -4556,9 +4627,11 @@ export async function runCli(argv: string[]): Promise<number> {
             transforms: resolvedSample.transforms,
             compensation: activeComp,
             unmixing: activeUnmix,
+            compensationMatrices: ws.compensationMatrices,
+            unmixingModels: ws.unmixingModels,
             workspace: ws,
             fileBytes,
-            sampleName: path.basename(fp),
+            sampleName: key,
             repeats,
             excludeQc,
             rootMask,

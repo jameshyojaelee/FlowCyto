@@ -1,5 +1,6 @@
 import { formatSpilloverKeyword } from './codecs/fcs.js';
 import { detectBimodalThreshold } from './gating.js';
+import { computeUnmixingModelFingerprint } from './hash.js';
 import { defaultTransformForChannel, transformColumn } from './transforms.js';
 import type {
   ChannelMeta,
@@ -1334,10 +1335,9 @@ export function applyCompensation(
     },
   );
   const k = channels.length;
-  const inv =
-    !isRegularized && 'inverse' in comp && isConsistentInverse(spillover, comp.inverse)
-      ? comp.inverse
-      : evaluated.inverse;
+  // Always use the freshly validated deterministic inverse from spillover so tampered/stale
+  // caller-supplied `comp.inverse` matrices can never alter compensated intensities.
+  const inv = evaluated.inverse;
 
   const colIdx = channels.map((c) => getChannelIdx(dataset, c));
   if (new Set(colIdx).size !== k) {
@@ -3368,6 +3368,14 @@ export function unmixSpectral(
   outKeywords.FLOWCYTO_UNMIX_METHOD = method;
   outKeywords.FLOWCYTO_UNMIX_AF = String(model.includeAutofluorescence);
   outKeywords.FLOWCYTO_UNMIX_CONDITION_NUMBER = fullConditionNumber.toPrecision(8);
+  outKeywords.FLOWCYTO_APPLIED_UNMIXING_SHA256 = computeUnmixingModelFingerprint({
+    method,
+    detectors,
+    endmembers,
+    includeAutofluorescence: model.includeAutofluorescence,
+    signatures,
+    autofluorescenceSignature: model.autofluorescenceSignature,
+  });
   if (unobservableEventCount > 0) {
     outKeywords.FLOWCYTO_UNMIX_UNOBSERVABLE_EVENTS = String(unobservableEventCount);
   }

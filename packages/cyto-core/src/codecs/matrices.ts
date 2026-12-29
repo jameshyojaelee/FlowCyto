@@ -958,7 +958,11 @@ export function migrateWorkspace(options: {
       if (gml.spilloverMatrices) {
         for (const m of gml.spilloverMatrices) {
           if (m.spillover) {
-            workspace.compensationMatrices.push(toCompEntry(m.id, m.name, m.spillover));
+            const entry = toCompEntry(m.id, m.name, m.spillover);
+            if (m.fluorochromeToDetector) {
+              entry.fluorochromeToDetector = { ...m.fluorochromeToDetector };
+            }
+            workspace.compensationMatrices.push(entry);
           }
         }
       }

@@ -1283,6 +1283,9 @@ export function serializeGatingMlGate(
   if (!isRaw && !xTxRef && !yTxRef && !ndHasAnyTxRef && !flowjoFoci256 && outGate.type !== 'boolean') {
     customParts.push('<flowcyto:coordinateSpace>display</flowcyto:coordinateSpace>');
   }
+  if (outGate.compensationRef?.trim().toLowerCase() === 'uncompensated') {
+    customParts.push('<flowcyto:compensationRef>uncompensated</flowcyto:compensationRef>');
+  }
   const nameCustom = `${indent}  <data-type:custom_info>${customParts.join('')}</data-type:custom_info>`;
 
   switch (outGate.type) {
@@ -1825,6 +1828,9 @@ export function parseGatingMlGateNode(
   const customName = getCustomName(node);
   const customColor = customInfo ? findChild(customInfo, 'color')?.text : undefined;
   const customSpace = customInfo ? findChild(customInfo, 'coordinateSpace')?.text : undefined;
+  const customCompRef = customInfo
+    ? findChild(customInfo, 'compensationRef')?.text?.trim()
+    : undefined;
   const rawSpace = getAttr(node, 'coordinateSpace') ?? customSpace;
   // Standard Gating-ML 2.0 & FlowJo .wsp gates without explicit FlowCyto display tag are in raw FCS coordinates
   const baseCoordinateSpace: GateCoordinateSpace =
@@ -1867,7 +1873,11 @@ export function parseGatingMlGateNode(
   } => {
     const rawRefs = dimNodes.map(getDimCompRefRaw);
     const nonUncomp = rawRefs.filter((r) => r !== 'uncompensated');
-    if (nonUncomp.length === 0) return {};
+    if (nonUncomp.length === 0) {
+      return customCompRef?.toLowerCase() === 'uncompensated'
+        ? { gateCompRef: 'uncompensated' }
+        : {};
+    }
     if (rawRefs.every((r) => r === rawRefs[0])) {
       return { gateCompRef: rawRefs[0] };
     }
@@ -2022,7 +2032,9 @@ export function parseGatingMlGateNode(
     if (dims.length === 1) {
       const xChannel = getDimName(dims[0]);
       if (!xChannel) return [];
-      const compRef = getDimCompRef(dims[0]);
+      const compRef =
+        getDimCompRef(dims[0]) ??
+        (customCompRef?.toLowerCase() === 'uncompensated' ? 'uncompensated' : undefined);
       const rawMin = getAttr(dims[0], 'min');
       const rawMax = getAttr(dims[0], 'max');
       const min = rawMin !== undefined ? Number.parseFloat(rawMin) : -Infinity;
@@ -2533,7 +2545,11 @@ export function parseGatingMlGateNode(
     ): { gateCompRef?: string; perDim?: string[] } => {
       const rawRefs = refs.map((r) => (r && r.toLowerCase() !== 'uncompensated' ? r : 'uncompensated'));
       const nonUncomp = rawRefs.filter((r) => r !== 'uncompensated');
-      if (nonUncomp.length === 0) return {};
+      if (nonUncomp.length === 0) {
+        return customCompRef?.toLowerCase() === 'uncompensated'
+          ? { gateCompRef: 'uncompensated' }
+          : {};
+      }
       if (rawRefs.every((r) => r === rawRefs[0])) return { gateCompRef: rawRefs[0] };
       return { gateCompRef: nonUncomp[0], perDim: rawRefs };
     };
@@ -2594,7 +2610,14 @@ export function parseGatingMlGateNode(
           coordinateSpace: space,
           ...(xTx ? { xTransform: xTx } : {}),
           ...(!fromWsp ? { halfOpenMax: true } : {}),
-          ...(d0.compRef ? { compensationRef: d0.compRef } : {}),
+          ...((d0.compRef ??
+            (customCompRef?.toLowerCase() === 'uncompensated' ? 'uncompensated' : undefined))
+            ? {
+                compensationRef:
+                  d0.compRef ??
+                  (customCompRef?.toLowerCase() === 'uncompensated' ? 'uncompensated' : undefined),
+              }
+            : {}),
           metadata: baseMeta,
         };
         return rGate;

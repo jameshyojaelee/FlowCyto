@@ -255,6 +255,8 @@ export interface CompensationMatrix {
   qcWarnings?: string[];
   regularized?: boolean;
   ssm?: number[][];
+  /** Optional ISAC Gating-ML `<spectrumMatrix>` fluorochrome-to-detector channel alias map */
+  fluorochromeToDetector?: Record<string, string>;
 }
 
 export interface SpectralUnmixingModel {

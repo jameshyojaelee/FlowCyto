@@ -1075,23 +1075,34 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         if (targetKeys.length === 0) {
           throw new Error('No dataset loaded in FlowCyto context');
         }
-        const samples: OsiPopulationSampleInput[] = targetKeys.map((key) => {
+        const sampleEntries = targetKeys.map((key) => {
           const sampleDs = getDataset(ctx, key);
+          const resolvedSample = resolveWorkspaceSampleGates(ctx.workspace, sampleDs, key);
           const qcRes = input.excludeQc ? runTimeSeriesQc(sampleDs) : undefined;
-          const sampleStats = computePopulationStats(sampleDs, ctx.workspace.gates, {
+          const sampleStats = computePopulationStats(sampleDs, resolvedSample.gates, {
             channels: input.channels,
-            transforms: ctx.workspace.transforms,
+            transforms: resolvedSample.transforms,
             rootMask: qcRes ? qcRes.mask : null,
             includeRoot: false,
           });
           return {
-            sampleId: key,
-            sampleName: sampleDs.sampleName,
-            dataset: sampleDs,
-            stats: sampleStats,
-            ...(qcRes ? { qcPassed: qcRes.passed } : {}),
+            resolvedSample,
+            sample: {
+              sampleId: key,
+              sampleName: sampleDs.sampleName,
+              dataset: sampleDs,
+              stats: sampleStats,
+              ...(qcRes ? { rootMask: qcRes.mask, qcPassed: qcRes.passed } : {}),
+            } as OsiPopulationSampleInput,
           };
         });
+        const samples: OsiPopulationSampleInput[] = sampleEntries.map((e) => e.sample);
+        const primaryGates =
+          sampleEntries.length === 1 ? sampleEntries[0].resolvedSample.gates : ctx.workspace.gates;
+        const primaryTransforms =
+          sampleEntries.length === 1
+            ? sampleEntries[0].resolvedSample.transforms
+            : ctx.workspace.transforms;
         const anyCompensated = samples.some(
           (s) => s.dataset?.keywords.FLOWCYTO_COMPENSATED?.trim().toLowerCase() === 'true',
         );
@@ -1113,14 +1124,16 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         const matchedUnmix = anyUnmixed ? ctx.workspace.unmixingModels.at(-1) : undefined;
         const bundle = exportOsiPopulationHandoffV2({
           samples,
-          gates: ctx.workspace.gates,
-          transforms: ctx.workspace.transforms,
+          gates: primaryGates,
+          transforms: primaryTransforms,
           sampleMetadata: ctx.workspace.sampleMetadata,
           studyTitle: input.studyTitle ?? ctx.workspace.name,
           qcFilterApplied: Boolean(input.excludeQc),
           compensation: matchedComp,
+          compensationMatrices: ctx.workspace.compensationMatrices,
           compensationApplied: anyCompensated,
           unmixing: matchedUnmix,
+          unmixingModels: ctx.workspace.unmixingModels,
           toApp: input.toApp ?? 'sigcurve',
           payloadFormat: input.payloadFormat ?? 'json',
           rawInputSha256s: input.rawInputSha256s,
@@ -1137,11 +1150,13 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         };
       }
 
+      const targetKey = input.sampleId ?? ctx.activeSampleId;
       const ds = getDataset(ctx, input.sampleId);
+      const resolvedSample = resolveWorkspaceSampleGates(ctx.workspace, ds, targetKey);
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
-      const stats = computePopulationStats(ds, ctx.workspace.gates, {
+      const stats = computePopulationStats(ds, resolvedSample.gates, {
         channels: input.channels,
-        transforms: ctx.workspace.transforms,
+        transforms: resolvedSample.transforms,
         rootMask,
       });
       if (fmt === 'csv' || fmt === 'tsv') {
@@ -1302,12 +1317,16 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       'Render a cytometry plot as publication vector SVG, valid PDF 1.4, or terminal ASCII density plot.',
     inputSchema: TOOL_SCHEMAS.plot,
     execute(input, ctx) {
+      const targetKey = input.sampleId ?? ctx.activeSampleId;
       const ds = getDataset(ctx, input.sampleId);
+      const resolvedSample = resolveWorkspaceSampleGates(ctx.workspace, ds, targetKey);
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
       let mask: Uint8Array | null = rootMask;
       if (input.gateId) {
-        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
-          transforms: ctx.workspace.transforms,
+        const ev = evaluateGateDag(ds, resolvedSample.gates, {
+          transforms: resolvedSample.transforms,
+          compensationMatrices: ctx.workspace.compensationMatrices,
+          unmixingModels: ctx.workspace.unmixingModels,
           rootMask,
         });
         mask = ev.masks.get(input.gateId) ?? rootMask;
@@ -1321,8 +1340,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           content: renderAsciiPlot(ds, {
             xChannel: input.xChannel,
             yChannel: input.yChannel,
-            xTransform: input.xTransform,
-            yTransform: input.yTransform,
+            xTransform: input.xTransform ?? resolvedSample.transforms[input.xChannel],
+            yTransform:
+              input.yTransform ?? (input.yChannel ? resolvedSample.transforms[input.yChannel] : undefined),
             mask,
           }),
         };
@@ -1334,9 +1354,10 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           plotType: input.plotType,
           theme: input.theme,
           colormap: input.colormap,
-          xTransform: input.xTransform,
-          yTransform: input.yTransform,
-          gates: ctx.workspace.gates,
+          xTransform: input.xTransform ?? resolvedSample.transforms[input.xChannel],
+          yTransform:
+            input.yTransform ?? (input.yChannel ? resolvedSample.transforms[input.yChannel] : undefined),
+          gates: resolvedSample.gates,
           mask,
         });
         return { format: 'pdf', maskDigest, byteLength: bytes.length, bytes };
@@ -1350,11 +1371,17 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
             plotType: input.plotType,
             theme: input.theme ?? 'light',
             colormap: input.colormap,
-            xTransform: input.xTransform,
-            yTransform: input.yTransform,
-            gates: ctx.workspace.gates,
+            xTransform: input.xTransform ?? resolvedSample.transforms[input.xChannel],
+            yTransform:
+              input.yTransform ?? (input.yChannel ? resolvedSample.transforms[input.yChannel] : undefined),
+            gates: resolvedSample.gates,
             mask,
           },
+          transforms: resolvedSample.transforms,
+          compensationMatrices: ctx.workspace.compensationMatrices,
+          unmixingModels: ctx.workspace.unmixingModels,
+          excludeQc: Boolean(input.excludeQc),
+          rootMask: rootMask ?? undefined,
           toApp: input.toApp ?? 'figsmith',
           label: input.label,
         });
@@ -1375,9 +1402,10 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         plotType: input.plotType,
         theme: input.theme,
         colormap: input.colormap,
-        xTransform: input.xTransform,
-        yTransform: input.yTransform,
-        gates: ctx.workspace.gates,
+        xTransform: input.xTransform ?? resolvedSample.transforms[input.xChannel],
+        yTransform:
+          input.yTransform ?? (input.yChannel ? resolvedSample.transforms[input.yChannel] : undefined),
+        gates: resolvedSample.gates,
         mask,
       });
       return { format: 'svg', maskDigest, content: svg };
@@ -1390,18 +1418,22 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       'Export dataset/workspace to FCS 3.1 (optionally pre-gated, QC-filtered, and compensated/unmixed), CSV, Python AnnData/FlowKit bundle, R flowCore script, FlowJo .wsp, Gating-ML 2.0, or ISAC .acs archive.',
     inputSchema: TOOL_SCHEMAS.convert,
     execute(input, ctx) {
+      const targetKey = input.sampleId ?? ctx.activeSampleId;
       const ds = getDataset(ctx, input.sampleId);
+      const resolvedSample = resolveWorkspaceSampleGates(ctx.workspace, ds, targetKey);
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : null;
       let mask: Uint8Array | null = rootMask;
       let gateName: string | undefined;
       if (input.gateId) {
-        const targetGate = ctx.workspace.gates.find((g) => g.id === input.gateId);
+        const targetGate = resolvedSample.gates.find((g) => g.id === input.gateId);
         if (!targetGate) {
           throw new Error(`Gate "${input.gateId}" not found in workspace`);
         }
         gateName = targetGate.name;
-        const ev = evaluateGateDag(ds, ctx.workspace.gates, {
-          transforms: ctx.workspace.transforms,
+        const ev = evaluateGateDag(ds, resolvedSample.gates, {
+          transforms: resolvedSample.transforms,
+          compensationMatrices: ctx.workspace.compensationMatrices,
+          unmixingModels: ctx.workspace.unmixingModels,
           rootMask,
         });
         mask = ev.masks.get(input.gateId) ?? rootMask;
@@ -1640,6 +1672,18 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           ctx.workspace.gates = workspace.gates;
           ctx.workspace.compensationMatrices.push(...workspace.compensationMatrices);
           Object.assign(ctx.workspace.transforms, workspace.transforms);
+          if (workspace.sampleGates) {
+            ctx.workspace.sampleGates = {
+              ...(ctx.workspace.sampleGates ?? {}),
+              ...workspace.sampleGates,
+            };
+          }
+          if (workspace.sampleTransforms) {
+            ctx.workspace.sampleTransforms = {
+              ...(ctx.workspace.sampleTransforms ?? {}),
+              ...workspace.sampleTransforms,
+            };
+          }
           recordProvenance(
             ctx,
             'migrate',
@@ -1659,6 +1703,19 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         ctx.workspace.gates = report.workspace.gates;
         ctx.workspace.compensationMatrices.push(...report.workspace.compensationMatrices);
         Object.assign(ctx.workspace.transforms, report.workspace.transforms);
+        const migratedSampleGates = report.workspace.sampleGates ?? report.sampleGates;
+        if (migratedSampleGates) {
+          ctx.workspace.sampleGates = {
+            ...(ctx.workspace.sampleGates ?? {}),
+            ...migratedSampleGates,
+          };
+        }
+        if (report.workspace.sampleTransforms) {
+          ctx.workspace.sampleTransforms = {
+            ...(ctx.workspace.sampleTransforms ?? {}),
+            ...report.workspace.sampleTransforms,
+          };
+        }
         recordProvenance(
           ctx,
           'migrate',
@@ -1933,13 +1990,35 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         ds,
         input.sampleId ?? ctx.activeSampleId,
       );
+      const canMatchComp = (m: CompensationMatrix): boolean =>
+        m.channels.length > 0 && m.channels.every((ch) => resolveChannelIndex(ds, ch) >= 0);
+      const boundComp = resolvedSample.sampleRef?.compensationId
+        ? ctx.workspace.compensationMatrices.find(
+            (m) => m.id === resolvedSample.sampleRef!.compensationId && canMatchComp(m),
+          )
+        : undefined;
+      const fallbackComp = [...ctx.workspace.compensationMatrices].reverse().find(canMatchComp);
+      const selectedComp = boundComp ?? fallbackComp;
+
+      const canMatchUnmix = (m: SpectralUnmixingModel): boolean =>
+        m.detectors.length > 0 && m.detectors.every((d) => resolveChannelIndex(ds, d) >= 0);
+      const boundUnmix = resolvedSample.sampleRef?.unmixingId
+        ? ctx.workspace.unmixingModels.find(
+            (m) => m.id === resolvedSample.sampleRef!.unmixingId,
+          )
+        : undefined;
+      const selectedUnmix =
+        boundUnmix ?? [...ctx.workspace.unmixingModels].reverse().find(canMatchUnmix);
+
       const rootMask = input.excludeQc ? runTimeSeriesQc(ds).mask : undefined;
       return verifyGatingReproducibility({
         dataset: ds,
         gates: resolvedSample.gates,
         transforms: resolvedSample.transforms,
-        compensation: ctx.workspace.compensationMatrices.at(-1),
-        unmixing: ctx.workspace.unmixingModels.at(-1),
+        compensation: selectedComp,
+        unmixing: selectedUnmix,
+        compensationMatrices: ctx.workspace.compensationMatrices,
+        unmixingModels: ctx.workspace.unmixingModels,
         workspace: ctx.workspace,
         repeats: input.repeats,
         excludeQc: Boolean(input.excludeQc),

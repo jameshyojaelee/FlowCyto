@@ -115,5 +115,33 @@ describe('CLI verify sampleGates resolution and QC recipe hashing', () => {
     const withQcJson = JSON.parse(withQc.stdout);
     expect(withQcJson.passed).toBe(true);
     expect(withQcJson.results[0].recipeSha256).not.toBe(noQcJson.results[0].recipeSha256);
+
+    // Multi-folder same-basename disambiguation (plate1/A01.fcs vs plate2/A01.fcs)
+    const p1Dir = path.join(tmp, 'plate1');
+    const p2Dir = path.join(tmp, 'plate2');
+    fs.mkdirSync(p1Dir, { recursive: true });
+    fs.mkdirSync(p2Dir, { recursive: true });
+    const p1File = path.join(p1Dir, 'A01.fcs');
+    const p2File = path.join(p2Dir, 'A01.fcs');
+    fs.writeFileSync(p1File, bundle.files[fcsName]);
+    fs.writeFileSync(p2File, bundle.files[fcsName]);
+    const multiWs = createEmptyWorkspace('Multi-Folder Verify');
+    multiWs.compensationMatrices = [comp];
+    multiWs.gates = [globalGate];
+    multiWs.samples = [
+      { id: 's1', name: 'A01.fcs', filePath: 'plate1/A01.fcs', groupId: 'all_samples', modality: 'conventional', compensationId: comp.id },
+      { id: 's2', name: 'A01.fcs', filePath: 'plate2/A01.fcs', groupId: 'all_samples', modality: 'conventional', compensationId: comp.id },
+    ];
+    multiWs.sampleGates = { s1: [globalGate], s2: [sampleGate] };
+    const multiWsPath = path.join(tmp, 'multi.flowcyto.json');
+    fs.writeFileSync(multiWsPath, serializeWorkspaceJson(multiWs));
+    const multiRes = runFlowCyto(['verify', p1File, p2File, '--workspace', multiWsPath, '--json'], tmp);
+    expect(multiRes.status).toBe(0);
+    const multiJson = JSON.parse(multiRes.stdout);
+    expect(multiJson.passed).toBe(true);
+    expect(multiJson.results[0].matchedSampleId).toBe('s1');
+    expect(multiJson.results[1].matchedSampleId).toBe('s2');
+    expect(multiJson.results[1].populations[0].gateId).toBe('g_sample2_fsc');
+    expect(multiJson.results[0].file).not.toBe(multiJson.results[1].file);
   });
 });

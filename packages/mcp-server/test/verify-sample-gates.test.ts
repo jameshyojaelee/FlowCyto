@@ -139,5 +139,40 @@ describe('MCP verify_reproducibility sampleGates resolution and QC recipe hashin
     const withQcData = extractMcpJson(withQcResp);
     expect(withQcData.passed).toBe(true);
     expect(withQcData.recipeSha256).not.toBe(noQcData.recipeSha256);
+
+    // MCP stats(osi-handoff-v2) resolves sampleGates identically to verify and refuses rawInputSha256s spoof
+    const statsOsiResp = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'stats',
+        arguments: {
+          sampleId: fcsName,
+          format: 'osi-handoff-v2',
+          excludeQc: true,
+          rawInputSha256s: ['0'.repeat(64)],
+        },
+      },
+    });
+    const statsOsiData = extractMcpJson(statsOsiResp);
+    expect(statsOsiData.table.rows[0].gateId).toBe('g_sample2_fsc');
+    expect(statsOsiData.envelope.provenance.reproScriptSha256).toBe(withQcData.recipeSha256);
+    expect(statsOsiData.envelope.provenance.rawInputSha256s[0]).not.toBe('0'.repeat(64));
+
+    // Deleting backing FCS on disk must fail verify_reproducibility loudly instead of skipping rawBytesReplay
+    fs.unlinkSync(path.join(tmp, fcsName));
+    const deletedResp = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'verify_reproducibility',
+        arguments: { sampleId: fcsName, repeats: 2 },
+      },
+    });
+    const deletedData = extractMcpJson(deletedResp);
+    expect(deletedData.passed).toBe(false);
+    expect(deletedData.checks.rawBytesReplay.passed).toBe(false);
   });
 });

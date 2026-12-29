@@ -506,16 +506,23 @@ describe('math-qc stress regressions', () => {
         { name: 'FL2-A', stain: 'CD4', range: 262144, values: new Float32Array([3.14159, 2.71828, 1.41421, 0, 65535]) },
       ]);
 
-      // Legacy single-buffer layout
+      // Legacy single-buffer layout matching canonical dataset fingerprint header
       const headerJson = canonicalJsonStringify({
         version: ds.version,
         modality: ds.modality,
         eventCount: ds.eventCount,
+        timestep: ds.timestep ?? null,
         channels: ds.channels.map((ch) => ({
           name: ch.name,
           stain: ch.stain,
           range: ch.range,
+          gain: ch.gain ?? 1,
+          amplification: ch.amplification ?? [0, 0],
         })),
+        spillover: ds.spillover
+          ? { channels: ds.spillover.channels, matrix: ds.spillover.matrix }
+          : null,
+        spectralModel: ds.spectralModel ?? null,
       });
       const headerBytes = new TextEncoder().encode(headerJson);
       const buf = new Uint8Array(headerBytes.length + 4 + ds.columns.length * ds.eventCount * 4);

@@ -511,7 +511,7 @@ describe('FlowJo .wsp, strict channel resolution, and CytExpert .xit adversarial
         { id: '2', name: 'Well_A01.fcs', filePath: 'file:///plate2/Well_A01.fcs', groupId: 'all_samples', modality: 'conventional', eventCount: 50000 },
         { id: '3', name: 'Unstained.fcs', filePath: 'file:///plate1/Unstained.fcs', groupId: 'all_samples', modality: 'conventional', eventCount: 50000 },
       ];
-      ws.sampleGates = { '1': g1, '2': g2 };
+      ws.sampleGates = { '1': g1, '2': g2, '3': [] };
 
       const dsPlate2 = makeDataset([{ name: 'FSC-A' }], undefined, { sampleName: 'Well_A01.fcs', eventCount: 50000 });
       expect(resolveWorkspaceSampleGates(ws, dsPlate2, 'file:///plate2/Well_A01.fcs').matchedSampleKey).toBe('2');

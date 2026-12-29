@@ -343,6 +343,7 @@ export const FlowCytoWorkspaceSchema = z.object({
       qcWarnings: z.array(z.string()).optional(),
       regularized: z.boolean().optional(),
       ssm: z.array(z.array(finiteNumber)).optional(),
+      fluorochromeToDetector: z.record(z.string(), z.string()).optional(),
     }),
   ),
   unmixingModels: z.array(
@@ -601,6 +602,8 @@ export interface WorkspaceDiff {
   compensationChanged: boolean;
   unmixingChanged: boolean;
   transformsChanged: string[];
+  sampleGatesChanged?: boolean;
+  sampleTransformsChanged?: boolean;
 }
 
 /** Semantic diff between two `.flowcyto.json` workspaces for reproducible Git review. */
@@ -639,6 +642,11 @@ export function diffWorkspaces(a: FlowCytoWorkspace, b: FlowCytoWorkspace): Work
     (k) => JSON.stringify(a.transforms[k]) !== JSON.stringify(b.transforms[k]),
   );
 
+  const sampleGatesChanged =
+    JSON.stringify(a.sampleGates ?? null) !== JSON.stringify(b.sampleGates ?? null);
+  const sampleTransformsChanged =
+    JSON.stringify(a.sampleTransforms ?? null) !== JSON.stringify(b.sampleTransforms ?? null);
+
   const equal =
     addedGates.length === 0 &&
     removedGates.length === 0 &&
@@ -647,7 +655,9 @@ export function diffWorkspaces(a: FlowCytoWorkspace, b: FlowCytoWorkspace): Work
     removedSamples.length === 0 &&
     !compensationChanged &&
     !unmixingChanged &&
-    transformsChanged.length === 0;
+    transformsChanged.length === 0 &&
+    !sampleGatesChanged &&
+    !sampleTransformsChanged;
 
   return {
     equal,
@@ -659,5 +669,7 @@ export function diffWorkspaces(a: FlowCytoWorkspace, b: FlowCytoWorkspace): Work
     compensationChanged,
     unmixingChanged,
     transformsChanged,
+    sampleGatesChanged,
+    sampleTransformsChanged,
   };
 }

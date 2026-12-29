@@ -1,216 +1,134 @@
-import { parseFcs } from './codecs/fcs.js';
-import { parseGatingMl, writeGatingMl } from './codecs/gatingml.js';
+import { parseFcs, parseSpilloverKeyword } from './codecs/fcs.js';
+import {
+  parseGatingMl,
+  writeGatingMl,
+  type GatingMlSpilloverEntry,
+} from './codecs/gatingml.js';
 import { parseLmd } from './codecs/lmd.js';
 import {
   createEmptyWorkspace,
   parseWorkspaceJson,
   serializeWorkspaceJson,
 } from './codecs/workspace.js';
-import { applyCompensation, unmixSpectral } from './compensation.js';
-import { evaluateGateDag } from './gating.js';
+import { applyCompensation, buildCompensationMatrix, unmixSpectral } from './compensation.js';
+import { evaluateGateDag, type EvaluateGateDagOptions } from './gating.js';
+import {
+  canonicalJsonStringify,
+  computeUnmixingModelFingerprint,
+  Sha256Hasher,
+  sha256Hex,
+} from './hash.js';
 import type {
   CompensationMatrix,
   FcsDataset,
   FlowCytoWorkspace,
   GateNode,
   SpectralUnmixingModel,
+  SpilloverMatrixData,
   TransformSpec,
   WorkspaceSampleRef,
 } from './types.js';
 
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
+export { canonicalJsonStringify, computeUnmixingModelFingerprint, Sha256Hasher, sha256Hex };
 
 const textEncoder = new TextEncoder();
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 
-/**
- * Incremental FIPS 180-4 SHA-256 accumulator (zero DOM / Node crypto dependencies).
- * Streams arbitrarily large byte buffers / Float32Array columns in 64-byte blocks
- * with O(1) auxiliary memory, producing bit-identical digests to `sha256Hex`.
- */
-export class Sha256Hasher {
-  private h0 = 0x6a09e667;
-  private h1 = 0xbb67ae85;
-  private h2 = 0x3c6ef372;
-  private h3 = 0xa54ff53a;
-  private h4 = 0x510e527f;
-  private h5 = 0x9b05688c;
-  private h6 = 0x1f83d9ab;
-  private h7 = 0x5be0cd19;
-  private readonly w = new Uint32Array(64);
-  private readonly block = new Uint8Array(64);
-  private readonly blockView = new DataView(this.block.buffer);
-  private blockLen = 0;
-  private totalBytes = 0;
+function utf16Compare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
-  private compressBlock(view: DataView, offset: number): void {
-    const w = this.w;
-    for (let i = 0; i < 16; i++) {
-      w[i] = view.getUint32(offset + i * 4, false);
+function getKeywordCI(
+  keywords: Record<string, string> | undefined,
+  names: readonly string[],
+): string | undefined {
+  if (!keywords) return undefined;
+  for (const name of names) {
+    if (Object.prototype.hasOwnProperty.call(keywords, name)) {
+      return keywords[name];
     }
-    for (let i = 16; i < 64; i++) {
-      const s0 =
-        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
-        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
-        (w[i - 15] >>> 3);
-      const s1 =
-        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
-        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
-        (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-
-    let a = this.h0;
-    let b = this.h1;
-    let c = this.h2;
-    let d = this.h3;
-    let e = this.h4;
-    let f = this.h5;
-    let g = this.h6;
-    let h = this.h7;
-
-    for (let i = 0; i < 64; i++) {
-      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    this.h0 = (this.h0 + a) >>> 0;
-    this.h1 = (this.h1 + b) >>> 0;
-    this.h2 = (this.h2 + c) >>> 0;
-    this.h3 = (this.h3 + d) >>> 0;
-    this.h4 = (this.h4 + e) >>> 0;
-    this.h5 = (this.h5 + f) >>> 0;
-    this.h6 = (this.h6 + g) >>> 0;
-    this.h7 = (this.h7 + h) >>> 0;
   }
-
-  update(bytes: Uint8Array): this {
-    const len = bytes.length;
-    if (len === 0) return this;
-    this.totalBytes += len;
-
-    let pos = 0;
-    if (this.blockLen > 0) {
-      const take = Math.min(64 - this.blockLen, len);
-      this.block.set(bytes.subarray(0, take), this.blockLen);
-      this.blockLen += take;
-      pos += take;
-      if (this.blockLen === 64) {
-        this.compressBlock(this.blockView, 0);
-        this.blockLen = 0;
-      }
+  const wanted = new Set(names.map((n) => n.trim().toUpperCase()));
+  for (const [k, v] of Object.entries(keywords)) {
+    if (wanted.has(k.trim().toUpperCase())) {
+      return v;
     }
-
-    if (pos + 64 <= len) {
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      while (pos + 64 <= len) {
-        this.compressBlock(view, pos);
-        pos += 64;
-      }
-    }
-
-    if (pos < len) {
-      const rem = len - pos;
-      this.block.set(bytes.subarray(pos), 0);
-      this.blockLen = rem;
-    }
-    return this;
   }
+  return undefined;
+}
 
-  digestHex(): string {
-    const bitLenHi = Math.floor(this.totalBytes / 0x20000000);
-    const bitLenLo = (this.totalBytes << 3) >>> 0;
-
-    this.block[this.blockLen++] = 0x80;
-    if (this.blockLen > 56) {
-      this.block.fill(0, this.blockLen, 64);
-      this.compressBlock(this.blockView, 0);
-      this.blockLen = 0;
-    }
-    this.block.fill(0, this.blockLen, 56);
-    this.blockView.setUint32(56, bitLenHi, false);
-    this.blockView.setUint32(60, bitLenLo, false);
-    this.compressBlock(this.blockView, 0);
-
-    return [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7]
-      .map((n) => n.toString(16).padStart(8, '0'))
-      .join('');
+function extractProcessingKeywords(keywords: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!keywords) return out;
+  const compVal = getKeywordCI(keywords, ['FLOWCYTO_COMPENSATED', '$FLOWCYTO_COMPENSATED']);
+  if (compVal !== undefined && compVal.trim() !== '') {
+    out.FLOWCYTO_COMPENSATED = compVal.trim().toLowerCase();
   }
+  const appliedSpill = getKeywordCI(keywords, ['FLOWCYTO_APPLIED_SPILLOVER']);
+  if (appliedSpill !== undefined && appliedSpill.trim() !== '') {
+    out.FLOWCYTO_APPLIED_SPILLOVER = appliedSpill.trim();
+  }
+  const unmixVal = getKeywordCI(keywords, ['FLOWCYTO_UNMIXED', '$FLOWCYTO_UNMIXED']);
+  if (unmixVal !== undefined && unmixVal.trim() !== '') {
+    out.FLOWCYTO_UNMIXED = unmixVal.trim().toLowerCase();
+  }
+  const unmixMethod = getKeywordCI(keywords, ['FLOWCYTO_UNMIX_METHOD']);
+  if (unmixMethod !== undefined && unmixMethod.trim() !== '') {
+    out.FLOWCYTO_UNMIX_METHOD = unmixMethod.trim().toLowerCase();
+  }
+  const unmixAf = getKeywordCI(keywords, ['FLOWCYTO_UNMIX_AF']);
+  if (unmixAf !== undefined && unmixAf.trim() !== '') {
+    out.FLOWCYTO_UNMIX_AF = unmixAf.trim().toLowerCase();
+  }
+  const appliedUnmixSha = getKeywordCI(keywords, ['FLOWCYTO_APPLIED_UNMIXING_SHA256']);
+  if (appliedUnmixSha !== undefined && appliedUnmixSha.trim() !== '') {
+    out.FLOWCYTO_APPLIED_UNMIXING_SHA256 = appliedUnmixSha.trim().toLowerCase();
+  }
+  const batchNorm = getKeywordCI(keywords, ['FLOWCYTO_BATCH_NORMALIZED']);
+  if (batchNorm !== undefined && batchNorm.trim() !== '') {
+    out.FLOWCYTO_BATCH_NORMALIZED = batchNorm.trim();
+  }
+  return out;
 }
 
 /**
- * Pure-TS FIPS 180-4 SHA-256 (zero DOM / Node crypto dependencies) so identical
- * digests are computed in Browser, Web Worker, CLI, and MCP Server.
- */
-export function sha256Hex(input: Uint8Array | string): string {
-  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
-  return new Sha256Hasher().update(bytes).digestHex();
-}
-
-/**
- * Recursive sorted-key canonical JSON serializer (preserving ±Infinity tokens)
- * so recipe fingerprints are invariant to key insertion order and formatting.
- */
-export function canonicalJsonStringify(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'number') {
-    if (value === Infinity) return '"Infinity"';
-    if (value === -Infinity) return '"-Infinity"';
-    if (Number.isNaN(value)) return 'null';
-    return JSON.stringify(Object.is(value, -0) ? 0 : value);
-  }
-  if (typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return '[' + value.map((item) => canonicalJsonStringify(item)).join(',') + ']';
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return (
-    '{' +
-    keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(obj[k])}`).join(',') +
-    '}'
-  );
-}
-
-/**
- * Deterministic SHA-256 fingerprint over a parsed FcsDataset's channel layout and
- * exact IEEE-754 Float32 event matrix (little-endian normalized across CPU architectures).
+ * Deterministic SHA-256 fingerprint over a parsed FcsDataset's channel layout,
+ * acquisition/compensation metadata (`timestep`, `spillover`, `spectralModel`,
+ * processing state keywords), and exact IEEE-754 Float32 event matrix
+ * (little-endian normalized across CPU architectures).
  */
 export function computeDatasetFingerprint(dataset: FcsDataset): string {
+  const processingKeywords = extractProcessingKeywords(dataset.keywords);
   const headerJson = canonicalJsonStringify({
     version: dataset.version,
     modality: dataset.modality,
     eventCount: dataset.eventCount,
+    timestep: dataset.timestep ?? null,
     channels: dataset.channels.map((ch) => ({
       name: ch.name,
       stain: ch.stain,
       range: ch.range,
+      gain: ch.gain ?? 1,
+      amplification: ch.amplification ?? [0, 0],
     })),
+    spillover: dataset.spillover
+      ? {
+          channels: dataset.spillover.channels,
+          matrix: dataset.spillover.matrix,
+        }
+      : null,
+    spectralModel: dataset.spectralModel
+      ? {
+          method: dataset.spectralModel.method,
+          detectors: dataset.spectralModel.detectors,
+          endmembers: dataset.spectralModel.endmembers,
+          includeAutofluorescence: Boolean(dataset.spectralModel.includeAutofluorescence),
+          signatures: dataset.spectralModel.signatures,
+          autofluorescenceSignature: dataset.spectralModel.autofluorescenceSignature ?? null,
+        }
+      : null,
+    ...(Object.keys(processingKeywords).length > 0 ? { processingKeywords } : {}),
   });
   const headerBytes = textEncoder.encode(headerJson);
   const hasher = new Sha256Hasher();
@@ -250,12 +168,183 @@ export interface RecipeFingerprintInput {
   transforms?: Record<string, TransformSpec>;
   compensation?: CompensationMatrix;
   unmixing?: SpectralUnmixingModel;
+  /** Optional pool of custom compensation / spectrum matrices referenced by gate `compensationRef`. */
+  compensationMatrices?: EvaluateGateDagOptions['compensationMatrices'];
+  /** Optional pool of custom spectral unmixing models referenced by gate `compensationRef`. */
+  unmixingModels?: EvaluateGateDagOptions['unmixingModels'];
   /** Whether automated time-series QC event filtering was applied before gating. */
   excludeQc?: boolean;
   /** Optional QC provenance/config included in the recipe identity when supplied. */
   qcConfig?: Record<string, unknown>;
   /** Optional root event mask (e.g. PeacoQC clean-event mask) included in the recipe identity. */
   rootMask?: Uint8Array;
+}
+
+function collectReferencedCompRefs(gates: readonly GateNode[]): string[] {
+  const refs = new Set<string>();
+  const addRef = (ref?: string): void => {
+    if (!ref) return;
+    const trimmed = ref.trim();
+    if (!trimmed) return;
+    if (trimmed.toLowerCase() === 'uncompensated' || trimmed === 'FCS') return;
+    refs.add(trimmed);
+  };
+  for (const g of gates) {
+    addRef(g.compensationRef);
+    addRef(g.xCompensationRef);
+    addRef(g.yCompensationRef);
+    if (g.extraDimensions) {
+      for (const dim of g.extraDimensions) addRef(dim.compensationRef);
+    }
+    if (g.ndEllipsoid?.compensationRefs) {
+      for (const r of g.ndEllipsoid.compensationRefs) addRef(r);
+    }
+  }
+  return [...refs].sort(utf16Compare);
+}
+
+type NormalizedCompEntry = CompensationMatrix | GatingMlSpilloverEntry;
+
+function normalizeCompensationPool(
+  sources: {
+    compensationMatrices?: EvaluateGateDagOptions['compensationMatrices'];
+    unmixingModels?: EvaluateGateDagOptions['unmixingModels'];
+    workspace?: FlowCytoWorkspace;
+    compensation?: CompensationMatrix;
+    unmixing?: SpectralUnmixingModel;
+  },
+): {
+  compById: Map<string, NormalizedCompEntry>;
+  unmixById: Map<string, SpectralUnmixingModel>;
+  evalCompList: NormalizedCompEntry[];
+  evalUnmixList: SpectralUnmixingModel[];
+} {
+  const compById = new Map<string, NormalizedCompEntry>();
+  const unmixById = new Map<string, SpectralUnmixingModel>();
+
+  const registerCompEntry = (id: string, val: unknown): void => {
+    if (!id || !val || typeof val !== 'object') return;
+    if ('spectralModel' in val && (val as { spectralModel?: SpectralUnmixingModel }).spectralModel) {
+      const sm = (val as { spectralModel: SpectralUnmixingModel }).spectralModel;
+      if (!unmixById.has(id)) unmixById.set(id, sm);
+      if (sm.id && !unmixById.has(sm.id)) unmixById.set(sm.id, sm);
+    }
+    if (compById.has(id)) return;
+    if ('spillover' in val && (val as CompensationMatrix).spillover) {
+      if (Array.isArray((val as CompensationMatrix).spillover)) {
+        compById.set(id, val as CompensationMatrix);
+      } else {
+        const gml = val as GatingMlSpilloverEntry;
+        compById.set(id, {
+          ...gml,
+          id,
+          name: gml.name || id,
+        });
+      }
+    } else if ('matrix' in val && 'channels' in val) {
+      compById.set(id, {
+        id,
+        name: id,
+        spillover: val as SpilloverMatrixData,
+      });
+    }
+  };
+
+  // Precedence: explicit options.compensationMatrices / unmixingModels > top-level compensation/unmixing > workspace matrices
+  const addCompSource = (src?: EvaluateGateDagOptions['compensationMatrices']): void => {
+    if (!src) return;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        if (item && typeof item === 'object' && typeof item.id === 'string' && item.id.trim()) {
+          registerCompEntry(item.id.trim(), item);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(src)) {
+        if (k.trim()) registerCompEntry(k.trim(), v);
+      }
+    }
+  };
+
+  const addUnmixSource = (src?: EvaluateGateDagOptions['unmixingModels']): void => {
+    if (!src) return;
+    if (Array.isArray(src)) {
+      for (const m of src) {
+        if (m && typeof m === 'object' && typeof m.id === 'string' && m.id.trim()) {
+          if (!unmixById.has(m.id.trim())) unmixById.set(m.id.trim(), m);
+        }
+      }
+    } else {
+      for (const [k, m] of Object.entries(src)) {
+        if (k.trim() && m && typeof m === 'object') {
+          if (!unmixById.has(k.trim())) unmixById.set(k.trim(), m);
+          if (m.id && !unmixById.has(m.id)) unmixById.set(m.id, m);
+        }
+      }
+    }
+  };
+
+  addCompSource(sources.compensationMatrices);
+  addUnmixSource(sources.unmixingModels);
+  if (sources.compensation?.id) {
+    registerCompEntry(sources.compensation.id.trim(), sources.compensation);
+  }
+  if (sources.unmixing?.id) {
+    if (!unmixById.has(sources.unmixing.id.trim())) {
+      unmixById.set(sources.unmixing.id.trim(), sources.unmixing);
+    }
+  }
+  if (sources.workspace?.compensationMatrices) {
+    addCompSource(sources.workspace.compensationMatrices);
+  }
+  if (sources.workspace?.unmixingModels) {
+    addUnmixSource(sources.workspace.unmixingModels);
+  }
+
+  return {
+    compById,
+    unmixById,
+    evalCompList: [...compById.values()],
+    evalUnmixList: [...unmixById.values()],
+  };
+}
+
+function canonicalizeCompMatrix(entry: NormalizedCompEntry): Record<string, unknown> {
+  if ('spillover' in entry && Array.isArray(entry.spillover)) {
+    const cm = entry as CompensationMatrix;
+    return {
+      channels: cm.channels,
+      spillover: cm.spillover,
+      inverse: cm.inverse,
+      regularized: Boolean(cm.regularized),
+      ...(cm.fluorochromeToDetector ? { fluorochromeToDetector: cm.fluorochromeToDetector } : {}),
+    };
+  }
+  const gml = entry as GatingMlSpilloverEntry;
+  return {
+    ...(gml.spillover
+      ? {
+          channels: gml.spillover.channels,
+          spillover: gml.spillover.matrix,
+        }
+      : {}),
+    ...(gml.fluorochromeToDetector ? { fluorochromeToDetector: gml.fluorochromeToDetector } : {}),
+    ...(gml.spectralModel ? { spectralModel: canonicalizeUnmixingModel(gml.spectralModel) } : {}),
+  };
+}
+
+function canonicalizeUnmixingModel(model: SpectralUnmixingModel): Record<string, unknown> {
+  return {
+    method: model.method,
+    detectors: model.detectors,
+    endmembers: model.endmembers,
+    includeAutofluorescence: Boolean(model.includeAutofluorescence),
+    signatures: model.signatures,
+    ...(model.autofluorescenceSignature !== undefined
+      ? { autofluorescenceSignature: model.autofluorescenceSignature }
+      : {}),
+    ...(model.fluorophores !== undefined ? { fluorophores: model.fluorophores } : {}),
+  };
 }
 
 function computeRootMaskFingerprint(mask: Uint8Array): {
@@ -281,8 +370,8 @@ function computeRootMaskFingerprint(mask: Uint8Array): {
 
 /**
  * Timestamp-free, workspace-ID-free canonical SHA-256 fingerprint of the gating recipe
- * (gate geometry, hierarchy, axis transforms, compensation/unmixing matrix, and optional
- * QC / root-mask provenance).
+ * (gate geometry, hierarchy, axis transforms, compensation/unmixing matrices, referenced
+ * per-gate spectrum matrices, and optional QC / root-mask provenance).
  */
 export function computeRecipeFingerprint(input: RecipeFingerprintInput): string {
   const canonicalGates = [...input.gates]
@@ -292,28 +381,41 @@ export function computeRecipeFingerprint(input: RecipeFingerprintInput): string 
       const { color: _c, metadata: _m, ...mathGate } = g;
       return mathGate;
     })
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .sort((a, b) => utf16Compare(a.id, b.id));
 
   const canonical: Record<string, unknown> = {
     schema: 'flowcyto.recipe.v1',
     gates: canonicalGates,
     transforms: input.transforms ?? {},
-    compensation: input.compensation
-      ? {
-          channels: input.compensation.channels,
-          spillover: input.compensation.spillover,
-        }
-      : null,
-    unmixing: input.unmixing
-      ? {
-          method: input.unmixing.method,
-          detectors: input.unmixing.detectors,
-          endmembers: input.unmixing.endmembers,
-          includeAutofluorescence: input.unmixing.includeAutofluorescence,
-          signatures: input.unmixing.signatures,
-        }
-      : null,
+    compensation: input.compensation ? canonicalizeCompMatrix(input.compensation) : null,
+    unmixing: input.unmixing ? canonicalizeUnmixingModel(input.unmixing) : null,
   };
+
+  const referencedRefs = collectReferencedCompRefs(input.gates);
+  if (referencedRefs.length > 0) {
+    const { compById, unmixById } = normalizeCompensationPool({
+      compensationMatrices: input.compensationMatrices,
+      unmixingModels: input.unmixingModels,
+      compensation: input.compensation,
+      unmixing: input.unmixing,
+    });
+    const referencedMatrices: Record<string, unknown> = {};
+    for (const refId of referencedRefs) {
+      const compEntry = compById.get(refId);
+      if (compEntry) {
+        referencedMatrices[refId] = canonicalizeCompMatrix(compEntry);
+      } else {
+        const unmixEntry = unmixById.get(refId);
+        if (unmixEntry) {
+          referencedMatrices[refId] = canonicalizeUnmixingModel(unmixEntry);
+        } else {
+          referencedMatrices[refId] = { missing: true };
+        }
+      }
+    }
+    canonical.referencedCompensationMatrices = referencedMatrices;
+  }
+
   if (input.excludeQc) {
     canonical.excludeQc = true;
   }
@@ -332,65 +434,65 @@ export interface ResolvedWorkspaceSample {
   gates: GateNode[];
   usingSampleGates: boolean;
   transforms: Record<string, TransformSpec>;
+  /** True when multiple workspace samples shared the same bare basename without a deterministic disambiguator. */
+  ambiguous?: boolean;
 }
 
-const FLUOROPHORE_STOP_TOKENS = new Set([
-  'fitc',
-  'pe',
-  'apc',
-  'percp',
-  'cy5',
-  'cy7',
-  'cy55',
-  'pcpcy55',
-  'apch7',
-  'apccy7',
-  'pecy7',
-  'pecy5',
-  'pedazzle',
-  'v450',
-  'v500',
-  'bv421',
-  'bv510',
-  'bv605',
-  'bv650',
-  'bv711',
-  'bv785',
-  'buv395',
-  'buv496',
-  'buv737',
-  'af488',
-  'af647',
-  'af700',
-  'efluor',
-  'pacific',
-  'blue',
-  'violet',
-  'red',
-  'green',
-  'yellow',
-  'amcyan',
-  'qdot',
-  'spark',
-  'novafluor',
-  'starbright',
-  'bb515',
-  'bb700',
-]);
-
-function normalizeSampleBaseName(raw: string): string {
+function normalizePathForMatch(raw: string): string {
   let cleaned = raw.trim().replace(/^file:(?:\/\/|\/)?/i, '');
   try {
     cleaned = decodeURIComponent(cleaned);
   } catch {
     // keep raw string if percent-encoding is malformed
   }
-  const parts = cleaned.split(/[/\\]+/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : cleaned;
+  cleaned = cleaned.replace(/\\/g, '/').replace(/\/+/g, '/');
+  while (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
+  while (cleaned.length > 1 && cleaned.endsWith('/')) cleaned = cleaned.slice(0, -1);
+  return cleaned;
+}
+
+function hasDirectoryComponent(raw: string): boolean {
+  const norm = normalizePathForMatch(raw);
+  const slashIdx = norm.indexOf('/');
+  return slashIdx >= 0 && slashIdx < norm.length - 1;
+}
+
+function isExactOrSuffixPathMatch(samplePath: string, lookupPath: string): boolean {
+  const a = normalizePathForMatch(samplePath);
+  const b = normalizePathForMatch(lookupPath);
+  if (!a || !b) return false;
+  if (!a.includes('/') || !b.includes('/')) return false;
+  const aTrim = a.replace(/^\/+/, '');
+  const bTrim = b.replace(/^\/+/, '');
+  if (!aTrim || !bTrim) return false;
+  return (
+    a === b ||
+    aTrim === bTrim ||
+    aTrim.endsWith(`/${bTrim}`) ||
+    bTrim.endsWith(`/${aTrim}`)
+  );
+}
+
+function normalizeSampleBaseName(raw: string): string {
+  const norm = normalizePathForMatch(raw);
+  const parts = norm.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : norm;
+}
+
+function getFlowExtension(name: string): string {
+  const m = /\.(fcs|lmd)$/i.exec(name.trim());
+  return m ? m[0].toLowerCase() : '';
 }
 
 function stripFlowExtension(name: string): string {
   return name.replace(/\.(fcs|lmd)$/i, '');
+}
+
+function stemMatchesWithoutExtConflict(aBase: string, bBase: string): boolean {
+  const extA = getFlowExtension(aBase);
+  const extB = getFlowExtension(bBase);
+  if (extA && extB && extA !== extB) return false;
+  return stripFlowExtension(aBase).toLowerCase() === stripFlowExtension(bBase).toLowerCase();
 }
 
 function normalizeGateChannelName(name: string): string {
@@ -399,58 +501,6 @@ function normalizeGateChannelName(name: string): string {
     .replace(/^<(.+)>$/, '$1')
     .replace(/^(?:FJ)?Comp-/i, '')
     .trim();
-}
-
-function extractDatasetStainSlots(dataset: FcsDataset): Array<Set<string>> {
-  const slots: Array<Set<string>> = [];
-  for (const ch of dataset.channels) {
-    const stain = (ch.stain ?? '').trim();
-    if (!stain || ch.isScatterOrTime) continue;
-    const rawTokens = stain
-      .split(/[\s/_,;:()]+/)
-      .map((t) => t.trim().toLowerCase())
-      .filter((t) => t.length >= 2 && !FLUOROPHORE_STOP_TOKENS.has(t));
-    if (rawTokens.length === 0) continue;
-    const aliases = new Set<string>();
-    for (const tok of rawTokens) {
-      aliases.add(tok);
-      const cdMatch = /^cd(\d+[a-z]*)$/.exec(tok);
-      if (cdMatch && cdMatch[1].length >= 2) {
-        aliases.add(cdMatch[1]);
-      }
-      if (tok.includes('-')) {
-        for (const sub of tok.split('-')) {
-          if (sub.length >= 2 && !FLUOROPHORE_STOP_TOKENS.has(sub)) {
-            aliases.add(sub);
-          }
-        }
-      }
-    }
-    if (aliases.size > 0) slots.push(aliases);
-  }
-  return slots;
-}
-
-function extractGateNameTokens(gates: readonly GateNode[]): Set<string> {
-  const tokens = new Set<string>();
-  for (const g of gates) {
-    const parts = g.name.split(/[\s/_,;:()]+/);
-    for (const rawPart of parts) {
-      const cleaned = rawPart
-        .trim()
-        .toLowerCase()
-        .replace(/(?:\+|-|lo|hi|low|high|dim|bright|neg|pos)+$/i, '');
-      if (cleaned.length >= 2) {
-        tokens.add(cleaned);
-        if (cleaned.includes('-')) {
-          for (const sub of cleaned.split('-')) {
-            if (sub.length >= 2) tokens.add(sub);
-          }
-        }
-      }
-    }
-  }
-  return tokens;
 }
 
 function gateChannelCompatibilityFraction(
@@ -487,9 +537,15 @@ function gateChannelCompatibilityFraction(
 
 /**
  * Resolve the sample entry and sample-specific gates (`workspace.sampleGates[key] ?? workspace.gates`)
- * for a dataset, matching by exact sampleId, sampleName, filePath, basename, or stem, and
- * disambiguating multi-panel duplicate sample filenames using eventCount, channel compatibility,
- * and dataset stain-to-gate-name affinity.
+ * for a dataset using strict tiered deterministic matching:
+ *   1. Exact `sampleId`
+ *   2. Exact / path-segment-suffix normalized `filePath` (strictly prioritized over bare basenames)
+ *   3. Exact `sampleGates` key
+ *   4. Primary identifier (`sampleKey`, `dataset.sampleName`) exact basename / case-insensitive basename / conflict-free stem
+ *   5. `$FIL` fallback only when primary identifiers yield no candidate
+ * Explicit empty `sampleGates[id] = []` entries are preserved as 0 gates (never falling back to
+ * global `workspace.gates`). Unresolved ambiguous ties across different directories/samples fall back
+ * safely to `workspace.gates` with `ambiguous: true` instead of silently selecting an arbitrary sample.
  */
 export function resolveWorkspaceSampleGates(
   workspace: FlowCytoWorkspace,
@@ -505,64 +561,19 @@ export function resolveWorkspaceSampleGates(
       ? sampleTransformsMap[id]
       : workspace.transforms;
 
-  // 1. Direct exact sampleId, exact filePath, or sampleGates key match (before basename matching!)
-  if (trimmedKey) {
-    const exactIdRef = workspace.samples.find((s) => s.id === trimmedKey);
-    if (exactIdRef) {
-      const hasOverride =
-        hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, exactIdRef.id);
-      const override = hasOverride ? sampleGatesMap![exactIdRef.id] : undefined;
-      if (hasOverride && override!.length > 0) {
-        return {
-          sampleRef: exactIdRef,
-          matchedSampleKey: exactIdRef.id,
-          gates: override!,
-          usingSampleGates: true,
-          transforms: transformsFor(exactIdRef.id),
-        };
-      }
-      if (!hasSampleGates) {
-        return {
-          sampleRef: exactIdRef,
-          matchedSampleKey: exactIdRef.id,
-          gates: workspace.gates,
-          usingSampleGates: false,
-          transforms: transformsFor(exactIdRef.id),
-        };
-      }
-      // If workspace.sampleGates exists, fall through so a load_folder-registered entry
-      // keyed by filename does not shadow a migrated sample entry (e.g. id="2") carrying sampleGates.
-    }
-    const exactPathMatches = workspace.samples.filter(
-      (s) =>
-        s.filePath !== undefined &&
-        s.filePath === trimmedKey &&
-        (s.filePath.includes('/') || s.filePath.includes('\\')),
-    );
-    if (exactPathMatches.length === 1) {
-      const hit = exactPathMatches[0];
-      const hasOverride = hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, hit.id);
-      return {
-        sampleRef: hit,
-        matchedSampleKey: hit.id,
-        gates: hasOverride ? sampleGatesMap![hit.id] : hasSampleGates ? [] : workspace.gates,
-        usingSampleGates: hasOverride,
-        transforms: transformsFor(hit.id),
-      };
-    }
-    if (
-      hasSampleGates &&
-      Object.prototype.hasOwnProperty.call(sampleGatesMap, trimmedKey) &&
-      sampleGatesMap![trimmedKey].length > 0
-    ) {
-      return {
-        matchedSampleKey: trimmedKey,
-        gates: sampleGatesMap![trimmedKey],
-        usingSampleGates: true,
-        transforms: transformsFor(trimmedKey),
-      };
-    }
-  }
+  const hasExplicitSampleGates = (id: string): boolean =>
+    hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, id);
+
+  const buildResultForRef = (ref: WorkspaceSampleRef): ResolvedWorkspaceSample => {
+    const explicit = hasExplicitSampleGates(ref.id);
+    return {
+      sampleRef: ref,
+      matchedSampleKey: ref.id,
+      gates: explicit ? sampleGatesMap![ref.id] : workspace.gates,
+      usingSampleGates: explicit,
+      transforms: transformsFor(ref.id),
+    };
+  };
 
   const sampleBases = (s: WorkspaceSampleRef): string[] => {
     const out: string[] = [];
@@ -572,38 +583,166 @@ export function resolveWorkspaceSampleGates(
     return out.filter(Boolean);
   };
 
+  const disambiguatePool = (candidates: WorkspaceSampleRef[]): ResolvedWorkspaceSample => {
+    if (candidates.length === 0) {
+      return {
+        gates: workspace.gates,
+        usingSampleGates: false,
+        transforms: workspace.transforms,
+      };
+    }
+    if (candidates.length === 1) {
+      return buildResultForRef(candidates[0]);
+    }
+
+    let pool = candidates;
+
+    // 1. Prefer candidates carrying explicit sampleGates entries (e.g. migrated entry id="2"
+    //    vs load_folder shadow entry keyed by filename)
+    if (hasSampleGates) {
+      const withExplicit = pool.filter((s) => hasExplicitSampleGates(s.id));
+      if (withExplicit.length > 0 && withExplicit.length < pool.length) {
+        pool = withExplicit;
+      }
+    }
+    if (pool.length === 1) return buildResultForRef(pool[0]);
+
+    // 2. Disambiguate by exact eventCount metadata
+    const byEventCount = pool.filter(
+      (s) => typeof s.eventCount === 'number' && s.eventCount === dataset.eventCount,
+    );
+    if (byEventCount.length > 0 && byEventCount.length < pool.length) {
+      pool = byEventCount;
+    }
+    if (pool.length === 1) return buildResultForRef(pool[0]);
+
+    // 3. Disambiguate by deterministic gate-channel compatibility (only if strictly unique winner)
+    if (hasSampleGates) {
+      const scored = pool.map((cand) => ({
+        cand,
+        compat: gateChannelCompatibilityFraction(
+          hasExplicitSampleGates(cand.id) ? sampleGatesMap![cand.id] : workspace.gates,
+          dataset,
+        ),
+      }));
+      const maxCompat = Math.max(...scored.map((x) => x.compat));
+      const topCompat = scored.filter((x) => x.compat === maxCompat).map((x) => x.cand);
+      if (topCompat.length > 0 && topCompat.length < pool.length) {
+        pool = topCompat;
+      }
+    }
+    if (pool.length === 1) return buildResultForRef(pool[0]);
+
+    // 4. Disambiguate by FCS PANEL / TUBE NAME keyword matching workspace group name
+    const kwPanel = String(
+      dataset.keywords?.PANEL ?? dataset.keywords?.['TUBE NAME'] ?? '',
+    )
+      .trim()
+      .toLowerCase();
+    if (kwPanel) {
+      const groupById = new Map(workspace.groups.map((g) => [g.id, g.name.trim().toLowerCase()]));
+      const byGroup = pool.filter((cand) => {
+        const gName = groupById.get(cand.groupId) ?? '';
+        return gName.length > 0 && (kwPanel.includes(gName) || gName.includes(kwPanel));
+      });
+      if (byGroup.length === 1) return buildResultForRef(byGroup[0]);
+    }
+
+    // Refuse to silently pick an arbitrary candidate (e.g. plate1/A01.fcs for plate2/A01.fcs)
+    return {
+      gates: workspace.gates,
+      usingSampleGates: false,
+      transforms: workspace.transforms,
+      ambiguous: true,
+    };
+  };
+
+  // 1. Direct exact sampleId, exact/suffix filePath, or direct sampleGates key match
+  if (trimmedKey) {
+    const exactIdRef = workspace.samples.find((s) => s.id === trimmedKey);
+    if (exactIdRef) {
+      if (hasExplicitSampleGates(exactIdRef.id) || !hasSampleGates) {
+        return buildResultForRef(exactIdRef);
+      }
+      // Only check for a shadowed migrated sample carrying sampleGates under the SAME filename/path
+      // (never fall through to $FIL or unrelated samples!)
+      const exactBases = new Set(sampleBases(exactIdRef).map((b) => b.toLowerCase()));
+      const shadowedMatches = workspace.samples.filter(
+        (s) =>
+          s.id !== exactIdRef.id &&
+          hasExplicitSampleGates(s.id) &&
+          ((exactIdRef.filePath &&
+            s.filePath &&
+            isExactOrSuffixPathMatch(s.filePath, exactIdRef.filePath)) ||
+            sampleBases(s).some((b) => exactBases.has(b.toLowerCase()))),
+      );
+      if (shadowedMatches.length === 1) {
+        return buildResultForRef(shadowedMatches[0]);
+      }
+      if (shadowedMatches.length > 1) {
+        return disambiguatePool(shadowedMatches);
+      }
+      return buildResultForRef(exactIdRef);
+    }
+
+    // Strictly tier directory-qualified filePath matches before bare basename matches
+    if (hasDirectoryComponent(trimmedKey)) {
+      const exactPathMatches = workspace.samples.filter(
+        (s) => s.filePath !== undefined && isExactOrSuffixPathMatch(s.filePath, trimmedKey),
+      );
+      if (exactPathMatches.length > 0) {
+        return disambiguatePool(exactPathMatches);
+      }
+    }
+
+    if (hasExplicitSampleGates(trimmedKey)) {
+      return {
+        matchedSampleKey: trimmedKey,
+        gates: sampleGatesMap![trimmedKey],
+        usingSampleGates: true,
+        transforms: transformsFor(trimmedKey),
+      };
+    }
+  }
+
   // Match primary identifiers (sampleKey, dataset.sampleName) strictly BEFORE falling back to $FIL
   // so a renamed file ("Patient_B.fcs" with stale $FIL="Tube_001.fcs") matches Patient_B.fcs, not Tube_001.fcs.
   const findCandidatesForIdentifiers = (ids: Array<string | undefined>): WorkspaceSampleRef[] => {
+    const rawList: string[] = [];
+    const baseList: string[] = [];
     const rawL = new Set<string>();
     const baseL = new Set<string>();
     const baseLowerL = new Set<string>();
-    const stemLowerL = new Set<string>();
     for (const val of ids) {
       if (!val) continue;
       const t = val.trim();
       if (!t) continue;
+      rawList.push(t);
       rawL.add(t);
       const b = normalizeSampleBaseName(t);
       if (b) {
+        baseList.push(b);
         baseL.add(b);
         baseLowerL.add(b.toLowerCase());
-        stemLowerL.add(stripFlowExtension(b).toLowerCase());
       }
     }
     if (rawL.size === 0) return [];
 
-    // Tier A: exact full filePath (when identifier is a path) or exact id match carrying sampleGates
-    let hits = workspace.samples.filter((s) => {
-      const exactPath =
-        s.filePath !== undefined &&
-        rawL.has(s.filePath) &&
-        (s.filePath.includes('/') || s.filePath.includes('\\'));
-      const exactIdWithGates =
-        rawL.has(s.id) &&
-        (!hasSampleGates || Object.prototype.hasOwnProperty.call(sampleGatesMap, s.id));
-      return exactPath || exactIdWithGates;
-    });
+    // Tier A: exact or path-segment-suffix filePath (when identifier has a directory component)
+    const dirLookups = rawList.filter(hasDirectoryComponent);
+    if (dirLookups.length > 0) {
+      const pathHits = workspace.samples.filter(
+        (s) =>
+          s.filePath !== undefined &&
+          dirLookups.some((dl) => isExactOrSuffixPathMatch(s.filePath!, dl)),
+      );
+      if (pathHits.length > 0) return pathHits;
+    }
+
+    // Tier A2: exact id match carrying explicit sampleGates
+    let hits = workspace.samples.filter(
+      (s) => rawL.has(s.id) && (!hasSampleGates || hasExplicitSampleGates(s.id)),
+    );
     if (hits.length > 0) return hits;
 
     // Tier B: exact name or exact basename match
@@ -618,9 +757,11 @@ export function resolveWorkspaceSampleGates(
     );
     if (hits.length > 0) return hits;
 
-    // Tier D: case-insensitive stem match
+    // Tier D: case-insensitive stem match without conflicting flow extensions (.fcs vs .lmd)
     return workspace.samples.filter((s) =>
-      sampleBases(s).some((b) => stemLowerL.has(stripFlowExtension(b).toLowerCase())),
+      sampleBases(s).some((sb) =>
+        baseList.some((lb) => stemMatchesWithoutExtConflict(sb, lb)),
+      ),
     );
   };
 
@@ -631,30 +772,56 @@ export function resolveWorkspaceSampleGates(
 
   // Fallback: match keys of workspace.sampleGates directly when workspace.samples has no hit
   if (candidates.length === 0 && hasSampleGates) {
-    const rawLookups = new Set<string>();
-    const baseLookups = new Set<string>();
-    const baseLookupsLower = new Set<string>();
-    const stemLookupsLower = new Set<string>();
-    for (const val of [trimmedKey, dataset.sampleName, dataset.keywords?.$FIL]) {
-      if (!val) continue;
-      const t = val.trim();
-      if (!t) continue;
-      rawLookups.add(t);
-      const b = normalizeSampleBaseName(t);
-      if (b) {
-        baseLookups.add(b);
-        baseLookupsLower.add(b.toLowerCase());
-        stemLookupsLower.add(stripFlowExtension(b).toLowerCase());
+    const matchGateKeys = (ids: Array<string | undefined>): string | undefined => {
+      const rawList: string[] = [];
+      const baseList: string[] = [];
+      const rawL = new Set<string>();
+      const baseL = new Set<string>();
+      const baseLowerL = new Set<string>();
+      for (const val of ids) {
+        if (!val) continue;
+        const t = val.trim();
+        if (!t) continue;
+        rawList.push(t);
+        rawL.add(t);
+        const b = normalizeSampleBaseName(t);
+        if (b) {
+          baseList.push(b);
+          baseL.add(b);
+          baseLowerL.add(b.toLowerCase());
+        }
       }
-    }
-    const gateKeys = Object.keys(sampleGatesMap!).filter((k) => sampleGatesMap![k].length > 0);
-    const matchedKey =
-      gateKeys.find((k) => rawLookups.has(k) || baseLookups.has(normalizeSampleBaseName(k))) ??
-      gateKeys.find((k) => baseLookupsLower.has(normalizeSampleBaseName(k).toLowerCase())) ??
-      gateKeys.find((k) =>
-        stemLookupsLower.has(stripFlowExtension(normalizeSampleBaseName(k)).toLowerCase()),
+      if (rawL.size === 0) return undefined;
+      const gateKeys = Object.keys(sampleGatesMap!);
+      const dirLookups = rawList.filter(hasDirectoryComponent);
+      if (dirLookups.length > 0) {
+        const pathMatches = gateKeys.filter((k) =>
+          dirLookups.some((dl) => isExactOrSuffixPathMatch(k, dl)),
+        );
+        if (pathMatches.length === 1) return pathMatches[0];
+        if (pathMatches.length > 1) return undefined;
+      }
+      const exactKey = gateKeys.filter((k) => rawL.has(k));
+      if (exactKey.length === 1) return exactKey[0];
+      const exactBase = gateKeys.filter((k) => baseL.has(normalizeSampleBaseName(k)));
+      if (exactBase.length === 1) return exactBase[0];
+      if (exactBase.length > 1) return undefined;
+      const lowerBase = gateKeys.filter((k) =>
+        baseLowerL.has(normalizeSampleBaseName(k).toLowerCase()),
       );
-    if (matchedKey) {
+      if (lowerBase.length === 1) return lowerBase[0];
+      if (lowerBase.length > 1) return undefined;
+      const stemMatch = gateKeys.filter((k) =>
+        baseList.some((lb) => stemMatchesWithoutExtConflict(normalizeSampleBaseName(k), lb)),
+      );
+      if (stemMatch.length === 1) return stemMatch[0];
+      return undefined;
+    };
+
+    const matchedKey =
+      matchGateKeys([trimmedKey, dataset.sampleName]) ??
+      matchGateKeys([dataset.keywords?.$FIL]);
+    if (matchedKey !== undefined) {
       return {
         matchedSampleKey: matchedKey,
         gates: sampleGatesMap![matchedKey],
@@ -669,80 +836,7 @@ export function resolveWorkspaceSampleGates(
     };
   }
 
-  if (candidates.length === 0) {
-    return {
-      gates: workspace.gates,
-      usingSampleGates: false,
-      transforms: workspace.transforms,
-    };
-  }
-
-  // Disambiguate when multiple workspace sample entries share the same filename (e.g. multi-panel studies)
-  let pool = candidates;
-  if (pool.length > 1 && hasSampleGates) {
-    const withGates = pool.filter(
-      (s) =>
-        Object.prototype.hasOwnProperty.call(sampleGatesMap, s.id) &&
-        sampleGatesMap![s.id].length > 0,
-    );
-    if (withGates.length > 0) pool = withGates;
-  }
-
-  if (pool.length > 1) {
-    const byEventCount = pool.filter(
-      (s) => typeof s.eventCount === 'number' && s.eventCount === dataset.eventCount,
-    );
-    if (byEventCount.length > 0) pool = byEventCount;
-  }
-
-  let selected = pool[0];
-  if (pool.length > 1 && hasSampleGates) {
-    const stainSlots = extractDatasetStainSlots(dataset);
-    const groupById = new Map(workspace.groups.map((g) => [g.id, g.name.toLowerCase()]));
-    const kwPanel = String(
-      dataset.keywords?.PANEL ?? dataset.keywords?.['TUBE NAME'] ?? '',
-    ).toLowerCase();
-
-    let bestScore = -Infinity;
-    for (const cand of pool) {
-      const candGates = sampleGatesMap![cand.id] ?? workspace.gates;
-      const compat = gateChannelCompatibilityFraction(candGates, dataset);
-      const gateTokens = extractGateNameTokens(candGates);
-      let stainHits = 0;
-      for (const slot of stainSlots) {
-        for (const alias of slot) {
-          if (gateTokens.has(alias)) {
-            stainHits++;
-            break;
-          }
-        }
-      }
-      const groupName = groupById.get(cand.groupId) ?? '';
-      const groupBonus =
-        groupName && kwPanel && (kwPanel.includes(groupName) || groupName.includes(kwPanel)) ? 2 : 0;
-      const score = compat * 100 + stainHits * 10 + groupBonus;
-      if (score > bestScore) {
-        bestScore = score;
-        selected = cand;
-      }
-    }
-  }
-
-  const hasExactSampleGateEntry =
-    hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, selected.id);
-  const resolvedGates = hasExactSampleGateEntry
-    ? sampleGatesMap![selected.id]
-    : hasSampleGates
-      ? []
-      : workspace.gates;
-
-  return {
-    sampleRef: selected,
-    matchedSampleKey: selected.id,
-    gates: resolvedGates,
-    usingSampleGates: hasSampleGates,
-    transforms: transformsFor(selected.id),
-  };
+  return disambiguatePool(candidates);
 }
 
 export interface ReproducibilityCheckSummary {
@@ -783,12 +877,16 @@ export interface ReproducibilityVerificationResult {
 export interface VerifyGatingReproducibilityOptions {
   /** Dataset to evaluate gates against (already compensated/unmixed if applicable). */
   dataset: FcsDataset;
-  /** Optional raw (pre-compensation) dataset for datasetSha256 fingerprinting. */
+  /** Optional raw (pre-compensation) dataset for datasetSha256 fingerprinting and uncompensated gate refs. */
   rawDataset?: FcsDataset;
   gates: readonly GateNode[];
   transforms?: Record<string, TransformSpec>;
   compensation?: CompensationMatrix;
   unmixing?: SpectralUnmixingModel;
+  /** Optional custom compensation / spectrum matrices referenced by gate `compensationRef`. */
+  compensationMatrices?: EvaluateGateDagOptions['compensationMatrices'];
+  /** Optional custom spectral unmixing models referenced by gate `compensationRef`. */
+  unmixingModels?: EvaluateGateDagOptions['unmixingModels'];
   workspace?: FlowCytoWorkspace;
   /** Optional raw .fcs / .lmd file bytes to record cryptographic input file SHA-256 and replay parsing */
   fileBytes?: Uint8Array;
@@ -844,12 +942,136 @@ function compareEvaluations(
   return { maxDrift, maskMismatchGates, missingGates };
 }
 
+function normalizeSpillChannel(ch: string): string {
+  return ch.trim().replace(/^(?:FJ)?Comp-/i, '');
+}
+
+function spilloversMatch(
+  applied: SpilloverMatrixData,
+  supplied: CompensationMatrix,
+): { ok: boolean; reason?: string } {
+  if (applied.channels.length !== supplied.channels.length) {
+    return {
+      ok: false,
+      reason: `channel count differs (applied=${applied.channels.length} vs supplied=${supplied.channels.length})`,
+    };
+  }
+  const n = applied.channels.length;
+  for (let i = 0; i < n; i++) {
+    if (normalizeSpillChannel(applied.channels[i]) !== normalizeSpillChannel(supplied.channels[i])) {
+      return {
+        ok: false,
+        reason: `channel[${i}] differs (applied="${applied.channels[i]}" vs supplied="${supplied.channels[i]}")`,
+      };
+    }
+  }
+  for (let r = 0; r < n; r++) {
+    if (!applied.matrix[r] || !supplied.spillover[r] || applied.matrix[r].length !== n || supplied.spillover[r].length !== n) {
+      return { ok: false, reason: `matrix dimensions differ at row ${r}` };
+    }
+    for (let c = 0; c < n; c++) {
+      const a = applied.matrix[r][c];
+      const b = supplied.spillover[r][c];
+      const tol = 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
+      if (!Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) > tol) {
+        return {
+          ok: false,
+          reason: `spillover[${r},${c}] differs (applied=${a} vs supplied=${b})`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function verifyCompensationInverseIntegrity(
+  comp: CompensationMatrix,
+): { ok: boolean; fresh?: CompensationMatrix; reason?: string } {
+  try {
+    const fresh = buildCompensationMatrix(
+      {
+        channels: [...comp.channels],
+        matrix: comp.spillover.map((r) => [...r]),
+        sourceKeyword: 'computed',
+      },
+      comp.id,
+      comp.name,
+      comp.regularized ? { singularHandling: 'pseudoinverse' } : undefined,
+    );
+    if (!Array.isArray(comp.inverse) || comp.inverse.length !== fresh.inverse.length) {
+      return {
+        ok: false,
+        fresh,
+        reason: `compensation.inverse row count (${comp.inverse?.length ?? 0}) does not match spillover (${fresh.inverse.length})`,
+      };
+    }
+    const n = fresh.inverse.length;
+    for (let r = 0; r < n; r++) {
+      if (!Array.isArray(comp.inverse[r]) || comp.inverse[r].length !== n) {
+        return {
+          ok: false,
+          fresh,
+          reason: `compensation.inverse row ${r} length does not match ${n}`,
+        };
+      }
+      for (let c = 0; c < n; c++) {
+        const expected = fresh.inverse[r][c];
+        const actual = comp.inverse[r][c];
+        const tol = 1e-6 * Math.max(1, Math.abs(expected));
+        if (!Number.isFinite(actual) || Math.abs(actual - expected) > tol) {
+          return {
+            ok: false,
+            fresh,
+            reason: `compensation.inverse[${r},${c}] (${actual}) does not match inverse of compensation.spillover (${expected})`,
+          };
+        }
+      }
+    }
+    return { ok: true, fresh };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to validate compensation.spillover inverse: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function toWorkspaceCompMatrices(
+  evalCompList: readonly NormalizedCompEntry[],
+): CompensationMatrix[] {
+  const out: CompensationMatrix[] = [];
+  const seen = new Set<string>();
+  for (const entry of evalCompList) {
+    if (!entry?.id || seen.has(entry.id)) continue;
+    if ('spillover' in entry && Array.isArray(entry.spillover)) {
+      seen.add(entry.id);
+      out.push(entry as CompensationMatrix);
+    } else if ('spillover' in entry && entry.spillover && !Array.isArray(entry.spillover)) {
+      const gml = entry as GatingMlSpilloverEntry;
+      if (gml.spillover) {
+        try {
+          const built = buildCompensationMatrix(gml.spillover, gml.id, gml.name || gml.id);
+          if (gml.fluorochromeToDetector) {
+            built.fluorochromeToDetector = { ...gml.fluorochromeToDetector };
+          }
+          seen.add(gml.id);
+          out.push(built);
+        } catch {
+          // non-invertible rectangular spectrumMatrix handled via unmixingModels
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Deterministic gating reproducibility audit:
  * 1. Fingerprints raw input bytes (if provided), parsed Float32 dataset, and canonical gate/transform/comp recipe.
- * 2. Evaluates the gate DAG across `repeats` independent runs and checks 0-event & 0-bit mask drift.
- * 3. Roundtrips `.flowcyto.json` (serialize -> parse -> re-evaluate) and asserts 0-event drift.
- * 4. Roundtrips ISAC Gating-ML 2.0 XML (write -> parse -> re-evaluate) and asserts 0-event drift.
+ * 2. Verifies raw fileBytes replay (including pre-compensated/pre-unmixed provenance and inverse integrity).
+ * 3. Evaluates the gate DAG across `repeats` independent runs and checks 0-event & 0-bit mask drift.
+ * 4. Roundtrips `.flowcyto.json` (serialize -> parse -> re-evaluate) and asserts 0-event drift.
+ * 5. Roundtrips ISAC Gating-ML 2.0 XML (write -> parse -> re-evaluate) and asserts 0-event drift.
  */
 export function verifyGatingReproducibility(
   options: VerifyGatingReproducibilityOptions,
@@ -861,6 +1083,8 @@ export function verifyGatingReproducibility(
     transforms = {},
     compensation,
     unmixing,
+    compensationMatrices,
+    unmixingModels,
     workspace,
     fileBytes,
     excludeQc,
@@ -870,60 +1094,162 @@ export function verifyGatingReproducibility(
   const repeats = Math.max(2, Math.min(10, Math.floor(options.repeats ?? 2)));
   const sampleName = options.sampleName?.trim() || dataset.sampleName;
   const evalDataset = dataset;
+  const baseUncompDs = rawDataset ?? evalDataset;
+
+  const { compById, unmixById, evalCompList, evalUnmixList } = normalizeCompensationPool({
+    compensationMatrices,
+    unmixingModels,
+    workspace,
+    compensation,
+    unmixing,
+  });
+
+  const referencedCompRefs = collectReferencedCompRefs(gates);
+  const unresolvedCompRefs = referencedCompRefs.filter(
+    (refId) =>
+      !compById.has(refId) &&
+      !unmixById.has(refId) &&
+      baseUncompDs.spectralModel?.id !== refId,
+  );
+
+  // Validate caller-supplied compensation.inverse integrity against spillover
+  const compInverseCheck = compensation ? verifyCompensationInverseIntegrity(compensation) : { ok: true };
 
   const fileSha256 = fileBytes ? sha256Hex(fileBytes) : undefined;
-  const datasetSha256 = computeDatasetFingerprint(rawDataset ?? dataset);
+  const datasetSha256 = computeDatasetFingerprint(baseUncompDs);
   const evalDatasetSha256 = rawDataset ? computeDatasetFingerprint(evalDataset) : datasetSha256;
   const recipeSha256 = computeRecipeFingerprint({
     gates,
     transforms,
     compensation,
     unmixing,
+    compensationMatrices: evalCompList,
+    unmixingModels: evalUnmixList,
     excludeQc,
     qcConfig,
     rootMask,
   });
 
-  const baseline = evaluateGateDag(evalDataset, gates, { transforms, rootMask });
+  const baseline = evaluateGateDag(evalDataset, gates, {
+    transforms,
+    rootMask,
+    compensationMatrices: evalCompList,
+    unmixingModels: evalUnmixList,
+    uncompensatedDataset: baseUncompDs,
+  });
   const gateIds = gates.map((g) => g.id);
 
-  // 0. Raw fileBytes replay (when raw bytes are provided, re-parse via parseFcs/parseLmd
-  //    and re-apply compensation/unmixing instead of blindly trusting the caller's pre-parsed dataset)
+  // 0. Raw fileBytes replay (when raw bytes are provided, re-parse via parseFcs/parseLmd,
+  //    verify pre-compensated/pre-unmixed provenance, and re-apply compensation/unmixing)
   let rawBytesReplay: ReproducibilityCheckSummary | undefined;
   let replayEvalDataset: FcsDataset = evalDataset;
+  let replayUncompDataset: FcsDataset = baseUncompDs;
   if (fileBytes) {
     try {
+      const prepareFromRaw = (
+        candidateRaw: FcsDataset,
+      ): {
+        replayedEval: FcsDataset;
+        provenanceErrors: string[];
+      } => {
+        const provenanceErrors: string[] = [];
+        const rawAlreadyComp = /^(true|1)$/i.test(
+          String(
+            getKeywordCI(candidateRaw.keywords, ['FLOWCYTO_COMPENSATED', '$FLOWCYTO_COMPENSATED']) ??
+              '',
+          ).trim(),
+        );
+        const rawAlreadyUnmixed = /^(true|1)$/i.test(
+          String(
+            getKeywordCI(candidateRaw.keywords, ['FLOWCYTO_UNMIXED', '$FLOWCYTO_UNMIXED']) ?? '',
+          ).trim(),
+        );
+        const rawBatchNorm = Boolean(
+          getKeywordCI(candidateRaw.keywords, ['FLOWCYTO_BATCH_NORMALIZED'])?.trim(),
+        );
+
+        if (compensation && !compInverseCheck.ok) {
+          provenanceErrors.push(
+            `Tampered or inconsistent compensation.inverse: ${compInverseCheck.reason}`,
+          );
+        }
+
+        if (rawAlreadyComp && compensation) {
+          const appliedRaw = getKeywordCI(candidateRaw.keywords, ['FLOWCYTO_APPLIED_SPILLOVER']);
+          if (!appliedRaw || !appliedRaw.trim()) {
+            provenanceErrors.push(
+              'Pre-compensated FCS lacks FLOWCYTO_APPLIED_SPILLOVER provenance to verify supplied compensation matrix',
+            );
+          } else {
+            const parsedApplied = parseSpilloverKeyword(
+              appliedRaw,
+              '$SPILLOVER',
+              candidateRaw.channels,
+            );
+            if (!parsedApplied) {
+              provenanceErrors.push(
+                'Pre-compensated FCS has unparseable FLOWCYTO_APPLIED_SPILLOVER keyword',
+              );
+            } else {
+              const cmp = spilloversMatch(parsedApplied, compensation);
+              if (!cmp.ok) {
+                provenanceErrors.push(
+                  `Pre-compensated FCS FLOWCYTO_APPLIED_SPILLOVER disagrees with supplied compensation matrix (${cmp.reason})`,
+                );
+              }
+            }
+          }
+        }
+
+        if (rawAlreadyUnmixed && unmixing) {
+          const appliedUnmixSha = getKeywordCI(candidateRaw.keywords, [
+            'FLOWCYTO_APPLIED_UNMIXING_SHA256',
+          ]);
+          const expectedUnmixSha = computeUnmixingModelFingerprint(unmixing);
+          if (!appliedUnmixSha || !appliedUnmixSha.trim()) {
+            provenanceErrors.push(
+              'Pre-unmixed FCS lacks FLOWCYTO_APPLIED_UNMIXING_SHA256 provenance to verify supplied spectral unmixing model',
+            );
+          } else if (appliedUnmixSha.trim().toLowerCase() !== expectedUnmixSha) {
+            provenanceErrors.push(
+              `Pre-unmixed FCS FLOWCYTO_APPLIED_UNMIXING_SHA256 (${appliedUnmixSha.trim().slice(0, 12)}) disagrees with supplied spectral unmixing model (${expectedUnmixSha.slice(0, 12)})`,
+            );
+          }
+          const appliedMethod = getKeywordCI(candidateRaw.keywords, ['FLOWCYTO_UNMIX_METHOD']);
+          if (appliedMethod && appliedMethod.trim().toLowerCase() !== unmixing.method.toLowerCase()) {
+            provenanceErrors.push(
+              `Pre-unmixed FCS FLOWCYTO_UNMIX_METHOD ("${appliedMethod}") disagrees with supplied model method ("${unmixing.method}")`,
+            );
+          }
+        }
+
+        let replayedEval: FcsDataset = candidateRaw;
+        if (!rawBatchNorm) {
+          if (unmixing && !rawAlreadyUnmixed) {
+            replayedEval = unmixSpectral(candidateRaw, unmixing).dataset;
+          } else if (compensation && !rawAlreadyComp) {
+            replayedEval = applyCompensation(candidateRaw, compInverseCheck.fresh ?? compensation);
+          }
+        }
+        return { replayedEval, provenanceErrors };
+      };
+
       const parsedFcs = parseFcs(fileBytes);
       let replayedRaw = parsedFcs;
+      let prep = prepareFromRaw(replayedRaw);
       if (parsedFcs.extraDatasets && parsedFcs.extraDatasets.length > 0) {
-        const parsedSha = computeDatasetFingerprint(parsedFcs);
-        if (parsedSha !== datasetSha256) {
-          replayedRaw = parseLmd(fileBytes).primary;
+        const matchesPrimary = rawDataset
+          ? computeDatasetFingerprint(parsedFcs) === datasetSha256
+          : computeDatasetFingerprint(prep.replayedEval) === evalDatasetSha256;
+        if (!matchesPrimary) {
+          const lmdPrimary = parseLmd(fileBytes).primary;
+          replayedRaw = lmdPrimary;
+          prep = prepareFromRaw(replayedRaw);
         }
       }
 
+      const { replayedEval, provenanceErrors } = prep;
       const replayedRawSha256 = computeDatasetFingerprint(replayedRaw);
-      const rawAlreadyComp = /^(true|1)$/i.test(
-        String(
-          replayedRaw.keywords.FLOWCYTO_COMPENSATED ??
-            replayedRaw.keywords.$FLOWCYTO_COMPENSATED ??
-            '',
-        ).trim(),
-      );
-      const rawAlreadyUnmixed = /^(true|1)$/i.test(
-        String(replayedRaw.keywords.FLOWCYTO_UNMIXED ?? '').trim(),
-      );
-      const rawBatchNorm = Boolean(replayedRaw.keywords.FLOWCYTO_BATCH_NORMALIZED);
-
-      let replayedEval: FcsDataset = replayedRaw;
-      if (!rawBatchNorm) {
-        if (unmixing && !rawAlreadyUnmixed) {
-          replayedEval = unmixSpectral(replayedRaw, unmixing).dataset;
-        } else if (compensation && !rawAlreadyComp) {
-          replayedEval = applyCompensation(replayedRaw, compensation);
-        }
-      }
-
       const replayedEvalSha256 = computeDatasetFingerprint(replayedEval);
       const channelsMatch =
         replayedEval.channels.length === evalDataset.channels.length &&
@@ -931,7 +1257,13 @@ export function verifyGatingReproducibility(
       const rawShaMatches = rawDataset ? replayedRawSha256 === datasetSha256 : true;
       const evalShaMatches = replayedEvalSha256 === evalDatasetSha256;
 
-      if (!rawShaMatches || !evalShaMatches || replayedEval.eventCount !== evalDataset.eventCount || !channelsMatch) {
+      if (
+        provenanceErrors.length > 0 ||
+        !rawShaMatches ||
+        !evalShaMatches ||
+        replayedEval.eventCount !== evalDataset.eventCount ||
+        !channelsMatch
+      ) {
         let measuredDrift = Math.abs(replayedEval.eventCount - evalDataset.eventCount);
         try {
           if (channelsMatch) {
@@ -940,6 +1272,9 @@ export function verifyGatingReproducibility(
             const replayEv = evaluateGateDag(replayedEval, gates, {
               transforms,
               rootMask: replayMask,
+              compensationMatrices: evalCompList,
+              unmixingModels: evalUnmixList,
+              uncompensatedDataset: replayedRaw,
             });
             const cmp = compareEvaluations(
               baseline.counts,
@@ -953,7 +1288,7 @@ export function verifyGatingReproducibility(
         } catch {
           // keep eventCount delta when channel layout differs
         }
-        const reasons: string[] = [];
+        const reasons: string[] = [...provenanceErrors];
         if (replayedEval.eventCount !== evalDataset.eventCount) {
           reasons.push(
             `eventCount mismatch (replayed=${replayedEval.eventCount} vs dataset=${evalDataset.eventCount})`,
@@ -982,7 +1317,14 @@ export function verifyGatingReproducibility(
         };
       } else {
         replayEvalDataset = replayedEval;
-        const replayEv = evaluateGateDag(replayedEval, gates, { transforms, rootMask });
+        replayUncompDataset = replayedRaw;
+        const replayEv = evaluateGateDag(replayedEval, gates, {
+          transforms,
+          rootMask,
+          compensationMatrices: evalCompList,
+          unmixingModels: evalUnmixList,
+          uncompensatedDataset: replayedRaw,
+        });
         const cmp = compareEvaluations(
           baseline.counts,
           baseline.masks,
@@ -1022,11 +1364,31 @@ export function verifyGatingReproducibility(
       maxEventDrift: rawBytesReplay.maxEventDrift,
       detail: `Repeat verification failed raw fileBytes replay: ${rawBytesReplay.detail}`,
     };
+  } else if (compensation && !compInverseCheck.ok) {
+    deterministicRepeat = {
+      passed: false,
+      checkedGates: gateIds.length,
+      maxEventDrift: -1,
+      detail: `Compensation inverse verification failed: ${compInverseCheck.reason}`,
+    };
+  } else if (unresolvedCompRefs.length > 0) {
+    deterministicRepeat = {
+      passed: false,
+      checkedGates: gateIds.length,
+      maxEventDrift: -1,
+      detail: `Unresolved gate compensationRef(s) missing from compensationMatrices/unmixingModels: ${unresolvedCompRefs.join(', ')}`,
+    };
   } else {
     let repeatMaxDrift = 0;
     let repeatMaskMismatch = 0;
     for (let r = 1; r < repeats; r++) {
-      const again = evaluateGateDag(replayEvalDataset, gates, { transforms, rootMask });
+      const again = evaluateGateDag(replayEvalDataset, gates, {
+        transforms,
+        rootMask,
+        compensationMatrices: evalCompList,
+        unmixingModels: evalUnmixList,
+        uncompensatedDataset: replayUncompDataset,
+      });
       const cmp = compareEvaluations(
         baseline.counts,
         baseline.masks,
@@ -1051,26 +1413,30 @@ export function verifyGatingReproducibility(
   // 2. .flowcyto.json roundtrip check
   let workspaceJsonRoundtrip: ReproducibilityCheckSummary;
   try {
+    const wsCompList = toWorkspaceCompMatrices(evalCompList);
     const baseWs = workspace
       ? {
           ...workspace,
           gates: [...gates],
           transforms: { ...transforms },
-          compensationMatrices: compensation ? [compensation] : workspace.compensationMatrices,
-          unmixingModels: unmixing ? [unmixing] : workspace.unmixingModels,
+          compensationMatrices: wsCompList.length > 0 ? wsCompList : workspace.compensationMatrices,
+          unmixingModels: evalUnmixList.length > 0 ? evalUnmixList : workspace.unmixingModels,
         }
       : {
           ...createEmptyWorkspace('Reproducibility Audit'),
           gates: [...gates],
           transforms: { ...transforms },
-          compensationMatrices: compensation ? [compensation] : [],
-          unmixingModels: unmixing ? [unmixing] : [],
+          compensationMatrices: wsCompList,
+          unmixingModels: evalUnmixList,
         };
     const serialized = serializeWorkspaceJson(baseWs);
     const reparsed = parseWorkspaceJson(serialized);
     const wsEval = evaluateGateDag(replayEvalDataset, reparsed.gates, {
       transforms: reparsed.transforms,
       rootMask,
+      compensationMatrices: reparsed.compensationMatrices,
+      unmixingModels: reparsed.unmixingModels,
+      uncompensatedDataset: replayUncompDataset,
     });
     const cmp = compareEvaluations(
       baseline.counts,
@@ -1100,11 +1466,21 @@ export function verifyGatingReproducibility(
   // 3. ISAC Gating-ML 2.0 roundtrip check
   let gatingMlRoundtrip: ReproducibilityCheckSummary;
   try {
-    const xml = writeGatingMl(gates, transforms);
+    const xml = writeGatingMl(gates, transforms, {
+      spilloverMatrices: evalCompList,
+      unmixingModels: evalUnmixList,
+    });
     const parsedMl = parseGatingMl(xml);
+    const mlUnmixModels = [
+      ...(parsedMl.unmixingModels ?? []),
+      ...evalUnmixList,
+    ];
     const mlEval = evaluateGateDag(replayEvalDataset, parsedMl.gates, {
       transforms: parsedMl.transforms,
       rootMask,
+      compensationMatrices: parsedMl.spilloverMatrices,
+      unmixingModels: mlUnmixModels,
+      uncompensatedDataset: replayUncompDataset,
     });
     const cmp = compareEvaluations(
       baseline.counts,

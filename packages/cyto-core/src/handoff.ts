@@ -4,6 +4,7 @@ import { parseXml, type XmlNode } from './codecs/xml.js';
 
 export type OsiSvgPlotOptions = Parameters<typeof exportPlotSvg>[1];
 import type { SampleMetadataRow } from './cohort-stats.js';
+import type { EvaluateGateDagOptions } from './gating.js';
 import { computePopulationStats } from './stats.js';
 import type {
   CompensationMatrix,
@@ -474,7 +475,8 @@ export function validateOsiHandoffV2Envelope(
     env.fileName === '.' ||
     env.fileName === '..' ||
     env.fileName.toLowerCase() === 'envelope.json' ||
-    env.fileName.toLowerCase() === 'handoff.json'
+    env.fileName.toLowerCase() === 'handoff.json' ||
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(env.fileName.split('.')[0]?.trim() ?? '')
   ) {
     throw new OsiHandoffError(
       'HANDOFF_UNSAFE_PATH',
@@ -509,20 +511,48 @@ export function validateOsiHandoffV2Envelope(
   const isSvgContract = env.payloadContract.startsWith('osi.panel.svg');
   const isPngContract = env.payloadContract === 'osi.panel.png/1';
   const baseMime = env.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  const lowerFileName = env.fileName.toLowerCase();
   if (
     isSvgContract !== (baseMime === 'image/svg+xml') ||
-    (!isSvgContract && env.fileName.toLowerCase().endsWith('.svg'))
+    (isSvgContract && !lowerFileName.endsWith('.svg')) ||
+    (!isSvgContract && lowerFileName.endsWith('.svg'))
   ) {
     throw new OsiHandoffError(
       'HANDOFF_INVALID_ENVELOPE',
       'SVG payloadContract, image/svg+xml mimeType, and .svg fileName must match consistently',
     );
   }
-  if (isPngContract && baseMime !== 'image/png') {
+  if (isPngContract && (baseMime !== 'image/png' || !lowerFileName.endsWith('.png'))) {
     throw new OsiHandoffError(
       'HANDOFF_INVALID_ENVELOPE',
-      'PNG payloadContract "osi.panel.png/1" requires mimeType "image/png"',
+      'PNG payloadContract "osi.panel.png/1" requires mimeType "image/png" and .png fileName',
     );
+  }
+  if (env.payloadContract === OSI_TABLE_V1_CONTRACT) {
+    const allowedTableMimes = new Set(['application/json', 'text/csv', 'text/tab-separated-values']);
+    const allowedTableExt =
+      lowerFileName.endsWith('.json') ||
+      lowerFileName.endsWith('.csv') ||
+      lowerFileName.endsWith('.tsv');
+    if (!allowedTableMimes.has(baseMime) || !allowedTableExt) {
+      throw new OsiHandoffError(
+        'HANDOFF_INVALID_ENVELOPE',
+        `Contract "osi.table/1" requires JSON/CSV/TSV mimeType and extension, got "${env.mimeType}" / "${env.fileName}"`,
+      );
+    }
+  } else if (!isSvgContract && !isPngContract) {
+    if (
+      baseMime === 'text/html' ||
+      baseMime === 'application/xhtml+xml' ||
+      baseMime === 'text/javascript' ||
+      baseMime === 'application/javascript' ||
+      /\.(?:html?|xhtml|m?js|cjs)$/i.test(lowerFileName)
+    ) {
+      throw new OsiHandoffError(
+        'HANDOFF_INVALID_ENVELOPE',
+        `Forbidden HTML/script payload type "${env.mimeType}" / "${env.fileName}" under contract "${env.payloadContract}"`,
+      );
+    }
   }
   if (isSvgContract) {
     assertLowerSha256(env.cleanSha256, 'cleanSha256');
@@ -674,12 +704,36 @@ export function validateOsiHandoffV2Envelope(
         `Envelope rawSha256 (${env.rawSha256}) does not match payload SHA-256 (${actualSha})`,
       );
     }
+    if (isPngContract) {
+      if (
+        payloadBytes.byteLength < 8 ||
+        payloadBytes[0] !== 0x89 ||
+        payloadBytes[1] !== 0x50 ||
+        payloadBytes[2] !== 0x4e ||
+        payloadBytes[3] !== 0x47 ||
+        payloadBytes[4] !== 0x0d ||
+        payloadBytes[5] !== 0x0a ||
+        payloadBytes[6] !== 0x1a ||
+        payloadBytes[7] !== 0x0a
+      ) {
+        throw new OsiHandoffError(
+          'HANDOFF_INVALID_ENVELOPE',
+          'PNG handoff payload must begin with valid 8-byte PNG signature',
+        );
+      }
+    }
     if (
       env.payloadContract === OSI_PANEL_SVG_V1_CONTRACT ||
       env.payloadContract === OSI_PANEL_SVG_RASTER_V1_CONTRACT
     ) {
       const svgText = new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes);
       const checked = inspectAndValidateOsiSvg(svgText);
+      if (env.payloadContract === OSI_PANEL_SVG_V1_CONTRACT && checked.hasEmbeddedRaster) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          'SVG payload embeds raster <image> data and is disallowed under vector-only contract "osi.panel.svg/1"; use "osi.panel.svg-raster/1"',
+        );
+      }
       if (env.cleanSha256 !== checked.cleanSha256) {
         throw new OsiHandoffError(
           'HANDOFF_INVALID_DIGEST',
@@ -848,6 +902,7 @@ export interface BuiltOsiPopulationSummary {
   table: OsiTableV1Document;
   csv: string;
   computedInputSha256s: string[];
+  verifiedByteSha256s: string[];
 }
 
 function finiteRoundedOrNull(val: number | null | undefined, digits?: number): number | null {
@@ -1126,6 +1181,7 @@ export function buildOsiPopulationSummaryTable(
     stats: readonly PopulationStats[];
   }> = [];
   const computedInputSha256s: string[] = [];
+  const verifiedByteSha256s: string[] = [];
 
   for (let idx = 0; idx < options.samples.length; idx++) {
     const entry = options.samples[idx];
@@ -1154,9 +1210,13 @@ export function buildOsiPopulationSummaryTable(
     }
 
     if (entry.rawSha256) {
-      computedInputSha256s.push(normalizeInputSha256(entry.rawSha256, `samples[${idx}].rawSha256`));
+      const norm = normalizeInputSha256(entry.rawSha256, `samples[${idx}].rawSha256`);
+      computedInputSha256s.push(norm);
+      verifiedByteSha256s.push(norm);
     } else if (entry.rawFileBytes) {
-      computedInputSha256s.push(sha256Hex(entry.rawFileBytes));
+      const digest = sha256Hex(entry.rawFileBytes);
+      computedInputSha256s.push(digest);
+      verifiedByteSha256s.push(digest);
     } else if (entry.rawDataset ?? entry.dataset) {
       computedInputSha256s.push(computeDatasetFingerprint((entry.rawDataset ?? entry.dataset)!));
     }
@@ -1478,7 +1538,7 @@ export function buildOsiPopulationSummaryTable(
   };
 
   const csv = renderOsiPopulationTableCsv(rows, orderedChannels);
-  return { table, csv, computedInputSha256s };
+  return { table, csv, computedInputSha256s, verifiedByteSha256s };
 }
 
 export interface BuildOsiHandoffV2EnvelopeOptions {
@@ -1719,7 +1779,11 @@ export interface ExportOsiPopulationHandoffOptions extends BuildOsiPopulationSum
   sourceSha256?: string;
   rawInputSha256s?: readonly string[] | Record<string, string>;
   reproScriptSha256?: string;
+  compensationMatrices?: EvaluateGateDagOptions['compensationMatrices'];
   unmixing?: SpectralUnmixingModel;
+  unmixingModels?: EvaluateGateDagOptions['unmixingModels'];
+  qcConfig?: Record<string, unknown>;
+  rootMask?: Uint8Array;
   runId?: string;
   designRef?: string;
   styleContract?: OsiStyleContract;
@@ -1736,14 +1800,21 @@ export function exportOsiPopulationHandoffV2(
   table: OsiTableV1Document;
   csv: string;
 } {
-  const { table, csv, computedInputSha256s } = buildOsiPopulationSummaryTable(options);
+  const { table, csv, computedInputSha256s, verifiedByteSha256s } =
+    buildOsiPopulationSummaryTable(options);
   const payloadFormat = options.payloadFormat ?? 'json';
   const payloadString = payloadFormat === 'csv' ? csv : rfc8785CanonicalJson(table);
   const mimeType = payloadFormat === 'csv' ? 'text/csv' : 'application/json';
   const defaultFileName =
     payloadFormat === 'csv' ? 'gated-populations.csv' : 'gated-populations.osi-table.json';
 
-  const rawInputs = normalizeRawInputSha256List(options.rawInputSha256s, computedInputSha256s);
+  // Verified on-disk byte SHA-256s cannot be overwritten or discarded by untrusted caller rawInputSha256s
+  const rawInputs =
+    verifiedByteSha256s.length > 0
+      ? normalizeRawInputSha256List(undefined, verifiedByteSha256s)
+      : normalizeRawInputSha256List(options.rawInputSha256s, computedInputSha256s);
+  const effectiveRootMask =
+    options.rootMask ?? (options.samples.length === 1 ? options.samples[0].rootMask ?? undefined : undefined);
   const recipeSha256 =
     options.reproScriptSha256 ??
     (options.gates && options.gates.length > 0
@@ -1751,7 +1822,12 @@ export function exportOsiPopulationHandoffV2(
           gates: options.gates,
           transforms: options.transforms,
           compensation: options.compensation,
+          compensationMatrices: options.compensationMatrices,
           unmixing: options.unmixing,
+          unmixingModels: options.unmixingModels,
+          excludeQc: Boolean(options.qcFilterApplied),
+          qcConfig: options.qcConfig,
+          rootMask: effectiveRootMask,
         })
       : undefined);
 
@@ -2387,6 +2463,30 @@ function sanitizeJpegDataBytes(bytes: Uint8Array): Uint8Array | null {
       (marker >= 0xc9 && marker <= 0xcb) ||
       (marker >= 0xcd && marker <= 0xcf)
     ) {
+      // Enforce SOF dimension & decoded pixel-buffer cap (blocking 65535x65535 JPEG decompression bombs)
+      if (segLen < 8 || pos + 8 > bytes.byteLength) return null;
+      const precision = bytes[pos + 2];
+      const height = (bytes[pos + 3] << 8) | bytes[pos + 4];
+      const width = (bytes[pos + 5] << 8) | bytes[pos + 6];
+      const components = bytes[pos + 7];
+      if (
+        precision < 8 ||
+        precision > 16 ||
+        width === 0 ||
+        height === 0 ||
+        width > 16384 ||
+        height > 16384 ||
+        components < 1 ||
+        components > 4 ||
+        segLen < 8 + components * 3
+      ) {
+        return null;
+      }
+      const bytesPerSample = precision > 8 ? 2 : 1;
+      const decodedBytes = width * height * components * bytesPerSample;
+      if (!Number.isSafeInteger(decodedBytes) || decodedBytes > MAX_PNG_DECODED_BYTES) {
+        return null;
+      }
       sawSof = true;
     }
     if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef)) {
@@ -2597,6 +2697,52 @@ function resolveElementNamespaces(
   return { nsMap, elemNs };
 }
 
+const FORBIDDEN_INERT_ACTIVE_TAGS = new Set([
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'foreignobject',
+  'applet',
+  'handler',
+]);
+
+function validateInertMetaSubtree(
+  node: XmlNode,
+  parentNs: ReadonlyMap<string, string>,
+  depth: number,
+): void {
+  if (depth > 128) {
+    throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG exceeds maximum nesting depth (128)');
+  }
+  const { nsMap } = resolveElementNamespaces(node, parentNs);
+  if (FORBIDDEN_INERT_ACTIVE_TAGS.has(node.localName.toLowerCase())) {
+    throw new OsiHandoffError(
+      'HANDOFF_SVG_FIREWALL',
+      `SVG metadata/inert subtree contains forbidden active element <${node.tag}>`,
+    );
+  }
+  for (const [rawAttrName, attrVal] of Object.entries(node.attrs)) {
+    const attrLocal = getXmlAttrLocalName(rawAttrName).toLowerCase();
+    if (rawAttrName.toLowerCase().startsWith('on') || attrLocal.startsWith('on')) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `SVG metadata/inert subtree contains forbidden inline event handler "${rawAttrName}"`,
+      );
+    }
+    const compactVal = decodeCssEscapes(attrVal).replace(/[\s\u0000-\u001f]+/g, '');
+    if (/^(?:javascript|vbscript):/i.test(compactVal)) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `SVG metadata/inert subtree contains forbidden script URI in "${rawAttrName}"`,
+      );
+    }
+  }
+  for (const child of node.children) {
+    validateInertMetaSubtree(child, nsMap, depth + 1);
+  }
+}
+
 function validateForeignSubtreeNamespaces(
   node: XmlNode,
   parentNs: ReadonlyMap<string, string>,
@@ -2714,7 +2860,7 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     const isMetaNode = origTag === 'metadata' || origTag === 'title' || origTag === 'desc';
     if (insideMeta || isMetaNode) {
       for (const child of node.children) {
-        validateForeignSubtreeNamespaces(child, resolved.nsMap, depth + 1);
+        validateInertMetaSubtree(child, resolved.nsMap, depth + 1);
       }
       return;
     }
@@ -2733,7 +2879,7 @@ export function inspectAndValidateOsiSvg(svgText: string): {
       return;
     }
 
-    let rawImageOrUseHref: string | undefined;
+    const allImageOrUseHrefs: string[] = [];
     for (const [rawAttrName, attrVal] of Object.entries(node.attrs)) {
       const attrNs = getAttrNamespace(rawAttrName, resolved.nsMap);
       const attrLocal = getXmlAttrLocalName(rawAttrName);
@@ -2759,10 +2905,17 @@ export function inspectAndValidateOsiSvg(svgText: string): {
       const isXlinkHref = attrNs === XLINK_NS && attrLocal === 'href';
       if (isUnprefixedHref || isXlinkHref) {
         if (origTag === 'image' || origTag === 'use') {
-          if (isUnprefixedHref || rawImageOrUseHref === undefined) {
-            rawImageOrUseHref = attrVal;
+          // Record every href and xlink:href attribute so secondary xlink:href cannot bypass validation
+          allImageOrUseHrefs.push(attrVal);
+        } else if (origTag === 'a') {
+          const compactAnchorHref = decodeCssEscapes(attrVal).replace(/[\s\u0000-\u001f]+/g, '');
+          if (/^(?:javascript|vbscript|data):/i.test(compactAnchorHref)) {
+            throw new OsiHandoffError(
+              'HANDOFF_SVG_FIREWALL',
+              `SVG <a> attribute "${rawAttrName}" contains forbidden active URI scheme`,
+            );
           }
-        } else if (origTag !== 'a') {
+        } else {
           throw new OsiHandoffError(
             'HANDOFF_SVG_FIREWALL',
             `SVG attribute "${rawAttrName}" is not permitted on <${node.tag}>`,
@@ -2786,15 +2939,45 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     }
 
     if (origTag === 'image') {
-      sanitizedImageUris.set(node, validateAndSanitizeImageDataUri((rawImageOrUseHref ?? '').trim()));
+      if (allImageOrUseHrefs.length === 0) {
+        validateAndSanitizeImageDataUri('');
+      }
+      let canonicalSanitized: string | undefined;
+      for (const candidateHref of allImageOrUseHrefs) {
+        const sanitizedUri = validateAndSanitizeImageDataUri(candidateHref.trim());
+        if (canonicalSanitized !== undefined && canonicalSanitized !== sanitizedUri) {
+          throw new OsiHandoffError(
+            'HANDOFF_SVG_FIREWALL',
+            'SVG <image> contains conflicting href and xlink:href attributes',
+          );
+        }
+        canonicalSanitized = sanitizedUri;
+      }
+      sanitizedImageUris.set(node, canonicalSanitized!);
       hasEmbeddedRaster = true;
     } else if (origTag === 'use') {
-      const trimmedUri = (rawImageOrUseHref ?? '').trim();
-      if (!INTERNAL_FRAGMENT_ID_RE.test(trimmedUri)) {
+      if (allImageOrUseHrefs.length === 0) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
-          `SVG <use> href "${trimmedUri}" must reference a valid local "#id"`,
+          'SVG <use> element is missing a valid local "#id" href',
         );
+      }
+      let canonicalTarget: string | undefined;
+      for (const candidateHref of allImageOrUseHrefs) {
+        const trimmedUri = candidateHref.trim();
+        if (!INTERNAL_FRAGMENT_ID_RE.test(trimmedUri)) {
+          throw new OsiHandoffError(
+            'HANDOFF_SVG_FIREWALL',
+            `SVG <use> href "${trimmedUri}" must reference a valid local "#id"`,
+          );
+        }
+        if (canonicalTarget !== undefined && canonicalTarget !== trimmedUri) {
+          throw new OsiHandoffError(
+            'HANDOFF_SVG_FIREWALL',
+            'SVG <use> contains conflicting href and xlink:href attributes',
+          );
+        }
+        canonicalTarget = trimmedUri;
       }
     }
 
@@ -2819,22 +3002,72 @@ export function inspectAndValidateOsiSvg(svgText: string): {
     .sort((a, b) => a.r.specificity - b.r.specificity || a.idx - b.idx)
     .map((x) => x.r);
 
-  // Count non-<use> expansion nodes matching osi-core::expansion (nested <use> => 0 => refused!)
-  const countUseExpansion = (target: XmlNode): number => {
-    let count = 0;
-    const stack: XmlNode[] = [target];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (cur !== target && cur.localName === 'use') {
-        return 0;
+  // Count expanded nodes across multi-level <use> chains while tracking the full active ancestor set
+  // to reject mutual/deep <use> cycles (u1 -> u2 -> u1) and enforce the 1,000,000-node expansion cap.
+  const MAX_USE_EXPANSION_NODES = 1_000_000;
+  const resolveUseTargetNode = (useNode: XmlNode): XmlNode | null => {
+    const resolvedUse = resolvedNsCache.get(useNode);
+    if (!resolvedUse) return null;
+    let rawHref = '';
+    if (Object.prototype.hasOwnProperty.call(useNode.attrs, 'href')) {
+      rawHref = useNode.attrs.href;
+    } else {
+      for (const [k, v] of Object.entries(useNode.attrs)) {
+        if (getAttrNamespace(k, resolvedUse.nsMap) === XLINK_NS && getXmlAttrLocalName(k) === 'href') {
+          rawHref = v;
+          break;
+        }
       }
-      count++;
-      for (const c of cur.children) stack.push(c);
     }
-    return count;
+    const trimmed = rawHref.trim();
+    const targetId = trimmed.startsWith('#') ? trimmed.slice(1) : '';
+    if (!isOsiLocalId(targetId) || duplicateIds.has(targetId)) return null;
+    return ids.get(targetId) ?? null;
   };
+
   let totalUseNodes = 0;
   const useCostCache = new WeakMap<XmlNode, number>();
+  const countUseExpansion = (target: XmlNode, activeAncestors: Set<XmlNode>): number => {
+    if (activeAncestors.has(target)) {
+      return -1; // cycle detected
+    }
+    const cached = useCostCache.get(target);
+    if (cached !== undefined) {
+      return cached;
+    }
+    activeAncestors.add(target);
+    let total = 1;
+    if (target.localName === 'use') {
+      const refTarget = resolveUseTargetNode(target);
+      if (!refTarget) {
+        activeAncestors.delete(target);
+        return -1;
+      }
+      const sub = countUseExpansion(refTarget, activeAncestors);
+      if (sub < 0) {
+        activeAncestors.delete(target);
+        return -1;
+      }
+      total += sub;
+      if (total > MAX_USE_EXPANSION_NODES + 1) {
+        total = MAX_USE_EXPANSION_NODES + 1;
+      }
+    }
+    for (const c of target.children) {
+      const sub = countUseExpansion(c, activeAncestors);
+      if (sub < 0) {
+        activeAncestors.delete(target);
+        return -1;
+      }
+      total += sub;
+      if (total > MAX_USE_EXPANSION_NODES + 1) {
+        total = MAX_USE_EXPANSION_NODES + 1;
+      }
+    }
+    activeAncestors.delete(target);
+    useCostCache.set(target, total);
+    return total;
+  };
 
   // 4. Second pass: emit canonical SVG matching osi-core::Writer::emit byte-for-byte
   const outParts: string[] = [];
@@ -2895,19 +3128,15 @@ export function inspectAndValidateOsiSvg(svgText: string): {
           `SVG <use> target "#${targetId}" does not resolve to a valid non-self element`,
         );
       }
-      let cost = useCostCache.get(found);
-      if (cost === undefined) {
-        cost = countUseExpansion(found);
-        useCostCache.set(found, cost);
-      }
+      const cost = countUseExpansion(found, new Set([node]));
       if (cost <= 0) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
-          `SVG <use> target "#${targetId}" nests another <use> (expansion cycle/bomb refused)`,
+          `SVG <use> target "#${targetId}" forms a <use> cycle or invalid reference (expansion cycle/bomb refused)`,
         );
       }
       totalUseNodes += cost;
-      if (totalUseNodes > 1_000_000) {
+      if (totalUseNodes > MAX_USE_EXPANSION_NODES) {
         throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG <use> expansion exceeds 1,000,000 nodes');
       }
       resolvedHref = `#${targetId}`;
@@ -3034,8 +3263,14 @@ export interface ExportOsiSvgPanelHandoffOptions {
   sourceSha256?: string;
   rawInputSha256s?: readonly string[] | Record<string, string>;
   reproScriptSha256?: string;
+  transforms?: Record<string, TransformSpec>;
   compensation?: CompensationMatrix;
+  compensationMatrices?: EvaluateGateDagOptions['compensationMatrices'];
   unmixing?: SpectralUnmixingModel;
+  unmixingModels?: EvaluateGateDagOptions['unmixingModels'];
+  excludeQc?: boolean;
+  qcConfig?: Record<string, unknown>;
+  rootMask?: Uint8Array;
   runId?: string;
   designRef?: string;
   styleContract?: OsiStyleContract;
@@ -3093,27 +3328,39 @@ export function exportOsiSvgPanelHandoffV2(
     );
   }
 
+  const verifiedRawFileSha = options.rawFileBytes ? sha256Hex(options.rawFileBytes) : undefined;
   const fallbackInputs: string[] = [];
-  if (options.rawFileBytes) {
-    fallbackInputs.push(sha256Hex(options.rawFileBytes));
+  if (verifiedRawFileSha) {
+    fallbackInputs.push(verifiedRawFileSha);
   } else if (options.rawDataset ?? options.dataset) {
     fallbackInputs.push(computeDatasetFingerprint((options.rawDataset ?? options.dataset)!));
   }
-  const rawInputs = normalizeRawInputSha256List(options.rawInputSha256s, fallbackInputs);
+  const rawInputs = verifiedRawFileSha
+    ? normalizeRawInputSha256List(undefined, [verifiedRawFileSha])
+    : normalizeRawInputSha256List(options.rawInputSha256s, fallbackInputs);
+
+  const effectiveTransforms: Record<string, TransformSpec> = {
+    ...(options.transforms ?? {}),
+    ...(options.plot?.xTransform ? { [options.plot.xChannel]: options.plot.xTransform } : {}),
+    ...(options.plot?.yChannel && options.plot.yTransform
+      ? { [options.plot.yChannel]: options.plot.yTransform }
+      : {}),
+  };
+  const effectiveRootMask = options.rootMask ?? options.plot?.mask ?? undefined;
 
   const recipeSha256 =
     options.reproScriptSha256 ??
     (options.plot?.gates && options.plot.gates.length > 0
       ? computeRecipeFingerprint({
           gates: options.plot.gates,
-          transforms: {
-            ...(options.plot.xTransform ? { [options.plot.xChannel]: options.plot.xTransform } : {}),
-            ...(options.plot.yChannel && options.plot.yTransform
-              ? { [options.plot.yChannel]: options.plot.yTransform }
-              : {}),
-          },
+          transforms: effectiveTransforms,
           compensation: options.compensation,
+          compensationMatrices: options.compensationMatrices,
           unmixing: options.unmixing,
+          unmixingModels: options.unmixingModels,
+          excludeQc: Boolean(options.excludeQc),
+          qcConfig: options.qcConfig,
+          rootMask: effectiveRootMask,
         })
       : undefined);
 
