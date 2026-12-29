@@ -463,6 +463,34 @@ describe('CytoNorm batch normalization', () => {
       expect(m.warnings?.some((w) => w.includes('identity-mapped'))).toBe(true);
     });
 
+    it('keeps both peaks in place when a marker is positive in about half of the events', () => {
+      // Same instrument, same two peaks; the anchors differ only in 49% versus 51% positive events
+      const twoPeaks = (positive: number, offset: number, seed: number) => {
+        const rng = new SeededRng(seed);
+        const isPositive = Array.from({ length: 4000 }, (_, i) => i < 4000 * positive);
+        const lineage = isPositive.map((_, i) => rng.normal(i % 5 < 2 ? 3000 : 200, 60) + offset);
+        const marker = isPositive.map((p) => rng.normal(p ? 2000 : 100, 60) + offset);
+        return { isPositive, ds: makeDataset(['L', 'M'], [lineage, marker].map((c) => Float32Array.from(c))) };
+      };
+      for (const offset of [0, 200]) {
+        for (const spec of [LOGICLE, { type: 'arcsinh', cofactor: 150 }] satisfies TransformSpec[]) {
+          const model = fitCytoNormModel({
+            anchorControlsByBatch: { A: twoPeaks(0.49, 0, 1).ds, B: twoPeaks(0.51, offset, 2).ds },
+            channels: ['L', 'M'],
+            transforms: { L: spec, M: spec },
+            numClusters: 5,
+          });
+          const peaks = (['A', 'B'] as const).map((batch, i) => {
+            const { ds, isPositive } = twoPeaks(0.5, i * offset, 3 + i);
+            const out = applyCytoNorm(ds, batch, model).dataset.columns[1];
+            return [average(out.filter((_, e) => !isPositive[e])), average(out.filter((_, e) => isPositive[e]))];
+          });
+          expect(Math.abs(peaks[0][0] - peaks[1][0]), `negative peak, ${spec.type}, offset ${offset}`).toBeLessThan(50);
+          expect(Math.abs(peaks[0][1] - peaks[1][1]), `positive peak, ${spec.type}, offset ${offset}`).toBeLessThan(50);
+        }
+      }
+    });
+
     it('pins boundary limits to eliminate bright-cell offset extrapolation blowup on anchor-negative markers', () => {
       const makeIfng = (gain: number, offset: number, stimulated: boolean, seed: number) => {
         const { dataset } = simulate(BATCHES.A, { seed, n: 4000 });
