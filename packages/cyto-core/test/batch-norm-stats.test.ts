@@ -2,10 +2,13 @@ import { SeededRng } from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
 import {
   applyCytoNorm,
+  assertValidCytoNormModel,
   computeWasserstein1D,
+  DEFAULT_CYTONORM_QUANTILES,
   fitCytoNormModel,
   type CytoNormModel,
 } from '../src/batch-norm.js';
+import { CytoNormModelSchema } from '../src/codecs/workspace.js';
 import {
   benjaminiHochberg,
   kruskalWallis,
@@ -252,14 +255,24 @@ describe('CytoNorm batch normalization', () => {
     };
     const matched = residual(5); // one cluster per population
     const single = residual(1);
-    const overSplit = residual(8);
-    console.info('Population-specific batch effect (k: 5, 1, 8)', matched, single, overSplit);
+    const modestOverSplit = residual(8);
+    const extremeOverSplit = residual(20);
+    console.info(
+      'Population-specific batch effect (k: 5, 1, 8, 20)',
+      matched,
+      single,
+      modestOverSplit,
+      extremeOverSplit,
+    );
     expect(matched.emd).toBeLessThan(0.005);
     expect(single.emd).toBeGreaterThan(10 * matched.emd);
-    // Over-clustering splits a shifted population unevenly: still better than k = 1, and flagged.
-    expect(overSplit.emd).toBeLessThan(single.emd);
+    // FlowSOM + all-node UPGMA absorbs modest surplus clusters (k = 8 on 5 populations) onto
+    // empty topological bridge nodes without batch-splitting (matching R FlowSOM 2.18.0 / CytoNorm),
+    // whereas extreme over-clustering (k = 20) splits shifted populations and is flagged by CV.
+    expect(modestOverSplit.emd).toBeLessThan(0.005);
+    expect(modestOverSplit.maxCv).toBeLessThan(0.1);
     expect(matched.maxCv).toBeLessThan(0.1);
-    expect(overSplit.maxCv).toBeGreaterThan(3 * matched.maxCv);
+    expect(extremeOverSplit.maxCv).toBeGreaterThan(3 * matched.maxCv);
   });
 
   it('does not distort bright cells of a marker that is negative in the anchors', () => {
@@ -414,6 +427,238 @@ describe('CytoNorm batch normalization', () => {
     expect(computeWasserstein1D([2, 2, 2], [2])).toBe(0);
     expect(computeWasserstein1D([0, Number.NaN, 1], [1, 2])).toBeCloseTo(1, 12);
     expect(computeWasserstein1D([], [1])).toBeNaN();
+  });
+
+  describe('CytoNorm R07 hardening', () => {
+    it('prevents phantom population hallucination under 10-batch anchor dropout and leaves dropped clusters identity-mapped', () => {
+      const unit: TransformSpec = { type: 'linear', min: 0, max: 1 };
+      const rng = new SeededRng(101);
+      const anchorMap: Record<string, FcsDataset> = {};
+      for (let b = 0; b < 10; b++) {
+        const n = 2000;
+        const col = new Float32Array(n);
+        const hasPop2 = b < 9;
+        for (let i = 0; i < n; i++) {
+          const isPop2 = hasPop2 && i >= 1800;
+          col[i] = (isPop2 ? 0.85 : 0.25) + rng.normal(0, 0.03);
+        }
+        anchorMap[`B${b}`] = makeDataset(['X'], [col]);
+      }
+      const m = fitCytoNormModel({
+        anchorControlsByBatch: anchorMap,
+        channels: ['X'],
+        transforms: { X: unit },
+        numClusters: 2,
+        seed: 42,
+      });
+      const b9 = m.batches.find((x) => x.batchId === 'B9')!;
+      const countsB9 = b9.clusters.map((c) => c.anchorEvents).sort((a, b) => a - b);
+      // Zero phantom Pop-2 cells fabricated from Batch 9's Pop-1 upper tail
+      expect(countsB9).toEqual([0, 2000]);
+      const dropped = b9.clusters.find((c) => c.anchorEvents === 0)!;
+      expect(dropped.source).toBe('identity');
+      expect(Math.max(...m.clusterAbundanceCv)).toBeCloseTo(0.3514, 2);
+      expect(m.warnings?.some((w) => w.includes('0.3'))).toBe(true);
+      expect(m.warnings?.some((w) => w.includes('dropout/0-count'))).toBe(true);
+      expect(m.warnings?.some((w) => w.includes('identity-mapped'))).toBe(true);
+    });
+
+    it('pins boundary limits to eliminate bright-cell offset extrapolation blowup on anchor-negative markers', () => {
+      const makeIfng = (gain: number, offset: number, stimulated: boolean, seed: number) => {
+        const { dataset } = simulate(BATCHES.A, { seed, n: 4000 });
+        const rng = new SeededRng(seed + 500);
+        const bright: number[] = [];
+        const col = dataset.columns[STIM_MARKER + 1];
+        for (let e = 0; e < col.length; e++) {
+          const isBright = stimulated && rng.next() < 0.2;
+          if (isBright) bright.push(e);
+          col[e] = ((isBright ? rng.logNormal(20_000, 0.35) : 0) + rng.normal(0, 50)) * gain + offset;
+        }
+        return { dataset, bright };
+      };
+      // Offset-only (+400) and opposing (gain=0.6, offset=+350) regimes that blew up 4.2x-72.7x without limit pinning
+      for (const [gain, offset] of [
+        [1.0, 400],
+        [0.6, 350],
+      ]) {
+        const ancA = makeIfng(1, 0, false, 31).dataset;
+        const ancB = makeIfng(gain, offset, false, 32).dataset;
+        const m = fitCytoNormModel({
+          anchorControlsByBatch: { A: ancA, B: ancB },
+          channels: MARKERS,
+          numClusters: 5,
+          seed: 42,
+        });
+        const sA = makeIfng(1, 0, true, 33);
+        const sB = makeIfng(gain, offset, true, 34);
+        const nA = applyCytoNorm(sA.dataset, 'A', m);
+        const nB = applyCytoNorm(sB.dataset, 'B', m);
+        const brightA = sA.bright.map((e) => transformColumn(nA.dataset.columns[STIM_MARKER + 1], LOGICLE)[e]);
+        const brightB = sB.bright.map((e) => transformColumn(nB.dataset.columns[STIM_MARKER + 1], LOGICLE)[e]);
+        const emd = computeWasserstein1D(brightA, brightB);
+        expect(emd).toBeLessThan(0.03);
+        expect(nB.channelShifts[MARKERS[STIM_MARKER]].anchorEmdReduction).toBeDefined();
+        expect(nB.channelShifts[MARKERS[STIM_MARKER]].extrapolatedFraction).toBeGreaterThanOrEqual(0);
+      }
+    });
+
+    it('separates clusterChannels from normalized markers to prevent stimulated cluster-switching and roundtrips via schema', () => {
+      const lineage = MARKERS.slice(0, 4);
+      const makeConfounded = (stim: boolean, batchB: boolean, seed: number) => {
+        const { dataset, populations } = simulate(BATCHES.A, { seed, n: 4000 });
+        const rng = new SeededRng(seed + 700);
+        const actCol = dataset.columns[STIM_MARKER + 1];
+        for (let e = 0; e < dataset.eventCount; e++) {
+          const pop = populations[e];
+          let act = pop === 'mono' ? rng.logNormal(15_000, 0.25) : rng.logNormal(300, 0.3);
+          if (stim && pop === 'cd4') act = rng.logNormal(16_000, 0.25);
+          if (batchB) act *= pop === 'mono' ? 2.5 : 0.4;
+          actCol[e] = act;
+        }
+        return { dataset, populations };
+      };
+      const ancA = makeConfounded(false, false, 41).dataset;
+      const ancB = makeConfounded(false, true, 42).dataset;
+      const m = fitCytoNormModel({
+        anchorControlsByBatch: { A: ancA, B: ancB },
+        channels: MARKERS,
+        clusterChannels: lineage,
+        numClusters: 5,
+        seed: 42,
+      });
+      expect(m.clusterChannels).toEqual(lineage);
+      expect(CytoNormModelSchema.safeParse(JSON.parse(JSON.stringify(m))).success).toBe(true);
+
+      const stimB = makeConfounded(true, true, 43);
+      const ancBRes = applyCytoNorm(ancB, 'B', m);
+      const stimBRes = applyCytoNorm(stimB.dataset, 'B', m);
+      // Determine which cluster represents monocytes in unstimulated anchor B
+      const monoCounts = new Map<number, number>();
+      const ancBPops = makeConfounded(false, true, 42).populations;
+      for (let e = 0; e < ancBPops.length; e++) {
+        if (ancBPops[e] === 'mono') {
+          const c = ancBRes.clusterAssignments[e];
+          monoCounts.set(c, (monoCounts.get(c) ?? 0) + 1);
+        }
+      }
+      const monoCluster = [...monoCounts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+      let cd4Total = 0;
+      let cd4InMono = 0;
+      for (let e = 0; e < stimB.populations.length; e++) {
+        if (stimB.populations[e] === 'cd4') {
+          cd4Total++;
+          if (stimBRes.clusterAssignments[e] === monoCluster) cd4InMono++;
+        }
+      }
+      expect(cd4InMono / cd4Total).toBeLessThan(0.02);
+    });
+
+    it('uses 99 default quantiles for trimodal fidelity, local tol against spike/tiny-range collapse, and pre-filters NaNs before subsampling', () => {
+      expect(DEFAULT_CYTONORM_QUANTILES).toHaveLength(99);
+      const rng = new SeededRng(55);
+      // 1. Trimodal dim peak accuracy with default 99 quantiles
+      const mkTri = (shift: number) => {
+        const col = new Float32Array(10_000);
+        for (let i = 0; i < 10_000; i++) {
+          if (i < 7500) col[i] = 0.15 + shift * 0.08 + rng.normal(0, 0.02);
+          else if (i < 8700) col[i] = 0.55 - shift * 0.09 + rng.normal(0, 0.02);
+          else col[i] = 0.85 + shift * 0.07 + rng.normal(0, 0.02);
+        }
+        return col;
+      };
+      const triA = makeDataset(['X'], [mkTri(0)]);
+      const triB = makeDataset(['X'], [mkTri(1)]);
+      const unit: TransformSpec = { type: 'linear', min: 0, max: 1 };
+      const triModel = fitCytoNormModel({
+        anchorControlsByBatch: { A: triA, B: triB },
+        channels: ['X'],
+        transforms: { X: unit },
+        numClusters: 1,
+      });
+      const nTriA = applyCytoNorm(triA, 'A', triModel).dataset.columns[0].slice(7500, 8700);
+      const nTriB = applyCytoNorm(triB, 'B', triModel).dataset.columns[0].slice(7500, 8700);
+      expect(computeWasserstein1D(nTriA, nTriB)).toBeLessThan(0.01);
+
+      // 2. Local tol prevents spike knot collapse (1.5% 3e14 spikes)
+      const mkSpike = (off: number) => {
+        const col = new Float32Array(2000);
+        for (let i = 0; i < 2000; i++) {
+          col[i] = i < 30 ? 3e14 : rng.next() * 200_000 + off;
+        }
+        return col;
+      };
+      const spA = makeDataset(['FSC-A'], [mkSpike(0)]);
+      const spB = makeDataset(['FSC-A'], [mkSpike(45_000)]);
+      const spM = fitCytoNormModel({
+        anchorControlsByBatch: { A: spA, B: spB },
+        channels: ['FSC-A'],
+        transforms: { 'FSC-A': { type: 'linear', min: 0, max: 262144 } },
+        numClusters: 1,
+      });
+      expect(spM.batches[0].globalSplines[0].x.length).toBeGreaterThanOrEqual(90);
+
+      // 3. NaN rows filtered BEFORE subsampling (retaining 100% of finite rows)
+      const nanCol = new Float32Array(20_000);
+      for (let i = 0; i < 20_000; i++) nanCol[i] = i < 2000 ? rng.next() : Number.NaN;
+      const nanM = fitCytoNormModel({
+        anchorControlsByBatch: {
+          A: makeDataset(['X'], [Float32Array.from({ length: 2000 }, () => rng.next())]),
+          B: makeDataset(['X'], [nanCol]),
+        },
+        channels: ['X'],
+        transforms: { X: unit },
+        numClusters: 1,
+        maxAnchorEventsPerBatch: 5000,
+      });
+      expect(nanM.batches.find((b) => b.batchId === 'B')!.anchorEvents).toBe(2000);
+    });
+
+    it('resists unbounded arcsinh hijack, computes within-cluster EMD, and rejects rank-inverting splines in Zod & runtime', () => {
+      const rng = new SeededRng(77);
+      const simMixed = (s0: number, s1: number) => {
+        const n = 2000;
+        const cd4 = new Float32Array(n);
+        const cd8 = new Float32Array(n);
+        const asinhCh = new Float32Array(n);
+        const pops = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          const p = i < 1000 ? 0 : 1;
+          pops[i] = p;
+          cd4[i] = p === 0 ? rng.logNormal(12_000 * s0, 0.25) : rng.normal(100, 30);
+          cd8[i] = p === 1 ? rng.logNormal(12_000 * s1, 0.25) : rng.normal(100, 30);
+          asinhCh[i] = rng.logNormal(5000, 1.5);
+        }
+        return { ds: makeDataset(['CD4', 'CD8', 'ASINH'], [cd4, cd8, asinhCh]), pops };
+      };
+      const a = simMixed(1, 1);
+      const b = simMixed(2.5, 0.4);
+      const m = fitCytoNormModel({
+        anchorControlsByBatch: { A: a.ds, B: b.ds },
+        channels: ['CD4', 'CD8', 'ASINH'],
+        transforms: { CD4: LOGICLE, CD8: LOGICLE, ASINH: { type: 'arcsinh', cofactor: 5 } },
+        numClusters: 2,
+        seed: 42,
+      });
+      const resA = applyCytoNorm(a.ds, 'A', m);
+      let same = 0;
+      for (let i = 0; i < a.pops.length; i++) if (resA.clusterAssignments[i] === a.pops[i]) same++;
+      const purity = Math.max(same, a.pops.length - same) / a.pops.length;
+      expect(purity).toBeGreaterThan(0.99);
+      expect(m.alignment.CD4.withinClusterEmdBefore).toBeGreaterThan(0.03);
+      expect(m.alignment.CD4.withinClusterEmdAfter).toBeLessThan(0.01);
+      expect(m.alignment.CD4.withinClusterEmdReduction).toBeGreaterThan(0.9);
+
+      // Zod schema and runtime validator must both reject rank-inverting splines
+      const bad = JSON.parse(JSON.stringify(m)) as CytoNormModel;
+      bad.batches[0].globalSplines[0].m[0] = -5;
+      expect(CytoNormModelSchema.safeParse(bad).success).toBe(false);
+      expect(() => assertValidCytoNormModel(bad)).toThrow(/non-negative/);
+
+      const badY = JSON.parse(JSON.stringify(m)) as CytoNormModel;
+      badY.batches[0].globalSplines[0].y[1] = badY.batches[0].globalSplines[0].y[0] - 0.1;
+      expect(CytoNormModelSchema.safeParse(badY).success).toBe(false);
+      expect(() => assertValidCytoNormModel(badY)).toThrow(/non-decreasing/);
+    });
   });
 });
 

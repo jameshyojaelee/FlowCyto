@@ -199,13 +199,50 @@ const CytoNormSplineSchema = z
       });
       return;
     }
-    for (let i = 1; i < sp.x.length; i++) {
-      if (!(sp.x[i] > sp.x[i - 1])) {
+    for (let i = 0; i < sp.x.length; i++) {
+      if (sp.m[i] < 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'CytoNorm spline x knots must be strictly increasing',
+          message: `CytoNorm spline tangent m[${i}] must be non-negative for monotone warping`,
         });
         return;
+      }
+      if (i > 0) {
+        if (!(sp.x[i] > sp.x[i - 1])) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'CytoNorm spline x knots must be strictly increasing',
+          });
+          return;
+        }
+        if (!(sp.y[i] >= sp.y[i - 1])) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'CytoNorm spline y knots must be monotone non-decreasing',
+          });
+          return;
+        }
+      }
+    }
+    for (let i = 0; i < sp.x.length - 1; i++) {
+      const secant = (sp.y[i + 1] - sp.y[i]) / (sp.x[i + 1] - sp.x[i]);
+      if (secant === 0) {
+        if (sp.m[i] !== 0 || sp.m[i + 1] !== 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `CytoNorm spline flat interval [${i}, ${i + 1}] requires zero tangents`,
+          });
+          return;
+        }
+      } else {
+        const r = Math.hypot(sp.m[i] / secant, sp.m[i + 1] / secant);
+        if (r > 3 + 1e-4) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `CytoNorm spline interval [${i}, ${i + 1}] violates Fritsch-Carlson monotonicity bound`,
+          });
+          return;
+        }
       }
     }
   });
@@ -215,11 +252,24 @@ export const CytoNormModelSchema = z
     schemaVersion: z.literal('1.0.0'),
     method: z.literal('cytonorm-quantile-pchip'),
     channels: z.array(z.string().min(1)).min(1),
+    clusterChannels: z.array(z.string().min(1)).min(1).optional(),
+    limit: z.tuple([finiteNumber, finiteNumber]).nullable().optional(),
+    preAlign: z.boolean().optional(),
     transforms: z.record(z.string(), TransformSpecSchema),
     quantiles: z.array(finiteNumber).min(1),
     numClusters: z.number().int().positive(),
     seed: z.number().int(),
     centroids: z.array(z.array(finiteNumber)).min(1),
+    somCodebook: z.array(z.array(finiteNumber)).min(1).optional(),
+    somNodeToCluster: z.array(z.number().int().nonnegative()).min(1).optional(),
+    clusterScaling: z
+      .object({
+        lo: z.array(finiteNumber),
+        hi: z.array(finiteNumber),
+        invScale: z.array(finiteNumber.positive()),
+      })
+      .strict()
+      .optional(),
     goalQuantiles: z.array(z.array(z.array(finiteNumber)).nullable()),
     batches: z
       .array(
@@ -228,10 +278,11 @@ export const CytoNormModelSchema = z
             batchId: z.string().min(1),
             anchorEvents: z.number().int().nonnegative(),
             globalSplines: z.array(CytoNormSplineSchema).min(1),
+            clusterMedianShifts: z.array(finiteNumber).optional(),
             clusters: z.array(
               z
                 .object({
-                  source: z.enum(['cluster', 'global']),
+                  source: z.enum(['cluster', 'global', 'identity']),
                   anchorEvents: z.number().int().nonnegative(),
                   quantiles: z.array(z.array(finiteNumber)).nullable(),
                   splines: z.array(CytoNormSplineSchema).nullable(),
@@ -243,6 +294,7 @@ export const CytoNormModelSchema = z
       )
       .min(1),
     clusterAbundanceCv: z.array(finiteNumber),
+    clusterMaxBatchRatio: z.array(finiteNumber.nullable()).optional(),
     alignment: z.record(
       z.string(),
       z
@@ -250,6 +302,9 @@ export const CytoNormModelSchema = z
           emdBefore: finiteNumber,
           emdAfter: finiteNumber,
           emdReduction: finiteNumber.nullable(),
+          withinClusterEmdBefore: finiteNumber.optional(),
+          withinClusterEmdAfter: finiteNumber.optional(),
+          withinClusterEmdReduction: finiteNumber.nullable().optional(),
           byBatch: z.array(
             z
               .object({
@@ -263,12 +318,15 @@ export const CytoNormModelSchema = z
         })
         .strict(),
     ),
+    warnings: z.array(z.string()).optional(),
   })
   .strict()
   .superRefine((m, ctx) => {
     const d = m.channels.length;
+    const clusterChs = m.clusterChannels ?? m.channels;
+    const dCluster = clusterChs.length;
     const k = m.centroids.length;
-    for (const ch of m.channels) {
+    for (const ch of new Set([...m.channels, ...clusterChs])) {
       if (!Object.hasOwn(m.transforms, ch)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -276,11 +334,27 @@ export const CytoNormModelSchema = z
         });
       }
     }
-    if (m.centroids.some((row) => row.length !== d)) {
+    if (m.centroids.some((row) => row.length !== dCluster)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'CytoNorm centroid dimension must match channels.length',
+        message: 'CytoNorm centroid dimension must match clusterChannels.length',
       });
+    }
+    if (m.somCodebook || m.somNodeToCluster) {
+      if (!m.somCodebook || !m.somNodeToCluster || m.somCodebook.length !== m.somNodeToCluster.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'CytoNorm somCodebook and somNodeToCluster must have matching lengths',
+        });
+      } else if (
+        m.somCodebook.some((row) => row.length !== dCluster) ||
+        m.somNodeToCluster.some((cid) => cid >= k)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'CytoNorm SOM codebook dimensions or metacluster indices are out of range',
+        });
+      }
     }
     for (const b of m.batches) {
       if (b.globalSplines.length !== d || b.clusters.length !== k) {

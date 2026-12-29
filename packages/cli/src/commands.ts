@@ -3148,7 +3148,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const anchorArgs = listFlag(flags, 'anchors');
       if (positionals.length === 0 || !anchorArgs) {
         throw new CliError(
-          'Usage: flowcyto batch-norm <files...> --anchors <batch=file,...> [--channels <ch1,ch2>] [--clusters 5] [--seed 42] [--out-dir <dir>] [--workspace <ws>] [--raw]',
+          'Usage: flowcyto batch-norm <files...> --anchors <batch=file,...> [--channels <ch1,ch2>] [--cluster-channels <ch1,ch2>] [--clusters 5] [--seed 42] [--out-dir <dir>] [--workspace <ws>] [--raw]',
           EXIT_USAGE,
         );
       }
@@ -3235,6 +3235,7 @@ export async function runCli(argv: string[]): Promise<number> {
           anchorBatchMap: Object.fromEntries([...anchorPaths].map(([b, p]) => [b, keyOf.get(p)!])),
           sampleBatchMap,
           channels: listFlag(flags, 'channels'),
+          clusterChannels: listFlag(flags, 'cluster-channels'),
           numClusters: intFlag(flags, 'clusters'),
           seed: intFlag(flags, 'seed'),
           inPlace: true,

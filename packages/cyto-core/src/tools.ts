@@ -6,7 +6,13 @@ import {
   analyzeMultiplexBeads,
   analyzeProliferation,
 } from './assays.js';
-import { applyCytoNorm, fitCytoNormModel, type CytoNormModel } from './batch-norm.js';
+import {
+  applyCytoNorm,
+  CYTONORM_ABUNDANCE_CV_WARN,
+  CYTONORM_MAX_BATCH_RATIO_WARN,
+  fitCytoNormModel,
+  type CytoNormModel,
+} from './batch-norm.js';
 import {
   computeClusterDifferentialStats,
   runCohortHighDim,
@@ -181,7 +187,7 @@ const NORMALIZED_FROM_KEYWORD = 'FLOWCYTO_NORMALIZED_FROM';
  * Heuristic warning level for clusterAbundanceCv (same as the web pipeline bar). The largest possible
  * value is sqrt(number of batches), i.e. 1.41 for two batches.
  */
-const CLUSTER_ABUNDANCE_CV_WARN = 0.5;
+const CLUSTER_ABUNDANCE_CV_WARN = CYTONORM_ABUNDANCE_CV_WARN;
 const DEFAULT_BATCH_NORM_CLUSTERS = 5;
 /** A median over fewer gated events than this is too noisy to enter an MFI test */
 const DEFAULT_MIN_MFI_EVENTS = 5;
@@ -715,8 +721,11 @@ export const TOOL_SCHEMAS = {
     .object({
       anchorBatchMap: z.record(z.string().min(1), z.string().min(1)),
       channels: z.array(z.string().min(1)).min(1).optional(),
+      clusterChannels: z.array(z.string().min(1)).min(1).optional(),
       numClusters: z.number().int().min(1).max(100).optional(),
       quantiles: z.array(z.number().min(0).max(1)).min(2).optional(),
+      limit: z.tuple([z.number().finite(), z.number().finite()]).nullable().optional(),
+      preAlign: z.boolean().optional(),
       maxAnchorEventsPerBatch: z.number().int().min(50).max(500000).optional(),
       seed: z.number().int().optional(),
       modelId: z.string().min(1).optional(),
@@ -2237,9 +2246,12 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       const model = fitCytoNormModel({
         anchorControlsByBatch: Object.fromEntries(anchors.map((a) => [a.batchId, a.dataset])),
         channels,
+        clusterChannels: input.clusterChannels,
         transforms: ctx.workspace.transforms,
         numClusters: input.numClusters ?? DEFAULT_BATCH_NORM_CLUSTERS,
         quantiles: input.quantiles,
+        limit: input.limit,
+        preAlign: input.preAlign,
         maxAnchorEventsPerBatch: input.maxAnchorEventsPerBatch,
         seed: input.seed,
       });
@@ -2268,11 +2280,20 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
       }
 
       const maxCv = Math.max(...model.clusterAbundanceCv);
-      const high = maxCv > CLUSTER_ABUNDANCE_CV_WARN;
+      const maxRatio = (model.clusterMaxBatchRatio ?? []).reduce<number>(
+        (acc, r) => (r !== null && r > acc ? r : acc),
+        1,
+      );
+      const high = maxCv > CLUSTER_ABUNDANCE_CV_WARN || maxRatio > CYTONORM_MAX_BATCH_RATIO_WARN;
       const clusterAbundanceWarning = high
-        ? `Anchor cluster shares differ between batches (max CV ${maxCv.toFixed(2)} > ${CLUSTER_ABUNDANCE_CV_WARN}, a heuristic limit); clusters may be capturing batch effect. Try fewer than ${model.numClusters} clusters.`
+        ? `Anchor cluster shares differ between batches (max CV ${maxCv.toFixed(2)} > ${CLUSTER_ABUNDANCE_CV_WARN} or max batch ratio ${maxRatio >= 1e9 ? 'dropout' : `${maxRatio.toFixed(2)}x`} > ${CYTONORM_MAX_BATCH_RATIO_WARN}x, a heuristic limit); clusters may be capturing batch effect or anchor dropout. Try fewer than ${model.numClusters} clusters or specify clusterChannels.`
         : null;
       if (clusterAbundanceWarning) warnings.push(clusterAbundanceWarning);
+      for (const mw of model.warnings ?? []) {
+        if (!warnings.includes(mw) && !(clusterAbundanceWarning && mw.startsWith('Anchor cluster shares differ'))) {
+          warnings.push(mw);
+        }
+      }
       const worse = model.channels.filter((ch) => (model.alignment[ch].emdReduction ?? 0) < 0);
       if (worse.length > 0) warnings.push(`Anchor EMD increased for: ${worse.join(', ')}.`);
 
@@ -2308,6 +2329,7 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         modelName,
         batches: model.batches.map((b) => ({ batchId: b.batchId, anchorEvents: b.anchorEvents })),
         channels: model.channels,
+        ...(model.clusterChannels ? { clusterChannels: model.clusterChannels } : {}),
         numClusters: model.numClusters,
         /** In-sample: measured on the anchors the model was fitted to, in transformed units */
         anchorEmd: {
