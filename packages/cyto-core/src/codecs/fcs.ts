@@ -2073,17 +2073,25 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   const tot = dataset.eventCount;
   const isLittleEndian = byteOrder === 'LE';
 
-  // Start from ALL existing keywords to ensure lossless preservation; maintain O(1) case-insensitive index
+  // Start from ALL existing keywords to ensure lossless preservation; maintain O(1) case-insensitive index.
+  // Normalize standard `$`-prefixed FCS keywords (e.g. `$p1o`, `$fil`, `$date`) to canonical UPPERCASE
+  // per ISAC FCS 3.1/3.2 convention while preserving custom/vendor non-`$` keyword casing verbatim.
   const kw: Record<string, string> = {};
   const upperToKey = new Map<string, string>();
-  for (const [k, v] of Object.entries(dataset.keywords)) {
+  for (const [rawKey, v] of Object.entries(dataset.keywords)) {
+    const k = rawKey.startsWith('$') ? rawKey.toUpperCase() : rawKey;
+    const upper = k.toUpperCase();
+    const prev = upperToKey.get(upper);
+    if (prev !== undefined && prev !== k) {
+      delete kw[prev];
+    }
     Object.defineProperty(kw, k, {
       value: v,
       enumerable: true,
       writable: true,
       configurable: true,
     });
-    upperToKey.set(k.toUpperCase(), k);
+    upperToKey.set(upper, k);
   }
 
   const getKw = (key: string): string | undefined => {
@@ -2195,13 +2203,20 @@ function serializeSingleFcs(dataset: FcsDataset, options: WriteFcsOptions = {}):
   }
 
   // Synchronize parameter metadata keywords with dataset.channels without lossy mutations
+  const hasAnyStain = dataset.channels.some((c) => Boolean(c.stain && c.stain.trim().length > 0));
   const paramBytesPerVal: number[] = [];
   for (let i = 0; i < par; i++) {
     const ch = dataset.channels[i];
     const idx = i + 1;
     setKw(`$P${idx}N`, ch.name);
-    if (ch.stain) {
+    if (ch.stain && ch.stain.trim().length > 0) {
       setKw(`$P${idx}S`, ch.stain);
+    } else if (!hasAnyStain) {
+      // Per ISAC FCS 3.1 §3.2.4, blank keyword values use a single space " ".
+      // Emitting blank $PnS when no channel carries a stain label keeps exports
+      // directly readable by strict Python readers (e.g. laminlabs/readfcs) that
+      // require a PnS column, while flowCore/readfcs/FlowCyto trim " " back to empty/NA.
+      setKw(`$P${idx}S`, ' ');
     } else {
       deleteKw(`$P${idx}S`);
     }

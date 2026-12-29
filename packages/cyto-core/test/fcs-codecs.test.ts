@@ -641,4 +641,72 @@ describe('FCS 2.0/3.0/3.1/3.2, LMD, and ACS codecs', () => {
     expect(fcsKeys).toEqual(['experiments/3637/fcs_files/16567', '20071001-u937.001']);
     expect(parseFcs(parsedAcs.files[fcsKeys[0]]).eventCount).toBe(40);
   });
+
+  it('normalizes standard $-prefixed keywords to UPPERCASE and emits blank $PnS for unlabelled files (readfcs compat)', () => {
+    const dec = new TextDecoder();
+    const extractTextSegment = (bytes: Uint8Array) => {
+      const hdr = dec.decode(bytes.subarray(0, 58));
+      const tStart = Number.parseInt(hdr.slice(10, 18).trim(), 10);
+      const tEnd = Number.parseInt(hdr.slice(18, 26).trim(), 10);
+      return dec.decode(bytes.subarray(tStart, tEnd + 1));
+    };
+
+    // 1. Unlabelled dataset with inherited lowercase $-keywords (e.g. $p1o, $fil, $cyt, $date)
+    const unlabelled = parseFcs(
+      encodeSimpleFcs31Src({
+        channels: [
+          { name: 'FSC-A', range: 262144 },
+          { name: 'FITC-A', range: 262144 },
+        ],
+        columns: [new Float32Array([1000, 2000]), new Float32Array([50, 500])],
+        keywords: { $fil: 'lower.fcs', $cyt: 'LSRFortessa', $p1o: '50', CustomKey: 'keepCase' },
+      }),
+    );
+    // Inject lowercase standard $-keys directly into dataset.keywords to test writeFcs normalization
+    const withLowercaseInput = {
+      ...unlabelled,
+      channels: unlabelled.channels.map((ch) => ({ ...ch, stain: '' })),
+      keywords: {
+        ...unlabelled.keywords,
+        $fil: 'lower2.fcs',
+        $date: '29-DEC-2026',
+        $p1o: '75',
+        CustomVendorTag: 'PreserveCase',
+      },
+    };
+    const outBytes = writeFcs(withLowercaseInput, { version: 'FCS3.1' });
+    const rawText = extractTextSegment(outBytes);
+
+    // Every standard $-keyword in raw TEXT segment MUST be uppercase (zero lowercase $p1n/$fil/$date/$p1o)
+    expect(rawText).toContain('/$P1N/FSC-A/');
+    expect(rawText).toContain('/$P1R/262144/');
+    expect(rawText).toContain('/$P1B/32/');
+    expect(rawText).toContain('/$P1S/ /');
+    expect(rawText).toContain('/$P2N/FITC-A/');
+    expect(rawText).toContain('/$P2S/ /');
+    expect(rawText).toContain('/$FIL/lower2.fcs/');
+    expect(rawText).toContain('/$DATE/29-DEC-2026/');
+    expect(rawText).toContain('/$P1O/75/');
+    expect(rawText).toContain('/CustomVendorTag/PreserveCase/');
+    expect(rawText).not.toMatch(/\/\$[a-z0-9_]*[a-z][a-z0-9_]*\//);
+
+    // Round-trip via parseFcs trims single-space $PnS cleanly back to stain === ''
+    const rt = parseFcs(outBytes);
+    expect(rt.channels.map((c) => c.stain)).toEqual(['', '']);
+    expect(rt.keywords.$P1S).toBe(' ');
+    expect(rt.keywords.$P2S).toBe(' ');
+
+    // 2. Partially labelled dataset (at least one stain present): only stained channels emit $PnS
+    const partial = {
+      ...withLowercaseInput,
+      channels: [
+        { ...withLowercaseInput.channels[0], stain: '' },
+        { ...withLowercaseInput.channels[1], stain: 'CD3' },
+      ],
+    };
+    const partialBytes = writeFcs(partial, { version: 'FCS3.1' });
+    const partialText = extractTextSegment(partialBytes);
+    expect(partialText).not.toContain('/$P1S/');
+    expect(partialText).toContain('/$P2S/CD3/');
+  });
 });

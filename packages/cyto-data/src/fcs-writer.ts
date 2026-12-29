@@ -40,8 +40,10 @@ export function encodeSimpleFcs31(options: {
     kw[key] = val;
   };
 
-  for (const [k, v] of Object.entries(keywords)) {
-    if (k.length > 0) setKw(k, v);
+  for (const [rawKey, v] of Object.entries(keywords)) {
+    if (rawKey.length > 0) {
+      setKw(rawKey.startsWith('$') ? rawKey.toUpperCase() : rawKey, v);
+    }
   }
 
   // Re-enforce structural FCS 3.1 keywords after user overrides
@@ -55,11 +57,16 @@ export function encodeSimpleFcs31(options: {
   setKw('$PAR', String(par));
   setKw('$TOT', String(tot));
 
+  const hasAnyStain = channels.some((c) => Boolean(c.stain && c.stain.trim().length > 0));
   for (let i = 0; i < par; i++) {
     const ch = channels[i];
     const idx = i + 1;
     setKw(`$P${idx}N`, ch.name);
-    if (ch.stain) setKw(`$P${idx}S`, ch.stain);
+    if (ch.stain && ch.stain.trim().length > 0) {
+      setKw(`$P${idx}S`, ch.stain);
+    } else if (!hasAnyStain) {
+      setKw(`$P${idx}S`, ' ');
+    }
     setKw(`$P${idx}B`, '32');
     setKw(`$P${idx}E`, '0,0');
     setKw(`$P${idx}R`, String(ch.range));
