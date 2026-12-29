@@ -981,6 +981,101 @@ export function readTrustedWsBridgeRuntime(
 }
 
 /**
+ * Safely read a local owner-only (0600) `.flowcyto-ws.token` file (refusing symlinks,
+ * group/world readable files, group/world writable parent directories, and foreign owners).
+ */
+export function readTrustedWsTokenFile(tokenFilePath: string | undefined): string | null {
+  if (!tokenFilePath || tokenFilePath.trim().length === 0) return null;
+  const resolvedPath = path.resolve(tokenFilePath);
+  const parentDir = path.dirname(resolvedPath);
+  let fd = -1;
+  try {
+    const dirStat = fs.lstatSync(parentDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && dirStat.uid !== process.geteuid()) return null;
+      if ((dirStat.mode & 0o022) !== 0) return null;
+    }
+    const fileStat = fs.lstatSync(resolvedPath);
+    if (
+      fileStat.isSymbolicLink() ||
+      !fileStat.isFile() ||
+      fileStat.size <= 0 ||
+      fileStat.size > 512
+    ) {
+      return null;
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && fileStat.uid !== process.geteuid()) return null;
+      if ((fileStat.mode & 0o077) !== 0) return null;
+    }
+    const oNoFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    const oNonBlock = typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0;
+    fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | oNoFollow | oNonBlock);
+    const openedStat = fs.fstatSync(fd);
+    if (
+      !openedStat.isFile() ||
+      openedStat.ino !== fileStat.ino ||
+      openedStat.dev !== fileStat.dev ||
+      openedStat.size > 512
+    ) {
+      return null;
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.geteuid === 'function' && openedStat.uid !== process.geteuid()) return null;
+      if ((openedStat.mode & 0o077) !== 0) return null;
+    }
+    const buf = Buffer.alloc(openedStat.size);
+    const bytesRead = fs.readSync(fd, buf, 0, openedStat.size, 0);
+    const token = buf.subarray(0, bytesRead).toString('utf8').trim();
+    if (!token || token.length > 256 || /[\r\n\0]/.test(token)) return null;
+    return token;
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function discoverLocalWsToken(options: {
+  token?: string;
+  tokenFile?: string;
+  runtimePath?: string;
+  expectedPort?: number;
+}): string | undefined {
+  if (options.token !== undefined) return options.token;
+  if (process.env.FLOWCYTO_WS_TOKEN) return process.env.FLOWCYTO_WS_TOKEN;
+  const fromRuntime = readTrustedWsBridgeRuntime({
+    runtimePath: options.runtimePath,
+    expectedPort: options.expectedPort,
+  })?.token;
+  if (fromRuntime) return fromRuntime;
+
+  const tokenCandidates: string[] = [];
+  if (options.tokenFile) tokenCandidates.push(options.tokenFile);
+  tokenCandidates.push(path.join(process.cwd(), '.flowcyto-ws.token'));
+  const rtPath = options.runtimePath ?? process.env.FLOWCYTO_WS_RUNTIME_FILE;
+  if (rtPath && rtPath.trim().length > 0) {
+    tokenCandidates.push(path.join(path.dirname(path.resolve(rtPath)), '.flowcyto-ws.token'));
+  }
+  const seen = new Set<string>();
+  for (const cand of tokenCandidates) {
+    const resolved = path.resolve(cand);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const tok = readTrustedWsTokenFile(resolved);
+    if (tok) return tok;
+  }
+  return undefined;
+}
+
+/**
  * Lightweight pure-Node RFC 6455 client helper to push a single event to `ws://127.0.0.1:47831`
  * and wait for the server's `ack` frame (used by CLI `--sync` and external MCP clients).
  */
@@ -992,6 +1087,7 @@ export async function pushWsBridgeEvent(
     wsUrl?: string;
     origin?: string;
     token?: string;
+    tokenFile?: string;
     runtimePath?: string;
     timeoutMs?: number;
   } = {},
@@ -1005,14 +1101,12 @@ export async function pushWsBridgeEvent(
   const hostHeader = formatHostForAuthority(host);
   const port = endpoint.port;
   const timeoutMs = options.timeoutMs ?? 2000;
-  const effectiveToken =
-    options.token !== undefined
-      ? options.token
-      : process.env.FLOWCYTO_WS_TOKEN ??
-        readTrustedWsBridgeRuntime({
-          runtimePath: options.runtimePath,
-          expectedPort: port,
-        })?.token;
+  const effectiveToken = discoverLocalWsToken({
+    token: options.token,
+    tokenFile: options.tokenFile,
+    runtimePath: options.runtimePath,
+    expectedPort: port,
+  });
 
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port });
@@ -1276,13 +1370,12 @@ export async function createWsBridgeOrRelay(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'EADDRINUSE') {
-      const relayToken =
-        options.token ??
-        process.env.FLOWCYTO_WS_TOKEN ??
-        readTrustedWsBridgeRuntime({
-          runtimePath: options.runtimePath,
-          expectedPort: endpoint.port,
-        })?.token;
+      const relayToken = discoverLocalWsToken({
+        token: options.token,
+        tokenFile: options.tokenFile,
+        runtimePath: options.runtimePath,
+        expectedPort: endpoint.port,
+      });
       if (!relayToken || relayToken.trim().length === 0) {
         throw new SecurityError(
           `WS bridge port ${endpoint.host}:${endpoint.port} is already in use and no verified WS token was supplied; refusing unauthenticated relay to prevent port-squatter exfiltration`,

@@ -740,6 +740,7 @@ export const TOOL_SCHEMAS = {
       postHoc: z.enum(['tukey', 'dunnett']).optional(),
       alpha: z.number().gt(0).lt(1).optional(),
       aggregateByDonor: z.boolean().optional(),
+      compositionalTransform: z.enum(['none', 'clr']).optional(),
       designSource: z.enum(['user_confirmed', 'inferred_from_filename']).optional(),
     })
     .strict(),
@@ -1761,13 +1762,26 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         applyToWorkspace: input.applyToWorkspace,
         runComparison: input.runComparison,
         channels: input.channels,
+        baselineIds: input.baselineIds,
+        treatmentIds: input.treatmentIds,
+        baselinePattern: input.baselinePattern,
+        treatmentPattern: input.treatmentPattern,
+        excludeQc: input.excludeQc,
       });
       if (input.applyToWorkspace !== false) {
         recordProvenance(
           ctx,
           'analyze_study',
           `Analyzed ${result.samples.length} sample(s): ${result.gateCount} gates, QC ${result.qc?.passed ? 'PASS' : 'WARN'}`,
-          { templateId: input.templateId, minGoodFraction: input.minGoodFraction },
+          {
+            templateId: input.templateId,
+            minGoodFraction: input.minGoodFraction,
+            ...(input.baselineIds ? { baselineIds: input.baselineIds } : {}),
+            ...(input.treatmentIds ? { treatmentIds: input.treatmentIds } : {}),
+            ...(input.baselinePattern ? { baselinePattern: input.baselinePattern } : {}),
+            ...(input.treatmentPattern ? { treatmentPattern: input.treatmentPattern } : {}),
+            ...(input.excludeQc !== undefined ? { excludeQc: input.excludeQc } : {}),
+          },
         );
       }
       return result;
@@ -2358,6 +2372,15 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         transforms: ctx.workspace.transforms,
       });
       const metadata = used.map((r, i) => ({ ...r, sampleId: entries[i].id }));
+      let featureParentIds: Record<string, string | null> | undefined;
+      if (metric === 'pctParent' || metric === 'pctTotal') {
+        const gateParentById = new Map(ctx.workspace.gates.map((g) => [g.id, g.parentId ?? null]));
+        featureParentIds = {};
+        for (const f of features) {
+          featureParentIds[f.feature] =
+            metric === 'pctTotal' ? '__total__' : (gateParentById.get(f.gateId) ?? null);
+        }
+      }
       const suite = runCohortStatisticalSuite(features, metadata, {
         design: input.design,
         baselineCondition: input.baselineCondition,
@@ -2365,6 +2388,9 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
         nonParametric: input.nonParametric,
         postHoc: input.postHoc,
         alpha: input.alpha,
+        aggregateByDonor: input.aggregateByDonor,
+        compositionalTransform: input.compositionalTransform,
+        featureParentIds,
       });
       recordProvenance(
         ctx,
@@ -2379,6 +2405,8 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           nonParametric: input.nonParametric,
           postHoc: input.postHoc,
           alpha: input.alpha,
+          aggregateByDonor: input.aggregateByDonor ?? true,
+          ...(input.compositionalTransform ? { compositionalTransform: input.compositionalTransform } : {}),
           designSource: input.designSource ?? 'user_confirmed',
         },
       );

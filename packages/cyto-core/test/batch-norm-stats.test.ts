@@ -476,15 +476,16 @@ describe('Two-group tests', () => {
     expect(r.nPairs).toBe(10);
   });
 
-  it('mannWhitneyU matches wilcox.test for exact, tied and large samples', () => {
+  it('mannWhitneyU matches exact permutation (small untied & tied) and normal-approx (large) samples', () => {
     const exact = mannWhitneyU(SMALL, LARGE);
     expect(exact).toMatchObject({ u: 0, method: 'exact', medianA: 13.9, medianB: 22 });
     near(exact.pValue, 0.00252525252525253);
     // Smallest attainable two-sided p at n = 3 vs 3 is 2 / choose(6, 3)
     near(mannWhitneyU([1, 2, 3], [4, 5, 6]).pValue, 0.1);
+    // Small-n tied data (n1 + n2 = 20 <= 24) uses exact conditional permutation DP (matches scipy PermutationMethod)
     const tied = mannWhitneyU(SLEEP_1, SLEEP_2);
-    expect(tied).toMatchObject({ u: 25.5, method: 'normal-approximation' });
-    near(tied.pValue, 0.0693275754336266);
+    expect(tied).toMatchObject({ u: 25.5, method: 'exact' });
+    near(tied.pValue, 0.0658165364047717);
     const x = Array.from({ length: 60 }, (_, i) => (((i + 1) * 1.37) % 7) + (i + 1) / 100);
     const y = Array.from({ length: 55 }, (_, i) => (((i + 1) * 2.11) % 7) + (i + 1) / 130);
     const large = mannWhitneyU(x, y);
@@ -492,17 +493,48 @@ describe('Two-group tests', () => {
     near(large.pValue, 0.701329521827318);
   });
 
-  it('wilcoxonSignedRank matches wilcox.test(paired = TRUE)', () => {
+  it('wilcoxonSignedRank matches exact sign-flip DP for small untied & tied samples', () => {
     // Hollander & Wolfe depression data from ?wilcox.test
     const first = [1.83, 0.5, 1.62, 2.48, 1.68, 1.88, 1.55, 3.06, 1.3];
     const second = [0.878, 0.647, 0.598, 2.05, 1.06, 1.29, 1.06, 3.14, 1.29];
     const exact = wilcoxonSignedRank(first, second);
     expect(exact).toMatchObject({ w: 40, nNonZero: 9, method: 'exact' });
     near(exact.pValue, 0.0390625);
-    // One zero difference plus ties
+    // One zero difference plus ties (nNonZero = 9 <= 20): exact conditional sign-flip DP = 2 / 2^9
     const tied = wilcoxonSignedRank(SLEEP_1, SLEEP_2);
-    expect(tied).toMatchObject({ w: 0, nNonZero: 9, method: 'normal-approximation' });
-    near(tied.pValue, 0.00909069801592506);
+    expect(tied).toMatchObject({ w: 0, nNonZero: 9, method: 'exact' });
+    near(tied.pValue, 0.00390625);
+  });
+
+  it('R09-P0-2 & R09-P1-3: prevents small-n tied p<0.05 fabrication, guards float-equality noise, and rejects n=1 groups', () => {
+    // Exact tied Mann-Whitney U never falls below combinatorial lower bound 2 / C(n1+n2, n1)
+    const mw33 = mannWhitneyU([1, 1, 1], [0, 0, 0]);
+    expect(mw33.method).toBe('exact');
+    near(mw33.pValue, 0.1, 1e-14);
+    near(mannWhitneyU([1, 1], [0, 0]).pValue, 1 / 3, 1e-14);
+    near(mannWhitneyU([1, 1, 2], [0, 0, 1]).pValue, 0.3, 1e-14);
+    near(mannWhitneyU([0, 0, 0, 5, 10], [0, 0, 0, 0, 0]).pValue, 4 / 9, 1e-14);
+
+    // Exact tied Wilcoxon never falls below combinatorial lower bound 2 / 2^n
+    const w5 = wilcoxonSignedRank([10, 10, 10, 10, 10], [0, 0, 0, 0, 0]);
+    expect(w5.method).toBe('exact');
+    near(w5.pValue, 0.0625, 1e-14);
+    near(wilcoxonSignedRank([1, 1, 1, 1], [0, 0, 0, 0]).pValue, 0.125, 1e-14);
+
+    // Float-equality guard: rep(0.1 + 0.2, 6) vs rep(0.3, 6) must treat all differences as exact zero
+    const floatEq = wilcoxonSignedRank(Array(6).fill(0.1 + 0.2), Array(6).fill(0.3));
+    expect(floatEq).toMatchObject({ w: null, pValue: null, nNonZero: 0, medianDiff: 0 });
+    // ULP-jittered constant differences [1.1..6.6] vs [1.0..6.5] snap to exact 6-way tie (p = 2/64)
+    const ulpTie = wilcoxonSignedRank([1.1, 2.2, 3.3, 4.4, 5.5, 6.6], [1.0, 2.1, 3.2, 4.3, 5.4, 6.5]);
+    expect(ulpTie.method).toBe('exact');
+    near(ulpTie.pValue, 0.03125, 1e-14);
+
+    // R09-P1-3: unreplicated n=1 groups/pairs return null instead of polluting FDR
+    expect(mannWhitneyU([1], [2])).toMatchObject({ u: null, pValue: null });
+    expect(mannWhitneyU([1], [2, 3])).toMatchObject({ u: null, pValue: null });
+    expect(wilcoxonSignedRank([5], [1])).toMatchObject({ w: null, pValue: null, nNonZero: 1 });
+    expect(kruskalWallis({ A: [1], B: [2], C: [3] })).toMatchObject({ h: null, pValue: null, comparisons: [] });
+    expect(kruskalWallis({ A: [1, 2], B: [3, 4], C: [5] })).toMatchObject({ h: null, pValue: null, comparisons: [] });
   });
 
   it('negates cleanly when the groups are swapped', () => {
@@ -709,13 +741,13 @@ describe('runCohortStatisticalSuite', () => {
       runCohortStatisticalSuite(matrix, meta, { design, nonParametric }).rows[0];
     near(run('two-group-paired', false).pValue, 0.00283289019738427);
     near(run('two-group-paired', false).delta, 1.58);
-    near(run('two-group-paired', true).pValue, 0.00909069801592506);
+    near(run('two-group-paired', true).pValue, 0.00390625);
     expect(run('two-group-paired', true).effectSize).toBe(1); // every donor increased
-    near(run('two-group-unpaired', true).pValue, 0.0693275754336266);
+    near(run('two-group-unpaired', true).pValue, 0.0658165364047717);
     expect(run('two-group-unpaired', true).statistic).toBe(74.5);
   });
 
-  it('drops donors missing a condition or a value, and averages repeats', () => {
+  it('drops donors missing a condition or a value, defaults to donor aggregation, and warns when aggregateByDonor=false', () => {
     const extra = [...meta, row('c10', 'Ctrl', 'only-ctrl'), row('x', 'Stim'), row('c0b', 'Ctrl', 'd0')];
     const shifted = { ...matrix[0].valuesBySample, c10: 99, x: 99, c0: 0.2, c0b: 1.2 }; // d0 mean 0.7
     const r = runCohortStatisticalSuite(
@@ -732,8 +764,88 @@ describe('runCohortStatisticalSuite', () => {
     expect(text).toMatch(/without a donor: x/);
     expect(text).toMatch(/without both conditions: only-ctrl/);
     expect(text).toMatch(/Averaged repeated samples .*: d0/);
-    const unpaired = runCohortStatisticalSuite(matrix, extra, { design: 'two-group-unpaired' });
-    expect(unpaired.warnings.join()).toMatch(/treated as independent/);
+    // R09-P0-1: unpaired defaults to collapsing repeated donors automatically
+    const unpairedDefault = runCohortStatisticalSuite(matrix, extra, { design: 'two-group-unpaired' });
+    expect(unpairedDefault.warnings.join()).toMatch(/Averaged repeated samples .*: d0/);
+    // Explicit opt-out aggregateByDonor: false emits pseudoreplication warning
+    const unpairedOptOut = runCohortStatisticalSuite(matrix, extra, {
+      design: 'two-group-unpaired',
+      aggregateByDonor: false,
+    });
+    expect(unpairedOptOut.warnings.join()).toMatch(/treated as independent/);
+  });
+
+  it('R09-P0-3, R09-P1-3, R09-P1-5: emits compositional closure warnings + CLR support, blocks n=1 FDR pollution, and warns on empty Dunnett control', () => {
+    // 1. Compositional closure warning + CLR option
+    const compMeta: SampleMetadataRow[] = [];
+    const compFeatures = ['Sub1', 'Sub2', 'Sub3', 'Sub4'].map((feature) => ({
+      feature,
+      valuesBySample: {} as Record<string, number>,
+    }));
+    for (let i = 0; i < 6; i++) {
+      for (const cond of ['Ctrl', 'Stim']) {
+        const id = `${cond}_${i}`;
+        compMeta.push(row(id, cond));
+        const shares = cond === 'Stim' ? [50, 17, 17, 16] : [20, 30, 30, 20];
+        shares.forEach((v, j) => {
+          compFeatures[j].valuesBySample[id] = v + (i % 3) * 0.05;
+        });
+      }
+    }
+    const rawComp = runCohortStatisticalSuite(compFeatures, compMeta, {
+      design: 'two-group-unpaired',
+      baselineCondition: 'Ctrl',
+      treatmentCondition: 'Stim',
+    });
+    expect(rawComp.warnings.join('\n')).toMatch(/Compositional closure warning/i);
+    const clrComp = runCohortStatisticalSuite(compFeatures, compMeta, {
+      design: 'two-group-unpaired',
+      baselineCondition: 'Ctrl',
+      treatmentCondition: 'Stim',
+      compositionalTransform: 'clr',
+    });
+    expect(clrComp.testedFeatures).toBe(4);
+    expect(clrComp.warnings.join('\n')).not.toMatch(/Compositional closure warning/i);
+
+    // 2. R09-P1-3: n=1 sparse features never emit effectSize=+1 or pollute BH FDR
+    const fdrMeta = [
+      ...[0, 1, 2, 3].map((i) => row(`c${i}`, 'Ctrl')),
+      ...[0, 1, 2, 3].map((i) => row(`t${i}`, 'Stim')),
+    ];
+    const fdrMatrix = [
+      {
+        feature: 'RealHit',
+        valuesBySample: { c0: 10, c1: 11, c2: 12, c3: 13, t0: 50, t1: 51, t2: 52, t3: 53 },
+      },
+      ...Array.from({ length: 9 }, (_, k) => ({
+        feature: `Sparse_${k}`,
+        valuesBySample: { c0: 10, t0: 20 },
+      })),
+    ];
+    const mwSuite = runCohortStatisticalSuite(fdrMatrix, fdrMeta, {
+      design: 'two-group-unpaired',
+      nonParametric: true,
+    });
+    expect(mwSuite.testedFeatures).toBe(1);
+    expect(mwSuite.rows[0].significant).toBe(true);
+    expect(mwSuite.rows[1].pValue).toBeNull();
+    expect(mwSuite.rows[1].effectSize).toBeNull();
+
+    const kwSuite = runCohortStatisticalSuite(fdrMatrix, fdrMeta, {
+      design: 'multi-group-kruskal',
+    });
+    expect(kwSuite.testedFeatures).toBe(1);
+    expect(kwSuite.rows[0].significant).toBe(true);
+    expect(kwSuite.rows[1].pValue).toBeNull();
+    expect(kwSuite.rows[1].effectSize).toBeNull();
+
+    // 3. R09-P1-5: Dunnett with empty/all-NaN controlGroup emits clear warning instead of silent []
+    const emptyCtrlAnova = oneWayAnova(
+      { ctrl: [Number.NaN], A: [1, 2, 3], B: [4, 5, 6] },
+      { postHoc: 'dunnett', controlGroup: 'ctrl' },
+    );
+    expect(emptyCtrlAnova.comparisons).toEqual([]);
+    expect(emptyCtrlAnova.warnings?.join('\n')).toMatch(/controlGroup "ctrl" has no finite observations/);
   });
 
   it('runs multi-group designs with post-hoc comparisons', () => {

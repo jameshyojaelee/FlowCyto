@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { startHttpMcpServer, startStdioMcpServer } from './server.js';
+import { validateSafeWorkspaceRoot } from './security.js';
 import {
   createWsBridgeOrRelay,
   resolveWsBridgeEndpoint,
@@ -98,7 +99,12 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     port: wsPort,
     wsUrl: rawWsUrl,
   });
-  const workspaceRoot = rawWorkspaceRoot ?? process.cwd();
+  const allowUnsafeWorkspaceRoot =
+    boolFlags.has('--allow-unsafe-workspace-root') ||
+    process.env.FLOWCYTO_ALLOW_UNSAFE_WORKSPACE_ROOT === '1';
+  const workspaceRoot = validateSafeWorkspaceRoot(rawWorkspaceRoot ?? process.cwd(), {
+    allowUnsafeWorkspaceRoot,
+  });
   const hasEnvToken = Object.prototype.hasOwnProperty.call(process.env, 'FLOWCYTO_MCP_TOKEN');
   const token = rawToken ?? (hasEnvToken ? process.env.FLOWCYTO_MCP_TOKEN : undefined);
   const rawTokenFile = flagValues.get('--token-file');
@@ -159,6 +165,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     const srv = await startHttpMcpServer({
       port,
       workspaceRoot,
+      allowUnsafeWorkspaceRoot,
       token,
       tokenFile: effectiveTokenFile,
       wsBridge,
@@ -171,6 +178,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   } else {
     startStdioMcpServer({
       workspaceRoot,
+      allowUnsafeWorkspaceRoot,
       wsBridge,
       preloadStarterFixture,
       privacyTier,

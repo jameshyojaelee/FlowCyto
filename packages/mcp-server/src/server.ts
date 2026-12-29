@@ -45,6 +45,7 @@ import {
   type CytoToolContext,
   type CytoToolName,
   type FcsDataset,
+  type FlowCytoWorkspace,
   type FmoValidationResult,
   type GateNode,
   type NotionPlotAttachment,
@@ -53,6 +54,8 @@ import {
   type NotionReportInput,
   type OsiPopulationSampleInput,
   type PanelDiagnosticsResult,
+  type PopulationStats,
+  type SampleMetadataRow,
   type SpectralUnmixingModel,
 } from '@flowcyto/cyto-core';
 import {
@@ -73,6 +76,7 @@ import {
   resolveCanonicalPath,
   resolveSafeWorkspacePath,
   SecurityError,
+  validateSafeWorkspaceRoot,
   verifyBearerToken,
   writeSecretFile0600,
 } from './security.js';
@@ -102,6 +106,8 @@ export type PrivacyTier = 'summary_only' | 'open_local_default';
 
 export interface McpServerOptions {
   workspaceRoot?: string;
+  /** Explicit opt-in allowing broad roots such as `/` or `os.homedir()` (blocked by default). */
+  allowUnsafeWorkspaceRoot?: boolean;
   wsBridge?: WsBridgeBroadcaster;
   preloadStarterFixture?: boolean;
   notionFetch?: typeof fetch;
@@ -708,7 +714,7 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       filePath: { type: 'string' },
       fmoChannels: { type: 'array', items: { type: 'string' } },
       marginWarnFraction: { type: 'number', minimum: 0, maximum: 1 },
-      ssmWarnThreshold: { type: 'number' },
+      ssmWarnThreshold: { type: 'number', exclusiveMinimum: 0 },
     },
   },
   notion_export: {
@@ -811,6 +817,11 @@ export const TOOL_JSON_SCHEMAS: Record<CytoToolName, Record<string, unknown>> = 
       postHoc: { type: 'string', enum: ['tukey', 'dunnett'], description: 'Parametric multi-group-anova only (default tukey)' },
       alpha: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1 },
       aggregateByDonor: { type: 'boolean' },
+      compositionalTransform: {
+        type: 'string',
+        enum: ['none', 'clr'],
+        description: 'Optional centered log-ratio (clr) transform for compositional percentage metrics',
+      },
       designSource: {
         type: 'string',
         enum: ['user_confirmed', 'inferred_from_filename'],
@@ -1375,24 +1386,68 @@ function isPositiveGateOnAxis(gate: GateNode, axis: 'x' | 'y'): boolean {
   return true;
 }
 
+const SUMMARY_ONLY_MIN_K_ANONYMITY = 5;
+
+function redactPopulationStatsForSummaryOnly(
+  stats: readonly PopulationStats[],
+  numericPlaceholder: null | number = null,
+): Array<Record<string, unknown>> {
+  return stats.map((row) => {
+    if (row.count > 0 && row.count < SUMMARY_ONLY_MIN_K_ANONYMITY) {
+      const redactedChannels: Record<string, unknown> = {};
+      for (const [chName, chStats] of Object.entries(row.channels)) {
+        redactedChannels[chName] = {
+          ...chStats,
+          mean: numericPlaceholder,
+          median: numericPlaceholder,
+          gMFI: numericPlaceholder,
+          sd: numericPlaceholder,
+          rSD: numericPlaceholder,
+          cv: numericPlaceholder,
+          rCV: numericPlaceholder,
+        };
+      }
+      return {
+        ...row,
+        channels: redactedChannels,
+        kAnonymitySuppressed: true,
+      };
+    }
+    return row as unknown as Record<string, unknown>;
+  });
+}
+
 function inferFmoChannel(fmoDs: FcsDataset, refDs: FcsDataset): string | undefined {
   const stem = fmoDs.sampleName.replace(/\.(fcs|lmd)$/i, '');
-  const afterFmo = stem.replace(/^.*FMO[-_\s]?/i, '');
-  const parts = afterFmo.split(/[-_/\s]+/).filter(Boolean);
-  for (const part of parts) {
-    const idx = resolveChannelIndex(refDs, part);
-    if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
-      return refDs.channels[idx].name;
+  const tryTokens = (segment: string): string | undefined => {
+    const parts = segment.split(/[-_/\s]+/).filter((p) => p.length > 0 && p.toLowerCase() !== 'fmo');
+    // Try hyphenated marker/fluorophore pairs first (e.g. PD-1, HLA-DR, PE-Cy7, BV605-A)
+    for (let i = 0; i < parts.length - 1; i++) {
+      const pair = `${parts[i]}-${parts[i + 1]}`;
+      const idx = resolveChannelIndex(refDs, pair);
+      if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
+        return refDs.channels[idx].name;
+      }
     }
-  }
-  const allParts = stem.split(/[^a-zA-Z0-9]+/).filter((p) => p.length >= 2 && p.toLowerCase() !== 'fmo');
-  for (const part of allParts) {
-    const idx = resolveChannelIndex(refDs, part);
-    if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
-      return refDs.channels[idx].name;
+    for (const part of parts) {
+      const idx = resolveChannelIndex(refDs, part);
+      if (idx >= 0 && !refDs.channels[idx].isScatterOrTime) {
+        return refDs.channels[idx].name;
+      }
     }
+    return undefined;
+  };
+  const afterMatch = /(?:^|[\s_/-])FMO(?:[\s_/-]+(.*))$/i.exec(stem);
+  if (afterMatch?.[1]) {
+    const hit = tryTokens(afterMatch[1]);
+    if (hit) return hit;
   }
-  return undefined;
+  const beforeMatch = /^(.*?)[\s_/-]+FMO(?:$|[\s_/-])/i.exec(stem);
+  if (beforeMatch?.[1]) {
+    const hit = tryTokens(beforeMatch[1]);
+    if (hit) return hit;
+  }
+  return tryTokens(stem);
 }
 
 function readPngDimensions(bytes: Uint8Array): { width: number; height: number } {
@@ -1728,6 +1783,8 @@ export class FlowCytoMcpEngine {
   >();
   /** Maps derived (pre-compensated / pre-unmixed) datasets reloaded from workspace back to their raw source FcsDataset. */
   private readonly derivedRawDatasets = new WeakMap<FcsDataset, FcsDataset>();
+  /** Deterministic session-scoped pseudonyms (`Donor_1`, `Donor_2`, ...) for `summary_only` redaction. */
+  private readonly summaryDonorPseudonyms = new Map<string, string>();
   private connectedClient: {
     clientId: string;
     clientName: string;
@@ -1736,7 +1793,9 @@ export class FlowCytoMcpEngine {
   } | null = null;
 
   constructor(options: McpServerOptions = {}) {
-    this.workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
+    this.workspaceRoot = validateSafeWorkspaceRoot(options.workspaceRoot ?? process.cwd(), {
+      allowUnsafeWorkspaceRoot: options.allowUnsafeWorkspaceRoot,
+    });
     this.wsBridge = options.wsBridge;
     this.notionFetch = options.notionFetch;
     this.maxCachedDatasets = Math.max(
@@ -2179,16 +2238,114 @@ export class FlowCytoMcpEngine {
     };
   }
 
+  private pseudonymizeDonorForSummaryOnly(donor: string): string {
+    const trimmed = donor.trim();
+    if (!trimmed) return donor;
+    const existing = this.summaryDonorPseudonyms.get(trimmed);
+    if (existing) return existing;
+    const alias = `Donor_${this.summaryDonorPseudonyms.size + 1}`;
+    this.summaryDonorPseudonyms.set(trimmed, alias);
+    return alias;
+  }
+
+  private scrubSummaryOnlyDonorsInWarnings(
+    warnings: unknown,
+    rawDonors: Iterable<string>,
+  ): unknown {
+    if (!Array.isArray(warnings)) return warnings;
+    const replacements: Array<[string, string]> = [];
+    const seen = new Set<string>();
+    for (const d of rawDonors) {
+      const trimmed = d.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      replacements.push([trimmed, this.pseudonymizeDonorForSummaryOnly(trimmed)]);
+    }
+    for (const [raw, alias] of this.summaryDonorPseudonyms.entries()) {
+      if (!seen.has(raw)) {
+        seen.add(raw);
+        replacements.push([raw, alias]);
+      }
+    }
+    if (replacements.length === 0) return warnings;
+    replacements.sort((a, b) => b[0].length - a[0].length);
+    return warnings.map((w) => {
+      if (typeof w !== 'string') return w;
+      let out = w;
+      for (const [raw, alias] of replacements) {
+        if (out.includes(raw)) out = out.replaceAll(raw, alias);
+      }
+      return out;
+    });
+  }
+
+  private getSafeSampleName(ds: FcsDataset, fallbackKey?: string): string {
+    if (this.privacyTier !== 'summary_only') return ds.sampleName;
+    const name = ds.sampleName.trim();
+    const kw = ds.keywords ?? {};
+    const sensitiveVals = new Set<string>();
+    for (const [k, v] of Object.entries(kw)) {
+      if (SENSITIVE_FCS_KEYWORD_RE.test(k) && typeof v === 'string' && v.trim().length > 0) {
+        sensitiveVals.add(v.trim());
+      }
+    }
+    const smno = typeof kw.$SMNO === 'string' ? kw.$SMNO.trim() : '';
+    const fil = typeof kw.$FIL === 'string' ? kw.$FIL.trim() : '';
+    const leakedFromSensitive =
+      sensitiveVals.has(name) ||
+      (!fil && smno.length > 0 && name.includes(smno));
+    if (!leakedFromSensitive) return ds.sampleName;
+    if (fallbackKey) {
+      const base = path.basename(fallbackKey);
+      if (base && !sensitiveVals.has(base) && (!smno || !base.includes(smno))) {
+        return base;
+      }
+    }
+    return '[REDACTED_SUMMARY_ONLY]';
+  }
+
+  private redactSampleMetadataForSummaryOnly(
+    metadata: readonly SampleMetadataRow[] | undefined,
+  ): SampleMetadataRow[] | undefined {
+    if (!metadata) return undefined;
+    return metadata.map((m) => ({
+      ...m,
+      ...(m.donor ? { donor: this.pseudonymizeDonorForSummaryOnly(m.donor) } : {}),
+    }));
+  }
+
+  private redactWorkspaceForSummaryOnly(ws: FlowCytoWorkspace): FlowCytoWorkspace {
+    return {
+      ...ws,
+      ...(ws.description ? { description: '[REDACTED_SUMMARY_ONLY]' } : {}),
+      samples: ws.samples.map((s) => {
+        const ds = this.context.datasets.get(s.id);
+        const safeName = ds ? this.getSafeSampleName(ds, s.id) : s.name;
+        return {
+          ...s,
+          name: safeName,
+          ...(s.filePath ? { filePath: path.basename(s.filePath) } : {}),
+        };
+      }),
+      ...(ws.sampleMetadata
+        ? { sampleMetadata: this.redactSampleMetadataForSummaryOnly(ws.sampleMetadata) }
+        : {}),
+    };
+  }
+
   /** Normalize compensated/unmixed data, then copy the outputs from that temporary context into the session. */
   private executeBatchNormalize(args: Record<string, unknown>): unknown {
     const inPlace = Boolean(args.inPlace);
-    const requestedOutCount = Array.isArray(args.sampleIds)
-      ? new Set(args.sampleIds.filter((s): s is string => typeof s === 'string')).size
-      : args.sampleBatchMap && typeof args.sampleBatchMap === 'object'
-        ? Object.keys(args.sampleBatchMap as Record<string, unknown>).length
-        : 0;
-    if (!inPlace && requestedOutCount > 0) {
-      this.assertCohortFitsCap(requestedOutCount, 'batch_normalize');
+    const requestedTargetIds = Array.isArray(args.sampleIds)
+      ? [...new Set(args.sampleIds.filter((s): s is string => typeof s === 'string' && s.length > 0))]
+      : args.sampleBatchMap && typeof args.sampleBatchMap === 'object' && !Array.isArray(args.sampleBatchMap)
+        ? Object.keys(args.sampleBatchMap as Record<string, unknown>)
+        : [];
+    if (!inPlace && requestedTargetIds.length > 0) {
+      const netNewOutputs = requestedTargetIds.filter(
+        (id) => !this.context.datasets.has(`${id}_norm`),
+      ).length;
+      this.assertCohortFitsCap(this.context.datasets.size + netNewOutputs, 'batch_normalize');
     }
 
     const evalCtx = this.buildCompensatedContext();
@@ -2199,12 +2356,18 @@ export class FlowCytoMcpEngine {
     const outputIds = result.normalizedSamples.map((s) => s.outputSampleId);
     if (outputIds.length === 0) return result;
 
-    this.assertCohortFitsCap(outputIds.length, 'batch_normalize');
+    if (!inPlace) {
+      const netNew = outputIds.filter((id) => !this.context.datasets.has(id)).length;
+      this.assertCohortFitsCap(this.context.datasets.size + netNew, 'batch_normalize');
+    }
     if (this.activeCallProtectedKeys) {
-      this.activeCallProtectedKeys = new Set(outputIds);
+      for (const id of outputIds) this.activeCallProtectedKeys.add(id);
     }
 
-    for (const id of outputIds) this.putDataset(id, evalCtx.datasets.get(id)!);
+    for (const id of outputIds) {
+      this.putDataset(id, evalCtx.datasets.get(id)!);
+      this.cohortPinnedSampleIds.add(id);
+    }
     result.warnings.push(
       'Normalized events exist only in this session. The workspace saves the model, not the events: after load_workspace, run batch_normalize again.',
     );
@@ -2584,18 +2747,25 @@ export class FlowCytoMcpEngine {
         gates: ws.gates,
         workspace: ws,
       });
+      const safeWarnings =
+        this.privacyTier === 'summary_only'
+          ? warnings.map((w) =>
+              w.replace(/"([^"]*[\\/][^"]+)"/g, (_, p: string) => `"${path.basename(p)}"`),
+            )
+          : warnings;
       return {
-        filePath: relPath,
+        filePath: this.privacyTier === 'summary_only' ? path.basename(relPath) : relPath,
         name: ws.name,
         gateCount: ws.gates.length,
         sampleCount: ws.samples.length,
         reloadedSampleCount: this.context.datasets.size,
         reloadedSamples: reloadedSamples.filter((id) => this.context.datasets.has(id)),
         ...(cacheWarning ? { cacheWarning } : {}),
-        warnings,
+        warnings: safeWarnings,
         compensationMatrixCount: ws.compensationMatrices.length,
         unmixingModelCount: ws.unmixingModels.length,
-        workspace: ws,
+        workspace:
+          this.privacyTier === 'summary_only' ? this.redactWorkspaceForSummaryOnly(ws) : ws,
       };
     }
 
@@ -3953,10 +4123,12 @@ export class FlowCytoMcpEngine {
               }
               rawResult = verifyRes;
             } else if (toolName === 'diagnose_panel') {
-              const { key: diagKey, dataset: rawDs } = this.resolveDatasetEntry(args.sampleId);
+              const parsedDiag = TOOL_SCHEMAS.diagnose_panel.parse(args);
+              const { key: diagKey, dataset: rawDs } = this.resolveDatasetEntry(parsedDiag.sampleId);
               const { dataset: evalDs, compensated, compMatrix, unmixed, unmixingModel } =
                 this.getEvaluatedDataset(rawDs, diagKey);
-              if (!Array.isArray(args.fmoChannels) || args.fmoChannels.length === 0) {
+              let fmoChannels = parsedDiag.fmoChannels;
+              if (!fmoChannels || fmoChannels.length === 0) {
                 const autoFmo: string[] = [];
                 for (const [, cand] of this.context.datasets.entries()) {
                   if (classifySampleRole(cand) === 'fmo') {
@@ -3964,11 +4136,8 @@ export class FlowCytoMcpEngine {
                     if (ch) autoFmo.push(ch);
                   }
                 }
-                if (autoFmo.length > 0) args.fmoChannels = autoFmo;
+                if (autoFmo.length > 0) fmoChannels = autoFmo;
               }
-              const fmoChannels = Array.isArray(args.fmoChannels)
-                ? (args.fmoChannels as string[])
-                : undefined;
               const qc = runTimeSeriesQc(rawDs);
               rawResult = sanitizeDiagnostics(
                 diagnosePanel(evalDs, {
@@ -3976,6 +4145,8 @@ export class FlowCytoMcpEngine {
                   model: unmixed && unmixingModel ? unmixingModel : undefined,
                   transforms: this.context.workspace.transforms,
                   fmoChannels,
+                  marginWarnFraction: parsedDiag.marginWarnFraction,
+                  ssmWarnThreshold: parsedDiag.ssmWarnThreshold,
                   qc,
                 }),
               );
@@ -4037,7 +4208,7 @@ export class FlowCytoMcpEngine {
                   if (!rawSha256) allHaveDiskRawSha = false;
                   handoffSamples.push({
                     sampleId: sKey,
-                    sampleName: evalInfo.dataset.sampleName,
+                    sampleName: this.getSafeSampleName(evalInfo.dataset, sKey),
                     dataset: evalInfo.dataset,
                     rawDataset: trueRawDs,
                     ...(rawSha256 ? { rawSha256 } : {}),
@@ -4053,11 +4224,15 @@ export class FlowCytoMcpEngine {
                   resolvedSamples.length === 1
                     ? resolvedSamples[0].transforms
                     : this.context.workspace.transforms;
+                const effectiveHandoffMetadata =
+                  this.privacyTier === 'summary_only'
+                    ? this.redactSampleMetadataForSummaryOnly(this.context.workspace.sampleMetadata)
+                    : this.context.workspace.sampleMetadata;
                 const bundle = exportOsiPopulationHandoffV2({
                   samples: handoffSamples,
                   gates: primaryGates,
                   transforms: primaryTransforms,
-                  sampleMetadata: this.context.workspace.sampleMetadata,
+                  sampleMetadata: effectiveHandoffMetadata,
                   studyTitle: parsedStats.studyTitle ?? this.context.workspace.name,
                   qcFilterApplied: Boolean(parsedStats.excludeQc),
                   compensation: activeComp,
@@ -4070,6 +4245,10 @@ export class FlowCytoMcpEngine {
                   // Never let caller-supplied rawInputSha256s overwrite verified on-disk FCS SHA-256s
                   rawInputSha256s: allHaveDiskRawSha ? undefined : parsedStats.rawInputSha256s,
                 });
+                const returnedStats =
+                  this.privacyTier === 'summary_only'
+                    ? redactPopulationStatsForSummaryOnly(handoffSamples[0]?.stats ?? [])
+                    : (handoffSamples[0]?.stats ?? []);
                 rawResult = {
                   format: 'osi-handoff-v2',
                   sampleName: handoffSamples[0]?.sampleName ?? 'Sample',
@@ -4079,7 +4258,7 @@ export class FlowCytoMcpEngine {
                   envelopeSha256: bundle.envelopeSha256,
                   table: bundle.table,
                   csv: bundle.csv,
-                  stats: handoffSamples[0]?.stats ?? [],
+                  stats: returnedStats,
                 };
               } else {
                 const { key: statsKey, dataset: rawDs } = this.resolveDatasetEntry(parsedStats.sampleId);
@@ -4199,6 +4378,16 @@ export class FlowCytoMcpEngine {
               toolName === 'apply_template' ||
               (toolName === 'gate' && (args.action === 'evaluate' || args.action === 'check_fmo'))
             ) {
+              if (
+                toolName === 'cohort_highdim' &&
+                this.privacyTier === 'summary_only' &&
+                args.includeEventData === true
+              ) {
+                throw new SecurityError(
+                  'PRIVACY_TIER_VIOLATION: cohort_highdim(includeEventData=true) is disallowed under privacyTier="summary_only" to prevent single-cell event reconstruction; omit includeEventData or set privacyTier="open_local_default"',
+                  403,
+                );
+              }
               const evalCtx = this.buildCompensatedContext();
               rawResult = executeCytoTool(toolName, args, evalCtx);
               if (toolName === 'notion_export' && rawResult && typeof rawResult === 'object') {
@@ -4580,12 +4769,18 @@ export class FlowCytoMcpEngine {
               }
             } else {
               if (toolName === 'convert') {
-                const inlineSize =
-                  rawResult?.bytes instanceof Uint8Array
-                    ? rawResult.bytes.byteLength
-                    : typeof rawResult?.content === 'string'
-                      ? Buffer.byteLength(rawResult.content, 'utf8')
-                      : 0;
+                let inlineSize = 0;
+                if (rawResult?.bytes instanceof Uint8Array) {
+                  inlineSize = rawResult.bytes.byteLength;
+                } else if (typeof rawResult?.content === 'string') {
+                  inlineSize = Buffer.byteLength(rawResult.content, 'utf8');
+                } else if (rawResult?.bundle && typeof rawResult.bundle === 'object') {
+                  const bundle = rawResult.bundle as Record<string, unknown>;
+                  for (const val of Object.values(bundle)) {
+                    if (typeof val === 'string') inlineSize += Buffer.byteLength(val, 'utf8');
+                    else if (val instanceof Uint8Array) inlineSize += val.byteLength;
+                  }
+                }
                 if (inlineSize > MAX_INLINE_CONVERT_BYTES) {
                   throw new Error(
                     `Inline convert output (${inlineSize} bytes) exceeds ${MAX_INLINE_CONVERT_BYTES} byte cap; supply "outPath" to write directly to disk`,
@@ -4596,12 +4791,122 @@ export class FlowCytoMcpEngine {
                 toolName === 'inspect' &&
                 this.privacyTier === 'summary_only' &&
                 rawResult &&
+                typeof rawResult === 'object'
+              ) {
+                const { key: inspKey, dataset: inspDs } = this.resolveDatasetEntry(args.sampleId);
+                rawResult = {
+                  ...rawResult,
+                  sampleName: this.getSafeSampleName(inspDs, inspKey),
+                  ...(rawResult.keywords
+                    ? { keywords: redactSensitiveFcsKeywords(rawResult.keywords as Record<string, string>) }
+                    : {}),
+                };
+              }
+              if (
+                toolName === 'stats' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
                 typeof rawResult === 'object' &&
-                rawResult.keywords
+                rawResult.format !== 'osi-handoff-v2' &&
+                Array.isArray(rawResult.stats)
+              ) {
+                const { key: stKey, dataset: stDs } = this.resolveDatasetEntry(args.sampleId);
+                const safeSampleName = this.getSafeSampleName(stDs, stKey);
+                const rawStats = rawResult.stats as PopulationStats[];
+                const redactedStats = redactPopulationStatsForSummaryOnly(rawStats, null);
+                const fmt = typeof rawResult.format === 'string' ? rawResult.format : 'json';
+                let safeText = rawResult.text;
+                if (fmt === 'csv' || fmt === 'tsv') {
+                  const nanStats = redactPopulationStatsForSummaryOnly(
+                    rawStats,
+                    Number.NaN,
+                  ) as unknown as PopulationStats[];
+                  safeText = exportStatsTable(nanStats, fmt, safeSampleName);
+                } else if (fmt === 'prism') {
+                  const nanStats = redactPopulationStatsForSummaryOnly(
+                    rawStats,
+                    Number.NaN,
+                  ) as unknown as PopulationStats[];
+                  safeText = exportPrismPzfx([
+                    { groupName: 'All Samples', samples: [{ sampleName: safeSampleName, stats: nanStats }] },
+                  ]);
+                }
+                rawResult = {
+                  ...rawResult,
+                  sampleName: safeSampleName,
+                  ...(safeText !== undefined ? { text: safeText } : {}),
+                  stats: redactedStats,
+                };
+              }
+              if (
+                toolName === 'cohort_stats' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
+                typeof rawResult === 'object'
+              ) {
+                const rawDonors: string[] = [];
+                const samplesArr = Array.isArray(rawResult.samples)
+                  ? (rawResult.samples as Array<{ sampleId: string; condition: string; donor?: string }>).map(
+                      (s) => {
+                        if (s.donor) rawDonors.push(s.donor);
+                        return {
+                          ...s,
+                          ...(s.donor
+                            ? { donor: this.pseudonymizeDonorForSummaryOnly(s.donor) }
+                            : {}),
+                        };
+                      },
+                    )
+                  : rawResult.samples;
+                rawResult = {
+                  ...rawResult,
+                  samples: samplesArr,
+                  warnings: this.scrubSummaryOnlyDonorsInWarnings(rawResult.warnings, rawDonors),
+                };
+              }
+              if (
+                toolName === 'cohort_highdim' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
+                typeof rawResult === 'object'
+              ) {
+                const rawDonors: string[] = [];
+                const summaries = Array.isArray(rawResult.sampleSummaries)
+                  ? (rawResult.sampleSummaries as Array<Record<string, unknown>>).map((s) => {
+                      const d = typeof s.donor === 'string' ? s.donor : undefined;
+                      if (d) rawDonors.push(d);
+                      const sid = typeof s.sampleId === 'string' ? s.sampleId : undefined;
+                      const ds = sid ? this.context.datasets.get(sid) : undefined;
+                      return {
+                        ...s,
+                        ...(ds ? { sampleName: this.getSafeSampleName(ds, sid) } : {}),
+                        ...(d ? { donor: this.pseudonymizeDonorForSummaryOnly(d) } : {}),
+                      };
+                    })
+                  : rawResult.sampleSummaries;
+                const { eventData: _strippedEventData, ...restHighDim } = rawResult as Record<
+                  string,
+                  unknown
+                >;
+                rawResult = {
+                  ...restHighDim,
+                  sampleSummaries: summaries,
+                  warnings: this.scrubSummaryOnlyDonorsInWarnings(rawResult.warnings, rawDonors),
+                };
+              }
+              if (
+                toolName === 'migrate' &&
+                this.privacyTier === 'summary_only' &&
+                rawResult &&
+                typeof rawResult === 'object' &&
+                rawResult.workspace &&
+                typeof rawResult.workspace === 'object'
               ) {
                 rawResult = {
                   ...rawResult,
-                  keywords: redactSensitiveFcsKeywords(rawResult.keywords as Record<string, string>),
+                  workspace: this.redactWorkspaceForSummaryOnly(
+                    rawResult.workspace as FlowCytoWorkspace,
+                  ),
                 };
               }
               if (
@@ -4790,35 +5095,17 @@ export class FlowCytoMcpEngine {
           const uri = String(rpc.params?.uri ?? '');
           let payload: unknown;
           if (uri === 'flowcyto://workspace/current') {
-            if (this.privacyTier === 'summary_only') {
-              payload = {
-                ...this.context.workspace,
-                ...(this.context.workspace.description
-                  ? { description: '[REDACTED_SUMMARY_ONLY]' }
-                  : {}),
-                samples: this.context.workspace.samples.map((s) => ({
-                  ...s,
-                  ...(s.filePath ? { filePath: path.basename(s.filePath) } : {}),
-                })),
-                ...(this.context.workspace.sampleMetadata
-                  ? {
-                      sampleMetadata: this.context.workspace.sampleMetadata.map((m) => ({
-                        ...m,
-                        ...(m.donor ? { donor: '[REDACTED_SUMMARY_ONLY]' } : {}),
-                      })),
-                    }
-                  : {}),
-              };
-            } else {
-              payload = this.context.workspace;
-            }
+            payload =
+              this.privacyTier === 'summary_only'
+                ? this.redactWorkspaceForSummaryOnly(this.context.workspace)
+                : this.context.workspace;
           } else if (uri === 'flowcyto://workspace/summary') {
             payload = {
               name: this.context.workspace.name,
               activeSampleId: this.context.activeSampleId ?? null,
               samples: Array.from(this.context.datasets.entries()).map(([k, d]) => ({
                 sampleId: k,
-                name: d.sampleName,
+                name: this.getSafeSampleName(d, k),
                 modality: d.modality,
                 eventCount: d.eventCount,
                 channels: d.channels.map((c) => c.label),
@@ -4841,16 +5128,20 @@ export class FlowCytoMcpEngine {
             );
             const trueRawDs = this.derivedRawDatasets.get(rawDs) ?? rawDs;
             const qc = runTimeSeriesQc(trueRawDs);
+            const rawPops = computePopulationStats(dataset, resolvedSample.gates, {
+              transforms: resolvedSample.transforms,
+              rootMask: qc.mask,
+            });
             payload = {
               sampleId: key,
-              sampleName: dataset.sampleName,
+              sampleName: this.getSafeSampleName(dataset, key),
               compensated,
               qcPassed: qc.passed,
               qcGoodFraction: qc.goodEventFraction,
-              populations: computePopulationStats(dataset, resolvedSample.gates, {
-                transforms: resolvedSample.transforms,
-                rootMask: qc.mask,
-              }),
+              populations:
+                this.privacyTier === 'summary_only'
+                  ? redactPopulationStatsForSummaryOnly(rawPops)
+                  : rawPops,
             };
           } else if (uri === 'flowcyto://workspace/provenance') {
             payload = {

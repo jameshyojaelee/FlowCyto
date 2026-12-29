@@ -302,14 +302,19 @@ function isNegligible(se: number, scale: number): boolean {
   return !(se > 10 * Number.EPSILON * scale);
 }
 
-/** Midranks plus the tie term sum(t^3 - t). */
-function midranks(values: readonly number[]): { ranks: number[]; tieSum: number } {
+/** Midranks plus the tie term sum(t^3 - t). Values within `tolerance` are grouped as exact ties. */
+function midranks(values: readonly number[], tolerance = 0): { ranks: number[]; tieSum: number } {
   const order = values.map((_, i) => i).sort((i, j) => values[i] - values[j]);
   const ranks = new Array<number>(values.length);
   let tieSum = 0;
   for (let i = 0; i < order.length; ) {
-    let j = i;
-    while (j < order.length && values[order[j]] === values[order[i]]) j++;
+    let j = i + 1;
+    if (tolerance > 0) {
+      // Group consecutive values within tolerance of the group anchor (handles IEEE-754 subtraction jitter)
+      while (j < order.length && values[order[j]] - values[order[i]] <= tolerance) j++;
+    } else {
+      while (j < order.length && values[order[j]] === values[order[i]]) j++;
+    }
     for (let r = i; r < j; r++) ranks[order[r]] = (i + 1 + j) / 2;
     const t = j - i;
     tieSum += t * t * t - t;
@@ -317,6 +322,11 @@ function midranks(values: readonly number[]): { ranks: number[]; tieSum: number 
   }
   return { ranks, tieSum };
 }
+
+/** Exact conditional permutation DP is used for tied Mann-Whitney up to this total N (n1 + n2). */
+const EXACT_TIED_MW_LIMIT = 24;
+/** Exact conditional sign-flip DP is used for tied/zero-dropped Wilcoxon up to this nNonZero. */
+const EXACT_TIED_WILCOXON_LIMIT = 20;
 
 /** Two-sided p from an integer-valued null distribution given as counts per value. */
 function exactTwoSided(counts: Float64Array, observed: number): number {
@@ -432,7 +442,13 @@ export function pairedTTest(a: number[], b: number[]): PairedTTestResult {
   const sdDiff = Math.sqrt(sumSquares(diffs, meanDiff) / (nPairs - 1));
   const se = sdDiff / Math.sqrt(nPairs);
   // Rounding in a - b scales with the inputs, not with the difference.
-  const scale = Math.max(...a.map((v, i) => (Number.isFinite(v - b[i]) ? Math.abs(v) : 0)));
+  let scale = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (Number.isFinite(a[i] - b[i])) {
+      const m = Math.max(Math.abs(a[i]), Math.abs(b[i]));
+      if (m > scale) scale = m;
+    }
+  }
   if (isNegligible(se, Math.max(scale, Math.abs(meanDiff)))) return { ...result, sdDiff };
   const t = meanDiff / se;
   return {
@@ -459,8 +475,10 @@ export interface MannWhitneyResult {
 }
 
 /**
- * Mann-Whitney U test with R's wilcox.test defaults: exact when both groups have fewer than 50
- * values and there are no ties, otherwise the tie-corrected normal approximation.
+ * Mann-Whitney U test: requires at least 2 finite observations per group (`nx >= 2 && ny >= 2`).
+ * Uses exact untied DP when both groups have fewer than 50 values without ties, exact conditional
+ * permutation DP over the observed midranks when ties exist and `nx + ny <= 24`, and the tie- and
+ * continuity-corrected normal approximation for larger tied samples.
  */
 export function mannWhitneyU(a: number[], b: number[]): MannWhitneyResult {
   const x = finite(a);
@@ -478,7 +496,7 @@ export function mannWhitneyU(a: number[], b: number[]): MannWhitneyResult {
   };
   const nx = x.length;
   const ny = y.length;
-  if (nx === 0 || ny === 0) return result;
+  if (nx < 2 || ny < 2) return result;
   const total = nx + ny;
   const { ranks, tieSum } = midranks([...x, ...y]);
   const u = ranks.slice(0, nx).reduce((s, r) => s + r, 0) - (nx * (nx + 1)) / 2;
@@ -486,20 +504,42 @@ export function mannWhitneyU(a: number[], b: number[]): MannWhitneyResult {
   if (!(variance > 0)) return { ...result, u };
   const centered = u - (nx * ny) / 2;
   const z = (centered - Math.sign(centered) * 0.5) / Math.sqrt(variance);
-  if (tieSum > 0 || nx >= EXACT_LIMIT || ny >= EXACT_LIMIT) {
-    return { ...result, u, z, pValue: normalTwoSided(z), method: 'normal-approximation' };
+
+  if (tieSum === 0 && nx < EXACT_LIMIT && ny < EXACT_LIMIT) {
+    // counts[m][s]: subsets of size m from ranks 1..r whose U statistic is s
+    const counts = Array.from({ length: nx + 1 }, () => new Float64Array(nx * ny + 1));
+    counts[0][0] = 1;
+    for (let r = 1; r <= total; r++) {
+      for (let m = Math.min(nx, r); m >= 1; m--) {
+        const shift = r - m; // contribution of rank r as the m-th smallest member of group a
+        for (let s = nx * ny; s >= shift; s--) counts[m][s] += counts[m - 1][s - shift];
+      }
+    }
+    return { ...result, u, z, pValue: exactTwoSided(counts[nx], u), method: 'exact' };
   }
 
-  // counts[m][s]: subsets of size m from ranks 1..r whose U statistic is s
-  const counts = Array.from({ length: nx + 1 }, () => new Float64Array(nx * ny + 1));
-  counts[0][0] = 1;
-  for (let r = 1; r <= total; r++) {
-    for (let m = Math.min(nx, r); m >= 1; m--) {
-      const shift = r - m; // contribution of rank r as the m-th smallest member of group a
-      for (let s = nx * ny; s >= shift; s--) counts[m][s] += counts[m - 1][s - shift];
+  if (tieSum > 0 && total <= EXACT_TIED_MW_LIMIT) {
+    // Exact conditional permutation distribution over doubled integer midranks (2 * r is always an integer)
+    const r2 = ranks.map((r) => Math.round(2 * r));
+    let obsSum2 = 0;
+    for (let i = 0; i < nx; i++) obsSum2 += r2[i];
+    const sortedR2 = [...r2].sort((p, q) => p - q);
+    let maxSum2 = 0;
+    for (let i = total - nx; i < total; i++) maxSum2 += sortedR2[i];
+    const dp = Array.from({ length: nx + 1 }, () => new Float64Array(maxSum2 + 1));
+    dp[0][0] = 1;
+    for (let idx = 0; idx < total; idx++) {
+      const v = r2[idx];
+      for (let m = Math.min(nx, idx + 1); m >= 1; m--) {
+        const cur = dp[m];
+        const prev = dp[m - 1];
+        for (let s = maxSum2; s >= v; s--) cur[s] += prev[s - v];
+      }
     }
+    return { ...result, u, z, pValue: exactTwoSided(dp[nx], obsSum2), method: 'exact' };
   }
-  return { ...result, u, z, pValue: exactTwoSided(counts[nx], u), method: 'exact' };
+
+  return { ...result, u, z, pValue: normalTwoSided(z), method: 'normal-approximation' };
 }
 
 export interface WilcoxonSignedRankResult {
@@ -516,12 +556,34 @@ export interface WilcoxonSignedRankResult {
 }
 
 /**
- * Wilcoxon signed-rank test with R's wilcox.test(paired = TRUE) defaults: zero differences are
- * dropped, and the p-value is exact for n < 50 without ties or zeros.
+ * Wilcoxon signed-rank test: near-zero floating-point differences (`|d| <= 1e-12 * max(1, |a_i|, |b_i|)`)
+ * are treated as exact zeros and dropped, requiring at least 2 non-zero pairs (`nNonZero >= 2`).
+ * Uses exact conditional sign-flip DP over the observed midranks for `nNonZero <= 20` (handling
+ * arbitrary ties and dropped zeros) and untied exact DP for `nNonZero < 50`, otherwise the tie-
+ * and continuity-corrected normal approximation.
  */
 export function wilcoxonSignedRank(a: number[], b: number[]): WilcoxonSignedRankResult {
-  const all = pairedDifferences(a, b);
-  const diffs = all.filter((d) => d !== 0);
+  if (a.length !== b.length) {
+    throw new Error(`Paired tests need equal-length inputs, got ${a.length} and ${b.length}`);
+  }
+  const all: number[] = [];
+  const diffs: number[] = [];
+  let maxInputScale = 1;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i];
+    const bi = b[i];
+    if (!Number.isFinite(ai) || !Number.isFinite(bi)) continue;
+    const rawDiff = ai - bi;
+    if (!Number.isFinite(rawDiff)) continue;
+    const pairScale = Math.max(1, Math.abs(ai), Math.abs(bi));
+    if (Math.abs(rawDiff) <= 1e-12 * pairScale) {
+      all.push(0);
+    } else {
+      all.push(rawDiff);
+      diffs.push(rawDiff);
+      if (pairScale > maxInputScale) maxInputScale = pairScale;
+    }
+  }
   const n = diffs.length;
   const result: WilcoxonSignedRankResult = {
     w: null,
@@ -531,21 +593,45 @@ export function wilcoxonSignedRank(a: number[], b: number[]): WilcoxonSignedRank
     nNonZero: n,
     method: null,
   };
-  if (n === 0) return result;
-  const { ranks, tieSum } = midranks(diffs.map(Math.abs));
+  if (n < 2) return result;
+  const absDiffs = diffs.map(Math.abs);
+  const { ranks, tieSum } = midranks(absDiffs, 1e-12 * maxInputScale);
   const w = ranks.reduce((s, r, i) => s + (diffs[i] > 0 ? r : 0), 0);
   const centered = w - (n * (n + 1)) / 4;
   const variance = (n * (n + 1) * (2 * n + 1)) / 24 - tieSum / 48;
-  const z = (centered - Math.sign(centered) * 0.5) / Math.sqrt(variance);
-  if (tieSum > 0 || n < all.length || n >= EXACT_LIMIT) {
-    return { ...result, w, z, pValue: normalTwoSided(z), method: 'normal-approximation' };
+  const z = variance > 0 ? (centered - Math.sign(centered) * 0.5) / Math.sqrt(variance) : null;
+
+  if (n <= EXACT_TIED_WILCOXON_LIMIT) {
+    const r2 = ranks.map((r) => Math.round(2 * r));
+    const totalR2 = n * (n + 1);
+    let obsW2 = 0;
+    for (let i = 0; i < n; i++) {
+      if (diffs[i] > 0) obsW2 += r2[i];
+    }
+    const counts = new Float64Array(totalR2 + 1);
+    counts[0] = 1;
+    for (const v of r2) {
+      for (let s = totalR2; s >= v; s--) counts[s] += counts[s - v];
+    }
+    return { ...result, w, z, pValue: exactTwoSided(counts, obsW2), method: 'exact' };
   }
-  const counts = new Float64Array((n * (n + 1)) / 2 + 1);
-  counts[0] = 1;
-  for (let r = 1; r <= n; r++) {
-    for (let s = counts.length - 1; s >= r; s--) counts[s] += counts[s - r];
+
+  if (tieSum === 0 && n < EXACT_LIMIT) {
+    const counts = new Float64Array((n * (n + 1)) / 2 + 1);
+    counts[0] = 1;
+    for (let r = 1; r <= n; r++) {
+      for (let s = counts.length - 1; s >= r; s--) counts[s] += counts[s - r];
+    }
+    return { ...result, w, z, pValue: exactTwoSided(counts, w), method: 'exact' };
   }
-  return { ...result, w, z, pValue: exactTwoSided(counts, w), method: 'exact' };
+
+  return {
+    ...result,
+    w,
+    z,
+    pValue: z === null ? null : normalTwoSided(z),
+    method: z === null ? null : 'normal-approximation',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +687,8 @@ export interface OneWayAnovaResult {
   /** Adjustment behind `comparisons`; both are exact single-step distributions, not Holm */
   postHocMethod: 'tukey-kramer' | 'dunnett' | 'none';
   comparisons: AnovaComparison[];
+  /** Non-fatal design/data warnings (e.g. empty Dunnett controlGroup). */
+  warnings?: string[];
 }
 
 /**
@@ -620,6 +708,15 @@ export function oneWayAnova(
     );
   }
   const cleaned = Object.entries(groups).map(([name, values]) => ({ name, values: finite(values) }));
+  const anovaWarnings: string[] = [];
+  if (postHoc === 'dunnett') {
+    const ctrlEntry = cleaned.find((g) => g.name === controlGroup);
+    if (!ctrlEntry || ctrlEntry.values.length === 0) {
+      anovaWarnings.push(
+        `Dunnett post-hoc comparisons omitted: controlGroup "${controlGroup}" has no finite observations`,
+      );
+    }
+  }
   const result: OneWayAnovaResult = {
     f: null,
     dfBetween: null,
@@ -629,6 +726,7 @@ export function oneWayAnova(
     groupSummaries: cleaned.map((g) => summarizeGroup(g.name, g.values)),
     postHocMethod: postHoc === 'tukey' ? 'tukey-kramer' : postHoc,
     comparisons: [],
+    ...(anovaWarnings.length > 0 ? { warnings: anovaWarnings } : {}),
   };
   const used = cleaned
     .filter((g) => g.values.length > 0)
@@ -722,7 +820,7 @@ export interface KruskalWallisResult {
   comparisons: DunnComparison[];
 }
 
-/** Tie-corrected Kruskal-Wallis test (R: kruskal.test) with Dunn's pairwise comparisons. */
+/** Tie-corrected Kruskal-Wallis test (R: kruskal.test) with Dunn's pairwise comparisons. Requires n >= 2 in every non-empty group. */
 export function kruskalWallis(groups: Record<string, number[]>): KruskalWallisResult {
   const used = Object.entries(groups)
     .map(([name, values]) => ({ name, values: finite(values) }))
@@ -730,7 +828,9 @@ export function kruskalWallis(groups: Record<string, number[]>): KruskalWallisRe
   const k = used.length;
   const pooled = used.flatMap((g) => g.values);
   const n = pooled.length;
-  if (k < 2) return { h: null, df: null, pValue: null, comparisons: [] };
+  if (k < 2 || used.some((g) => g.values.length < 2)) {
+    return { h: null, df: null, pValue: null, comparisons: [] };
+  }
   const { ranks, tieSum } = midranks(pooled);
   const tieFactor = 1 - tieSum / (n * n * n - n);
   if (!(tieFactor > 0)) return { h: null, df: k - 1, pValue: null, comparisons: [] };
@@ -813,8 +913,16 @@ export interface CohortStatisticsOptions {
   postHoc?: 'tukey' | 'dunnett';
   /** Threshold for `significant` (q-value for features, adjusted p for comparisons); default 0.05 */
   alpha?: number;
-  /** Collapse repeated samples per (condition, donor) into their donor mean on unpaired/multi-group tests */
+  /**
+   * Collapse repeated samples per (condition, donor) into their donor mean on unpaired/multi-group tests.
+   * Defaults to `true` whenever `donor` metadata has repeated replicates within a condition; pass `false`
+   * explicitly to opt into sample-level testing (emits a pseudoreplication warning).
+   */
   aggregateByDonor?: boolean;
+  /** Optional compositional transform across tested features per sample ('none' | 'clr'). */
+  compositionalTransform?: 'none' | 'clr';
+  /** Optional parent gate ID per feature name (used to detect sibling percentage closure). */
+  featureParentIds?: Record<string, string | null>;
 }
 
 export interface CohortComparisonRow {
@@ -958,14 +1066,121 @@ export function runCohortStatisticalSuite(
     if (seen.has(key)) repeated.add(s.donor);
     seen.add(key);
   }
+  const collapseUnpaired = !paired && options.aggregateByDonor !== false && repeated.size > 0;
   if (repeated.size > 0) {
     const who = [...repeated].join(', ');
-    const collapseUnpaired = !paired && options.aggregateByDonor === true;
     warnings.push(
       paired || collapseUnpaired
         ? `Averaged repeated samples within donor and condition for donor(s): ${who}`
-        : `Donor(s) with several samples in one condition are treated as independent observations, which can understate p-values: ${who}`,
+        : `Pseudoreplication warning: Donor(s) with several samples in one condition are treated as independent observations (aggregateByDonor=false), which can understate p-values: ${who}`,
     );
+  }
+
+  // Compositional closure check / optional CLR transform
+  const compositionalTransform = options.compositionalTransform ?? 'none';
+  let workingMatrix = matrix;
+  if (compositionalTransform === 'clr') {
+    if (matrix.length < 2) {
+      throw new Error('compositionalTransform="clr" requires at least 2 features');
+    }
+    const CLR_EPS = 1e-6;
+    const clrByFeature = matrix.map((f) => ({
+      feature: f.feature,
+      valuesBySample: {} as Record<string, number>,
+    }));
+    let zeroShiftedCount = 0;
+    let negativeClampedCount = 0;
+    for (const s of samples) {
+      const finiteIdx: number[] = [];
+      const logs: number[] = [];
+      for (let fi = 0; fi < matrix.length; fi++) {
+        const raw = Object.hasOwn(matrix[fi].valuesBySample, s.sampleId)
+          ? matrix[fi].valuesBySample[s.sampleId]
+          : Number.NaN;
+        if (!Number.isFinite(raw)) continue;
+        let val = raw;
+        if (val < 0) {
+          negativeClampedCount++;
+          val = 0;
+        }
+        if (val === 0) zeroShiftedCount++;
+        finiteIdx.push(fi);
+        logs.push(Math.log(val + CLR_EPS));
+      }
+      if (finiteIdx.length < 2) continue;
+      const gMeanLog = mean(logs);
+      for (let k = 0; k < finiteIdx.length; k++) {
+        clrByFeature[finiteIdx[k]].valuesBySample[s.sampleId] = logs[k] - gMeanLog;
+      }
+    }
+    workingMatrix = clrByFeature;
+    if (negativeClampedCount > 0) {
+      warnings.push(
+        `CLR transform clamped ${negativeClampedCount} negative value(s) to 0 before adding pseudocount (${CLR_EPS}).`,
+      );
+    } else if (zeroShiftedCount > 0) {
+      warnings.push(
+        `CLR transform added pseudocount (${CLR_EPS}) to ${zeroShiftedCount} zero value(s).`,
+      );
+    }
+  } else if (matrix.length >= 3) {
+    // Detect sibling percentage groups summing near 100% per sample (compositional closure trap)
+    const candidateGroups: Array<{ label: string; indices: number[] }> = [];
+    if (options.featureParentIds) {
+      const byParent = new Map<string, number[]>();
+      matrix.forEach((f, idx) => {
+        if (!Object.hasOwn(options.featureParentIds!, f.feature)) return;
+        const pKey = String(options.featureParentIds![f.feature] ?? '__root__');
+        const list = byParent.get(pKey) ?? [];
+        list.push(idx);
+        byParent.set(pKey, list);
+      });
+      for (const [pKey, indices] of byParent.entries()) {
+        if (indices.length >= 3) candidateGroups.push({ label: pKey, indices });
+      }
+    }
+    if (candidateGroups.length === 0) {
+      candidateGroups.push({
+        label: 'tested features',
+        indices: matrix.map((_, idx) => idx),
+      });
+    }
+    for (const grp of candidateGroups) {
+      let completeSamples = 0;
+      let nearHundredSamples = 0;
+      let allInPctRange = true;
+      for (const s of samples) {
+        let sum = 0;
+        let complete = true;
+        for (const fi of grp.indices) {
+          const v = Object.hasOwn(matrix[fi].valuesBySample, s.sampleId)
+            ? matrix[fi].valuesBySample[s.sampleId]
+            : Number.NaN;
+          if (!Number.isFinite(v)) {
+            complete = false;
+            break;
+          }
+          if (v < -1e-6 || v > 100.001) {
+            allInPctRange = false;
+            break;
+          }
+          sum += v;
+        }
+        if (!allInPctRange) break;
+        if (!complete) continue;
+        completeSamples++;
+        if (sum >= 95 && sum <= 105) nearHundredSamples++;
+      }
+      if (
+        allInPctRange &&
+        completeSamples >= 2 &&
+        nearHundredSamples / completeSamples >= 0.75
+      ) {
+        warnings.push(
+          `Compositional closure warning: ${grp.indices.length} tested percentage features (${grp.label}) sum near 100% per sample (simplex constraint); expansion of one subset forces apparent decreases in unchanged siblings. Consider compositionalTransform="clr", ALR against a stable reference population, or absolute counts.`,
+        );
+      }
+    }
   }
 
   // Donor -> samples per side, for paired designs.
@@ -997,7 +1212,7 @@ export function runCohortStatisticalSuite(
     if (paired && rankBased) {
       const r = wilcoxonSignedRank(treat, base);
       const maxW = (r.nNonZero * (r.nNonZero + 1)) / 2;
-      const effectSize = r.w === null ? null : (2 * r.w) / maxW - 1;
+      const effectSize = r.pValue === null || r.w === null ? null : (2 * r.w) / maxW - 1;
       return { ...common, n: treat.length, delta: r.medianDiff, statistic: r.w, df: null, effectSize, pValue: r.pValue };
     }
     if (paired) {
@@ -1007,13 +1222,15 @@ export function runCohortStatisticalSuite(
     const n = treat.length + base.length;
     if (rankBased) {
       const r = mannWhitneyU(treat, base);
-      const effectSize = r.u === null ? null : (2 * r.u) / (treat.length * base.length) - 1;
+      const effectSize =
+        r.pValue === null || r.u === null ? null : (2 * r.u) / (treat.length * base.length) - 1;
       return { ...common, n, delta: r.medianDiff, statistic: r.u, df: null, effectSize, pValue: r.pValue };
     }
     const r = welchTTest(treat, base);
     return { ...common, n, delta: r.delta, statistic: r.t, df: r.df, effectSize: r.hedgesG, pValue: r.pValue };
   };
 
+  const featureAnovaWarnings = new Set<string>();
   const testManyGroups = (groups: Record<string, number[]>): RowCore => {
     const n = Object.values(groups).reduce((s, v) => s + v.length, 0);
     if (rankBased) {
@@ -1024,7 +1241,7 @@ export function runCohortStatisticalSuite(
         statistic: r.h,
         df: r.df,
         dfWithin: null,
-        effectSize: r.h === null ? null : r.h / (n - 1),
+        effectSize: r.pValue === null || r.h === null ? null : r.h / (n - 1),
         pValue: r.pValue,
         comparisons: r.comparisons.map((c) => ({
           groupA: c.groupA,
@@ -1037,6 +1254,9 @@ export function runCohortStatisticalSuite(
       };
     }
     const r = oneWayAnova(groups, { postHoc, controlGroup: baseline ?? undefined, alpha });
+    if (r.warnings) {
+      for (const w of r.warnings) featureAnovaWarnings.add(w);
+    }
     return {
       n,
       delta: null,
@@ -1056,7 +1276,7 @@ export function runCohortStatisticalSuite(
     };
   };
 
-  const cores = matrix.map(({ feature, valuesBySample }) => {
+  const cores = workingMatrix.map(({ feature, valuesBySample }) => {
     const valuesOf = (sampleIds: string[]): number[] =>
       finite(sampleIds.map((id) => (Object.hasOwn(valuesBySample, id) ? valuesBySample[id] : NaN)));
     let groups: Array<[string, number[]]>;
@@ -1074,7 +1294,7 @@ export function runCohortStatisticalSuite(
         [conditions[0], base],
         [conditions[1], treat],
       ];
-    } else if (options.aggregateByDonor === true) {
+    } else if (collapseUnpaired) {
       groups = conditions.map((c) => {
         const condSamples = samples.filter((s) => s.condition === c);
         const byDonor = new Map<string, number[]>();
@@ -1103,6 +1323,7 @@ export function runCohortStatisticalSuite(
       : testManyGroups(Object.fromEntries(groups));
     return { feature, groupSummaries: groups.map(([g, v]) => summarizeGroup(g, v)), ...core };
   });
+  for (const w of featureAnovaWarnings) warnings.push(w);
 
   const qValues = benjaminiHochberg(cores.map((c) => c.pValue));
   const rows = cores.map((core, i): CohortStatisticsRow => {

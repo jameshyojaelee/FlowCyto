@@ -5,8 +5,10 @@ import { createEmptyWorkspace, serializeWorkspaceJson, writeFcs, type FcsDataset
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CanvasWsBridge,
+  createWsBridgeOrRelay,
   FlowCytoMcpEngine,
   pushWsBridgeEvent,
+  validateSafeWorkspaceRoot,
   writeSecretFile0600,
 } from '../src/index.js';
 
@@ -411,5 +413,238 @@ describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summar
       { host: '127.0.0.1', port, token: bridge.token },
     );
     expect(delivered.ok).toBe(true);
+  });
+
+  it('R12-P0-1 & R12-P0-2: blocks single-cell reconstruction, suppresses count<5 MFIs, caps inline anndata > 2MiB, and redacts $SMNO/donors/paths under summary_only', async () => {
+    const tmp = makeTempDir('flowcyto-r12-privacy-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // Build an FCS file with missing $FIL so parseFcs falls back to $SMNO
+    const baseBytes = makeTinyFcsBytes(
+      'placeholder.fcs',
+      { $SMNO: 'MRN-998877-JANE-DOE', $PATID: 'PAT-998877' },
+      1000,
+      2000,
+    );
+    const patchedLatin1 = Buffer.from(baseBytes)
+      .toString('latin1')
+      .replace('$FIL|placeholder.fcs|', '$COM|clinical_note|');
+    fs.writeFileSync(path.join(tmp, 'tube01.fcs'), Buffer.from(patchedLatin1, 'latin1'));
+    fs.writeFileSync(path.join(tmp, 'tube02.fcs'), Buffer.from(patchedLatin1, 'latin1'));
+
+    const ws = createEmptyWorkspace('IRB Cohort');
+    ws.description = 'CONFIDENTIAL IRB-2026-8841';
+    ws.samples = [
+      { id: 'tube01.fcs', name: 'tube01.fcs', filePath: 'subdir_patient_doe/tube01.fcs', groupId: 'all_samples', modality: 'conventional' },
+      { id: 'tube02.fcs', name: 'tube02.fcs', filePath: 'subdir_patient_roe/tube02.fcs', groupId: 'all_samples', modality: 'conventional' },
+    ];
+    ws.gates = [
+      { id: 'single_cell', name: 'Single Cell', parentId: null, type: 'range', xChannel: 'FSC-A', min: 1009, max: 1011, coordinateSpace: 'raw' },
+    ];
+    ws.sampleMetadata = [
+      { sampleId: 'tube01.fcs', sampleName: 'tube01.fcs', condition: 'Control', donor: 'PATIENT_SSN_001' },
+      { sampleId: 'tube02.fcs', sampleName: 'tube02.fcs', condition: 'Treated', donor: 'PATIENT_SSN_002' },
+    ];
+    fs.writeFileSync(path.join(tmp, 'study.flowcyto.json'), serializeWorkspaceJson(ws));
+
+    const engine = new FlowCytoMcpEngine({ workspaceRoot: tmp, preloadStarterFixture: false });
+
+    // 1. inspect redacts $SMNO fallback in sampleName
+    const insp = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'inspect', arguments: { filePath: 'tube01.fcs', includeKeywords: true } },
+    });
+    expect(JSON.stringify(insp)).not.toContain('MRN-998877');
+
+    // 2. load_workspace redacts description, filePath dirs, and donor IDs
+    const loaded = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'load_workspace', arguments: { filePath: 'study.flowcyto.json' } },
+    });
+    const loadedDump = JSON.stringify(loaded);
+    expect(loadedDump).not.toContain('CONFIDENTIAL IRB');
+    expect(loadedDump).not.toContain('subdir_patient_doe');
+    expect(loadedDump).not.toContain('PATIENT_SSN_001');
+
+    await engine.handleRequestAsync({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'inspect', arguments: { filePath: 'tube01.fcs' } } });
+    await engine.handleRequestAsync({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'inspect', arguments: { filePath: 'tube02.fcs' } } });
+
+    // 3. cohort_highdim(includeEventData: true) is blocked under summary_only
+    const hdBlocked = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'cohort_highdim',
+        arguments: { sampleIds: ['tube01.fcs'], embeddingMethod: 'pca', metaClusters: 2, gridSize: 2, includeEventData: true },
+      },
+    });
+    expect(hdBlocked?.error?.code).toBe(-32003);
+
+    // 4. stats suppresses raw channel MFIs for count < 5 populations (k-anonymity)
+    const st = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'stats', arguments: { sampleId: 'tube01.fcs' } },
+    });
+    const probe = (st?.result as any).structuredContent.stats.find((r: any) => r.gateId === 'single_cell');
+    expect(probe.count).toBe(1);
+    expect(probe.kAnonymitySuppressed).toBe(true);
+    expect(probe.channels['FSC-A'].mean).toBeNull();
+    expect(probe.channels['CD4-PE'].median).toBeNull();
+
+    // 5. cohort_stats & stats(osi-handoff-v2) pseudonymize donors cleanly under summary_only
+    const cs = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'cohort_stats', arguments: { design: 'two-group-unpaired' } },
+    });
+    const osi = await engine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'stats', arguments: { sampleIds: ['tube01.fcs', 'tube02.fcs'], format: 'osi-handoff-v2' } },
+    });
+    expect(JSON.stringify({ cs, osi })).not.toContain('PATIENT_SSN');
+    expect((cs?.result as any).structuredContent.samples.map((s: any) => s.donor)).toEqual(['Donor_1', 'Donor_2']);
+    expect((osi?.result as any).structuredContent.table.design.samples.map((s: any) => s.unitId)).toEqual(['Donor_1', 'Donor_2']);
+
+    // 6. convert(to: 'anndata') enforces 2 MiB inline cap under open_local_default
+    const bigN = 45000;
+    const bigDs: FcsDataset = {
+      version: 'FCS3.1',
+      sampleName: 'Big45k.fcs',
+      modality: 'conventional',
+      eventCount: bigN,
+      channels: ['FSC-A', 'SSC-A', 'FL1-A', 'FL2-A', 'FL3-A', 'FL4-A'].map((name, i) => ({
+        index: i + 1,
+        name,
+        stain: name,
+        label: name,
+        range: 262144,
+        bits: 32,
+        amplification: [0, 0],
+        gain: 1,
+        isScatterOrTime: i < 2,
+      })),
+      columns: Array.from({ length: 6 }, (_, c) =>
+        Float32Array.from({ length: bigN }, (_, i) => (i + 1) * 1.123456 + c * 100),
+      ),
+      keywords: { $FIL: 'Big45k.fcs' },
+    };
+    fs.writeFileSync(path.join(tmp, 'Big45k.fcs'), writeFcs(bigDs));
+    const openEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, privacyTier: 'open_local_default' });
+    const annRes = await openEngine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'convert', arguments: { filePath: 'Big45k.fcs', to: 'anndata' } },
+    });
+    expect((annRes?.result as any).isError).toBe(true);
+    expect((annRes?.result as any).content[0].text).toMatch(/exceeds 2097152 byte cap/);
+  });
+
+  it('R12-P1-1, R12-P1-2, R12-P1-4, R12-P1-8: validates workspaceRoot, preserves existing dir perms, discovers .flowcyto-ws.token, blocks batch_normalize eviction, and forwards diagnose_panel thresholds', async () => {
+    const tmp = makeTempDir('flowcyto-r12-p1-');
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    // 1. Forbidden workspace roots rejected by default
+    expect(() => validateSafeWorkspaceRoot('/')).toThrow(/FORBIDDEN_WORKSPACE_ROOT/);
+    expect(() => validateSafeWorkspaceRoot(os.homedir())).toThrow(/FORBIDDEN_WORKSPACE_ROOT/);
+    expect(() => new FlowCytoMcpEngine({ workspaceRoot: os.homedir() })).toThrow(/FORBIDDEN_WORKSPACE_ROOT/);
+
+    // 2. writeSecretFile0600 does NOT chmod pre-existing workspaceRoot (0755 preserved), and pushWsBridgeEvent/relay read .flowcyto-ws.token
+    if (process.platform !== 'win32') fs.chmodSync(tmp, 0o755);
+    const modeBefore = fs.statSync(tmp).mode & 0o777;
+    const tokenFile = path.join(tmp, '.flowcyto-ws.token');
+    const bridge = new CanvasWsBridge({ host: '127.0.0.1', port: 0, tokenFile });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(tmp).mode & 0o777).toBe(modeBefore);
+    }
+    const pushRes = await pushWsBridgeEvent({ type: 'ping' }, { host: '127.0.0.1', port, tokenFile });
+    expect(pushRes.ok).toBe(true);
+    const relayRes = await createWsBridgeOrRelay({ host: '127.0.0.1', port, tokenFile });
+    expect(relayRes.mode).toBe('client');
+
+    // 3. R12-P1-2: batch_normalize(inPlace: false) refuses exceeding maxCachedDatasets instead of evicting pinned originals
+    for (const [name, shift] of [['A1.fcs', 0], ['A2.fcs', 500], ['S1.fcs', 0], ['S2.fcs', 500]] as const) {
+      fs.writeFileSync(path.join(tmp, name), makeTinyFcsBytes(name, {}, 1000 + shift, 2000 + shift));
+    }
+    const bnEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp, maxCachedDatasets: 4 });
+    await bnEngine.handleRequestAsync({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'load_folder', arguments: { dir: '.', recursive: false } } });
+    bnEngine.context.workspace.sampleMetadata = [
+      { sampleId: 'A1.fcs', sampleName: 'A1.fcs', condition: 'Anchor', batch: 'B1' },
+      { sampleId: 'A2.fcs', sampleName: 'A2.fcs', condition: 'Anchor', batch: 'B2' },
+      { sampleId: 'S1.fcs', sampleName: 'S1.fcs', condition: 'Ctrl', batch: 'B1' },
+      { sampleId: 'S2.fcs', sampleName: 'S2.fcs', condition: 'Stim', batch: 'B2' },
+    ];
+    const bnResp = await bnEngine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'batch_normalize',
+        arguments: {
+          anchorBatchMap: { B1: 'A1.fcs', B2: 'A2.fcs' },
+          sampleIds: ['A1.fcs', 'A2.fcs', 'S1.fcs', 'S2.fcs'],
+          numClusters: 2,
+        },
+      },
+    });
+    expect((bnResp?.result as any).isError).toBe(true);
+    expect((bnResp?.result as any).content[0].text).toMatch(/SAMPLE_CACHE_LIMIT_EXCEEDED/);
+    expect(bnEngine.context.datasets.size).toBe(4);
+
+    // 4. R12-P1-4 & R12-P1-8: diagnose_panel validates & forwards marginWarnFraction and detects hyphenated FMO_PD-1.fcs
+    const marginCol = new Float32Array(100).fill(5000);
+    marginCol[0] = 262144;
+    marginCol[1] = 262144;
+    const pd1Ds: FcsDataset = {
+      version: 'FCS3.1',
+      sampleName: 'T_Exhaustion.fcs',
+      modality: 'conventional',
+      eventCount: 100,
+      channels: [
+        { index: 1, name: 'FSC-A', stain: 'FSC-A', label: 'FSC-A', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: true },
+        { index: 2, name: 'PE-Cy7-A', stain: 'PD-1', label: 'PD-1 (PE-Cy7-A)', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: false },
+      ],
+      columns: [new Float32Array(100).fill(80000), marginCol],
+      keywords: { $FIL: 'T_Exhaustion.fcs' },
+    };
+    const fmoPd1: FcsDataset = {
+      ...pd1Ds,
+      sampleName: 'FMO_PD-1.fcs',
+      columns: [new Float32Array(100).fill(80000), new Float32Array(100).fill(50)],
+      keywords: { $FIL: 'FMO_PD-1.fcs' },
+    };
+    const diagEngine = new FlowCytoMcpEngine({ workspaceRoot: tmp });
+    diagEngine.context.datasets.set('T_Exhaustion.fcs', pd1Ds);
+    diagEngine.context.datasets.set('FMO_PD-1.fcs', fmoPd1);
+    diagEngine.context.activeSampleId = 'T_Exhaustion.fcs';
+    const dOk = await diagEngine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'diagnose_panel', arguments: { sampleId: 'T_Exhaustion.fcs', marginWarnFraction: 0.01 } },
+    });
+    const dIssues = (dOk?.result as any).structuredContent.issues as Array<{ category: string; message: string }>;
+    expect(dIssues.some((i) => i.category === 'margins')).toBe(true);
+    expect(dIssues.some((i) => i.category === 'controls' && /PD-1/i.test(i.message))).toBe(false);
+
+    const dInvalid = await diagEngine.handleRequestAsync({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'diagnose_panel', arguments: { sampleId: 'T_Exhaustion.fcs', marginWarnFraction: -99 } },
+    });
+    expect((dInvalid?.result as any).isError).toBe(true);
   });
 });

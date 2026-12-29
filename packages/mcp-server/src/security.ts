@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export class SecurityError extends Error {
@@ -148,12 +149,13 @@ export function generateLaunchToken(): string {
 export function writeSecretFile0600(filePath: string, secret: string): string {
   const resolved = path.resolve(filePath);
   const dir = path.dirname(resolved);
+  const dirExisted = fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dirStat = fs.lstatSync(dir);
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new SecurityError(`Refusing to write secret file inside symlink or non-directory "${dir}"`, 400);
   }
-  if (process.platform !== 'win32') {
+  if (!dirExisted && process.platform !== 'win32') {
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
@@ -375,6 +377,88 @@ export function resolveSafeWorkspacePath(rootDir: string, userPath: string): str
       `Path traversal blocked: "${userPath}" ancestor escapes workspace root`,
       403,
     );
+  }
+  return resolved;
+}
+
+/**
+ * Validate that an MCP workspace root is not a broad filesystem/system/home/credential directory
+ * (`/` , `os.homedir()`, `/tmp`, `/etc`, `/var`, `/usr`, `~/.ssh`, etc.).
+ * Throws `SecurityError` with `FORBIDDEN_WORKSPACE_ROOT:` unless `allowUnsafeWorkspaceRoot: true`.
+ */
+export function validateSafeWorkspaceRoot(
+  rawRoot: string,
+  options: { homeDir?: string; allowUnsafeWorkspaceRoot?: boolean } = {},
+): string {
+  const trimmed = rawRoot.trim();
+  if (!trimmed) {
+    throw new SecurityError('FORBIDDEN_WORKSPACE_ROOT: Workspace root must not be empty', 400);
+  }
+  const resolved = path.resolve(trimmed);
+  if (options.allowUnsafeWorkspaceRoot === true) {
+    return resolved;
+  }
+
+  const homeResolved = path.resolve(options.homeDir ?? os.homedir());
+  const tmpResolved = path.resolve(os.tmpdir());
+  const realCandidate = resolveCanonicalPath(resolved);
+  let realHome = homeResolved;
+  try {
+    if (fs.existsSync(homeResolved)) realHome = fs.realpathSync(homeResolved);
+  } catch {
+    // ignore
+  }
+  let realTmp = tmpResolved;
+  try {
+    if (fs.existsSync(tmpResolved)) realTmp = fs.realpathSync(tmpResolved);
+  } catch {
+    // ignore
+  }
+
+  for (const cand of [resolved, realCandidate]) {
+    const parsed = path.parse(cand);
+    if (cand === parsed.root) {
+      throw new SecurityError(
+        `FORBIDDEN_WORKSPACE_ROOT: Refusing filesystem root "${cand}" as MCP workspace root`,
+        403,
+      );
+    }
+    if (cand === homeResolved || cand === realHome) {
+      throw new SecurityError(
+        `FORBIDDEN_WORKSPACE_ROOT: Refusing full user home directory "${cand}" as MCP workspace root; use a dedicated subdirectory such as ~/OSI-Vault`,
+        403,
+      );
+    }
+    if (
+      cand === '/tmp' ||
+      cand === '/private/tmp' ||
+      cand === tmpResolved ||
+      cand === realTmp ||
+      cand === '/etc' ||
+      cand === '/private/etc' ||
+      cand === '/var' ||
+      cand === '/private/var' ||
+      cand === '/usr' ||
+      cand === '/System' ||
+      cand.startsWith('/etc/') ||
+      cand.startsWith('/private/etc/')
+    ) {
+      throw new SecurityError(
+        `FORBIDDEN_WORKSPACE_ROOT: Refusing system/shared root "${cand}" as MCP workspace root`,
+        403,
+      );
+    }
+    for (const sensitiveSub of ['.ssh', '.aws', '.gnupg', '.config', '.kube']) {
+      for (const h of [homeResolved, realHome]) {
+        const subRoot = path.join(h, sensitiveSub);
+        if (cand === subRoot || cand.startsWith(subRoot + path.sep)) {
+          throw new SecurityError(
+            `FORBIDDEN_WORKSPACE_ROOT: Refusing sensitive credential/config directory "${cand}" as MCP workspace root`,
+            403,
+          );
+        }
+      }
+    }
   }
   return resolved;
 }

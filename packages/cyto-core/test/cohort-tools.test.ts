@@ -1,5 +1,6 @@
 import { SeededRng } from '@flowcyto/cyto-data';
 import { describe, expect, it } from 'vitest';
+import { classifySampleRole } from '../src/agentic.js';
 import { computeWasserstein1D } from '../src/batch-norm.js';
 import { parseWorkspaceJson, serializeWorkspaceJson } from '../src/codecs/workspace.js';
 import { assignEventsToFlowSomCodebook } from '../src/cohort-dimred.js';
@@ -352,5 +353,55 @@ describe('cohort_stats', () => {
     expect(() => run('cohort_stats', { design }, context({ gates: [] }))).toThrow(/gate/);
     expect(() => run('cohort_stats', { design }, context())).toThrow(/3 conditions/);
     expect(() => run('cohort_stats', { design, sampleIds: ['ctrl0', 'nope'] }, context())).toThrow(/not found/);
+  });
+
+  it('R12-P0-3 & R09-P0-1: forwards aggregateByDonor and defaults to collapsing technical replicates by donor', () => {
+    const repDatasets: FcsDataset[] = [];
+    const repMeta: SampleMetadataRow[] = [];
+    for (const [donor, cond, pos] of [
+      ['D1', 'Ctrl', 60],
+      ['D2', 'Ctrl', 68],
+      ['D3', 'Drug', 80],
+      ['D4', 'Drug', 88],
+    ] as const) {
+      for (let r = 1; r <= 4; r++) {
+        const id = `${donor}_r${r}`;
+        repDatasets.push(withPositives(id, pos + (r % 2 === 0 ? 2 : -2)));
+        repMeta.push(row(id, cond, { donor }));
+      }
+    }
+    const ctx = makeContext(repDatasets, { gates: [NK_GATE], sampleMetadata: repMeta });
+    const byDefault = run('cohort_stats', { design: 'two-group-unpaired', baselineCondition: 'Ctrl', treatmentCondition: 'Drug' }, ctx);
+    expect(byDefault.rows[0].n).toBe(4);
+    const explicitTrue = run('cohort_stats', { design: 'two-group-unpaired', baselineCondition: 'Ctrl', treatmentCondition: 'Drug', aggregateByDonor: true }, ctx);
+    expect(explicitTrue.rows[0].n).toBe(4);
+    const explicitFalse = run('cohort_stats', { design: 'two-group-unpaired', baselineCondition: 'Ctrl', treatmentCondition: 'Drug', aggregateByDonor: false }, ctx);
+    expect(explicitFalse.rows[0].n).toBe(16);
+    expect(explicitFalse.warnings.join('\n')).toMatch(/Pseudoreplication warning/i);
+    expect(ctx.workspace.provenance.at(-1)?.params).toMatchObject({ aggregateByDonor: false });
+  });
+
+  it('R12-P0-4 & R12-P1-8: analyze_study forwards baselineIds/treatmentIds/excludeQc and classifies underscore FMO names', () => {
+    const a1 = simulate('Tube_A1.fcs', 101, { nk: 0.12 });
+    const a2 = simulate('Tube_A2.fcs', 102, { nk: 0.14 });
+    const b1 = simulate('Tube_B1.fcs', 103, { nk: 0.45 });
+    const b2 = simulate('Tube_B2.fcs', 104, { nk: 0.48 });
+    const ctx = makeContext([a1, a2, b1, b2], { gates: [NK_GATE] });
+    const res = executeCytoTool(
+      'analyze_study',
+      {
+        baselineIds: ['Tube_A1.fcs', 'Tube_A2.fcs'],
+        treatmentIds: ['Tube_B1.fcs', 'Tube_B2.fcs'],
+        excludeQc: false,
+      },
+      ctx,
+    ) as any;
+    expect(res.comparison).toBeDefined();
+    expect(res.populationStats.find((s: any) => s.gateId === 'root')?.count).toBe(600);
+
+    // Underscore-delimited FACSDiva & suffix FMO filenames must classify as 'fmo'
+    expect(classifySampleRole(withPositives('A1_FMO_CCR7_BV605.fcs', 5))).toBe('fmo');
+    expect(classifySampleRole(withPositives('CCR7_FMO.fcs', 5))).toBe('fmo');
+    expect(classifySampleRole(withPositives('FMO_PD-1.fcs', 5))).toBe('fmo');
   });
 });

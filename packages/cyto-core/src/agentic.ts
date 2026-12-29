@@ -197,7 +197,7 @@ export function classifySampleRole(dataset: FcsDataset): SampleRole {
   const tubeName = kw['TUBE NAME'] ?? kw.$SMNO ?? '';
   const name = `${dataset.sampleName} ${src} ${groupName} ${tubeName}`;
   if (/unstained/i.test(name)) return 'unstained';
-  if (/\bFMO\b|^FMO[_-]/i.test(name)) return 'fmo';
+  if (/(?:^|[\s_/\\.-])FMO(?:$|[\s_/\\.-])/i.test(name)) return 'fmo';
   if (
     /single[\s_-]*stain|single[\s_-]*color|reference[\s_-]*group|ref[\s_-]*group|spectral[\s_-]*ref|unmix(?:ing)?[\s_-]*(?:ref|ctrl|control)|(?:^|[\s_/\\-])comp(?:ensation)?(?:[\s_-]+(?:beads?|ctrl|control))?(?:[\s_-]|$)|(?:^|[\s_/\\-])scc(?:[\s_-]|$)/i.test(
       name,
@@ -890,20 +890,32 @@ export function analyzeStudy(options: {
   }
 
   const resolveFmoChannel = (fmoDs: FcsDataset): string | undefined => {
-    const stem = fmoDs.sampleName.replace(/\.fcs$/i, '');
-    const afterFmo = stem.replace(/^.*FMO[\s_-]?/i, '');
-    const tokens = afterFmo.split(/[\s_/-]+/).filter(Boolean);
-    // Try hyphenated pairs first (e.g. HLA-DR, PD-1, BV605-A, PE-Cy7) before single tokens
-    for (let i = 0; i < tokens.length - 1; i++) {
-      const pair = `${tokens[i]}-${tokens[i + 1]}`;
-      const idx = resolveChannelIndex(primaryDs, pair);
-      if (idx >= 0) return primaryDs.channels[idx].name;
+    const stem = fmoDs.sampleName.replace(/\.(?:fcs|lmd)$/i, '');
+    const tryTokens = (segment: string): string | undefined => {
+      const tokens = segment.split(/[\s_/-]+/).filter((t) => t.length > 0 && t.toLowerCase() !== 'fmo');
+      // Try hyphenated pairs first (e.g. HLA-DR, PD-1, BV605-A, PE-Cy7) before single tokens
+      for (let i = 0; i < tokens.length - 1; i++) {
+        const pair = `${tokens[i]}-${tokens[i + 1]}`;
+        const idx = resolveChannelIndex(primaryDs, pair);
+        if (idx >= 0 && !primaryDs.channels[idx].isScatterOrTime) return primaryDs.channels[idx].name;
+      }
+      for (const part of tokens) {
+        const idx = resolveChannelIndex(primaryDs, part);
+        if (idx >= 0 && !primaryDs.channels[idx].isScatterOrTime) return primaryDs.channels[idx].name;
+      }
+      return undefined;
+    };
+    const afterMatch = /(?:^|[\s_/-])FMO(?:[\s_/-]+(.*))$/i.exec(stem);
+    if (afterMatch?.[1]) {
+      const hit = tryTokens(afterMatch[1]);
+      if (hit) return hit;
     }
-    for (const part of tokens) {
-      const idx = resolveChannelIndex(primaryDs, part);
-      if (idx >= 0) return primaryDs.channels[idx].name;
+    const beforeMatch = /^(.*?)[\s_/-]+FMO(?:$|[\s_/-])/i.exec(stem);
+    if (beforeMatch?.[1]) {
+      const hit = tryTokens(beforeMatch[1]);
+      if (hit) return hit;
     }
-    return undefined;
+    return tryTokens(stem);
   };
 
   // Compensate FMO & unstained controls safely BEFORE auto-gating and FMO boundary checks
