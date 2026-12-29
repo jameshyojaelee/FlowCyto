@@ -1,4 +1,4 @@
-import { forwardTransformValue } from '../transforms.js';
+import { forwardTransformValue, LogicleScale } from '../transforms.js';
 import type {
   EllipseGateNode,
   GateNode,
@@ -509,19 +509,33 @@ function parseSingleNrbfStream(buf: Uint8Array, startOff: number): { root: unkno
     }
   }
 
-  const seen = new WeakSet<object>();
+  // Active recursion-stack cycle guard + memoization cache so shared non-cyclic MemberReference
+  // DAG nodes (e.g. boxed SignalType enums, shared AxisInfo/Color objects) resolve intact on 2nd+ visits.
+  const visiting = new WeakSet<object>();
+  const resolvedCache = new WeakMap<object, unknown>();
   const resolve = (v: unknown, depth = 0): unknown => {
     if (depth > MAX_RESOLVE_DEPTH || !v || typeof v !== 'object') return v;
     if ('$ref' in v && typeof (v as { $ref?: unknown }).$ref === 'number') {
       const target = objects.get((v as { $ref: number }).$ref);
       return target === undefined ? null : resolve(target, depth + 1);
     }
-    if (seen.has(v)) return null;
-    seen.add(v);
-    if (Array.isArray(v)) return v.map((x) => resolve(x, depth + 1));
-    const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v)) out[k] = resolve(val, depth + 1);
-    return out;
+    if (visiting.has(v)) return null;
+    if (resolvedCache.has(v)) return resolvedCache.get(v);
+    visiting.add(v);
+    try {
+      if (Array.isArray(v)) {
+        const outArr = new Array<unknown>(v.length);
+        for (let i = 0; i < v.length; i++) outArr[i] = resolve(v[i], depth + 1);
+        resolvedCache.set(v, outArr);
+        return outArr;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v)) out[k] = resolve(val, depth + 1);
+      resolvedCache.set(v, out);
+      return out;
+    } finally {
+      visiting.delete(v);
+    }
   };
 
   const rootTarget = rootId !== null && objects.has(rootId) ? objects.get(rootId) : firstObj;
@@ -663,12 +677,43 @@ function buildTransformFromAxis(axisInfo: Rec): { channel: string; spec: Transfo
   if (isLog) {
     const top = Math.max(maxVal, devMax, 262_144);
     const decades = top > 1_000_000 ? 6.5 : 4.5;
+    let W = 0.5;
+    // Respect negative axis minimum m_Min by solving Logicle W such that inverse(0) ≈ m_Min
+    if (minVal < 0) {
+      const maxW = decades / 2 - 1e-4;
+      let lo = 0.05;
+      let hi = maxW;
+      try {
+        const invHi = new LogicleScale({ T: top, W: hi, M: decades, A: 0 }).inverse(0);
+        if (minVal <= invHi) {
+          W = hi;
+        } else {
+          const invLo = new LogicleScale({ T: top, W: lo, M: decades, A: 0 }).inverse(0);
+          if (minVal >= invLo) {
+            W = lo;
+          } else {
+            for (let iter = 0; iter < 32; iter++) {
+              const mid = 0.5 * (lo + hi);
+              const midInv = new LogicleScale({ T: top, W: mid, M: decades, A: 0 }).inverse(0);
+              if (midInv > minVal) {
+                lo = mid;
+              } else {
+                hi = mid;
+              }
+            }
+            W = 0.5 * (lo + hi);
+          }
+        }
+      } catch {
+        W = 0.5;
+      }
+    }
     return {
       channel,
       spec: {
         type: 'logicle',
         T: top,
-        W: 0.5,
+        W,
         M: decades,
         A: 0,
       },
@@ -685,30 +730,110 @@ function buildTransformFromAxis(axisInfo: Rec): { channel: string; spec: Transfo
   };
 }
 
+/**
+ * Extend a CytExpert hinged-quadrant arm ray linearly along its terminal slope until it hits
+ * the outer bounding box, returning the hit point and the perimeter side (0=right, 1=top, 2=left, 3=bottom).
+ */
+function intersectArmRayWithBounds(
+  arm: Array<[number, number]>,
+  bounds: { minX: number; maxX: number; minY: number; maxY: number },
+): { pt: [number, number]; side: 0 | 1 | 2 | 3 } {
+  const end = arm[arm.length - 1];
+  let prev = arm.length >= 2 ? arm[arm.length - 2] : arm[0];
+  let dx = end[0] - prev[0];
+  let dy = end[1] - prev[1];
+  if (Math.hypot(dx, dy) <= 1e-12 && arm.length >= 2) {
+    prev = arm[0];
+    dx = end[0] - prev[0];
+    dy = end[1] - prev[1];
+  }
+  let bestT = Infinity;
+  let bestPt: [number, number] = [end[0], end[1]];
+  let bestSide: 0 | 1 | 2 | 3 = 0;
+
+  const tryEdge = (t: number, x: number, y: number, side: 0 | 1 | 2 | 3): void => {
+    if (!(t >= 0) || !Number.isFinite(t) || t >= bestT) return;
+    if (
+      x >= bounds.minX - 1e-6 &&
+      x <= bounds.maxX + 1e-6 &&
+      y >= bounds.minY - 1e-6 &&
+      y <= bounds.maxY + 1e-6
+    ) {
+      bestT = t;
+      bestPt = [
+        Math.max(bounds.minX, Math.min(bounds.maxX, x)),
+        Math.max(bounds.minY, Math.min(bounds.maxY, y)),
+      ];
+      bestSide = side;
+    }
+  };
+
+  if (dx > 1e-12) {
+    const t = (bounds.maxX - end[0]) / dx;
+    tryEdge(t, bounds.maxX, end[1] + t * dy, 0);
+  } else if (dx < -1e-12) {
+    const t = (bounds.minX - end[0]) / dx;
+    tryEdge(t, bounds.minX, end[1] + t * dy, 2);
+  }
+  if (dy > 1e-12) {
+    const t = (bounds.maxY - end[1]) / dy;
+    tryEdge(t, end[0] + t * dx, bounds.maxY, 1);
+  } else if (dy < -1e-12) {
+    const t = (bounds.minY - end[1]) / dy;
+    tryEdge(t, end[0] + t * dx, bounds.minY, 3);
+  }
+
+  return { pt: bestPt, side: bestSide };
+}
+
 function buildHingedQuadrantPolygon(
-  region: 'Q1' | 'Q2' | 'Q3' | 'Q4',
+  _region: 'Q1' | 'Q2' | 'Q3' | 'Q4',
   armA: Array<[number, number]>,
   armB: Array<[number, number]>,
   bounds: { minX: number; maxX: number; minY: number; maxY: number },
 ): Array<[number, number]> {
-  // armA and armB both start at the quadrant center p0 and proceed outward along the two boundary arms.
-  // Construct closed CCW/CW polygon: armA (center -> endA), outer corner(s), reversed armB (endB -> center).
-  const endA = armA[armA.length - 1];
-  const endB = armB[armB.length - 1];
-  const corners: Array<[number, number]> = [];
-  if (region === 'Q2') {
-    // UR: right arm (armA) -> (maxX, endA.y) -> (maxX, maxY) -> (endB.x, maxY) -> reversed top arm (armB)
-    corners.push([bounds.maxX, endA[1]], [bounds.maxX, bounds.maxY], [endB[0], bounds.maxY]);
-  } else if (region === 'Q1') {
-    // UL: top arm (armA) -> (endA.x, maxY) -> (minX, maxY) -> (minX, endB.y) -> reversed left arm (armB)
-    corners.push([endA[0], bounds.maxY], [bounds.minX, bounds.maxY], [bounds.minX, endB[1]]);
-  } else if (region === 'Q4') {
-    // LL: left arm (armA) -> (minX, endA.y) -> (minX, minY) -> (endB.x, minY) -> reversed bottom arm (armB)
-    corners.push([bounds.minX, endA[1]], [bounds.minX, bounds.minY], [endB[0], bounds.minY]);
-  } else {
-    // LR (Q3): bottom arm (armA) -> (endA.x, minY) -> (maxX, minY) -> (maxX, endB.y) -> reversed right arm (armB)
-    corners.push([endA[0], bounds.minY], [bounds.maxX, bounds.minY], [bounds.maxX, endB[1]]);
+  // armA and armB both start at the quadrant center p0 and proceed outward along the two boundary arms
+  // in CCW order (Q2: right->top, Q1: top->left, Q4: left->bottom, Q3: bottom->right).
+  // Extend each arm linearly along its true slope to the bounding box, then walk CCW along the box perimeter.
+  const hitA = intersectArmRayWithBounds(armA, bounds);
+  const hitB = intersectArmRayWithBounds(armB, bounds);
+
+  // CCW box corners encountered when leaving side s:
+  // side 0 (right, going up) -> corner (maxX, maxY) -> side 1 (top, going left) -> (minX, maxY)
+  // -> side 2 (left, going down) -> (minX, minY) -> side 3 (bottom, going right) -> (maxX, minY)
+  const ccwCornerAfterSide: ReadonlyArray<[number, number]> = [
+    [bounds.maxX, bounds.maxY],
+    [bounds.minX, bounds.maxY],
+    [bounds.minX, bounds.minY],
+    [bounds.maxX, bounds.minY],
+  ];
+
+  const perimeterPosOnSide = (pt: [number, number], side: 0 | 1 | 2 | 3): number => {
+    switch (side) {
+      case 0:
+        return pt[1]; // moving +y
+      case 1:
+        return -pt[0]; // moving -x
+      case 2:
+        return -pt[1]; // moving -y
+      case 3:
+        return pt[0]; // moving +x
+    }
+  };
+
+  const corners: Array<[number, number]> = [hitA.pt];
+  let curSide: 0 | 1 | 2 | 3 = hitA.side;
+  const sameSideWrapped =
+    hitA.side === hitB.side &&
+    perimeterPosOnSide(hitB.pt, hitB.side) < perimeterPosOnSide(hitA.pt, hitA.side);
+  let steps = 0;
+  while ((curSide !== hitB.side || (sameSideWrapped && steps === 0)) && steps < 4) {
+    corners.push(ccwCornerAfterSide[curSide]);
+    curSide = ((curSide + 1) % 4) as 0 | 1 | 2 | 3;
+    steps++;
   }
+  corners.push(hitB.pt);
+
   const revB = [...armB].reverse().slice(0, Math.max(0, armB.length - 1));
   return dedupeConsecutive([...armA, ...corners, ...revB]);
 }
@@ -813,18 +938,25 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
           }
           matrix.push(row);
         }
-        // CytExpert sometimes stores spillover off-diagonals as percentages (0..100) with 100 or 1 on diagonal
+        // CytExpert stores spillover matrices either as percentages (diagonal ~100) or fractions (diagonal ~1).
+        // Valid fraction spillover matrices can legitimately have off-diagonal entries > 1.5 (e.g. bright violet/tandem
+        // channels), so ONLY scale by 1/100 when the diagonal itself is in percentage units (diagAvg > 50).
         if (hasOffDiag) {
           const diagAvg = matrix.reduce((acc, row, idx) => acc + row[idx], 0) / n;
-          if (diagAvg > 50 || maxOffDiag > 1.5) {
+          if (diagAvg > 50) {
             for (let r = 0; r < n; r++) {
               for (let c = 0; c < n; c++) {
                 matrix[r][c] = r === c ? 1 : matrix[r][c] / 100;
               }
             }
           }
-          const sigKey = JSON.stringify(matrix);
-          if (!spilloverMatrices.some((m) => JSON.stringify(m.spillover.matrix) === sigKey)) {
+          const sigKey = JSON.stringify({ channels: chNames, matrix });
+          if (
+            !spilloverMatrices.some(
+              (m) =>
+                JSON.stringify({ channels: m.spillover.channels, matrix: m.spillover.matrix }) === sigKey,
+            )
+          ) {
             spilloverMatrices.push({
               id: `xit_comp_${spilloverMatrices.length + 1}`,
               name: `CytExpert Compensation ${spilloverMatrices.length + 1}`,
@@ -977,7 +1109,7 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
             ? [forwardTransformValue(pt[0], xTransform), forwardTransformValue(pt[1], yTransform)]
             : pt;
         const armLine = (arm: Array<[number, number]>): Array<[number, number]> =>
-          useDisplayHinged ? [project(arm[0]), project(arm[arm.length - 1])] : arm;
+          useDisplayHinged ? arm.map(project) : arm;
         const pLeft = armLine(hingedArms.left);
         const pRight = armLine(hingedArms.right);
         const pTop = armLine(hingedArms.top);
@@ -988,16 +1120,16 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
         const allPts = [...pLeft, ...pRight, ...pTop, ...pBottom];
         const bounds = useDisplayHinged
           ? {
-              minX: Math.min(-0.5, ...allPts.map((p) => p[0])) - 0.1,
-              maxX: Math.max(1.5, ...allPts.map((p) => p[0])) + 0.1,
-              minY: Math.min(-0.5, ...allPts.map((p) => p[1])) - 0.1,
-              maxY: Math.max(1.5, ...allPts.map((p) => p[1])) + 0.1,
+              minX: Math.min(-2.0, ...allPts.map((p) => p[0])) - 0.5,
+              maxX: Math.max(3.0, ...allPts.map((p) => p[0])) + 0.5,
+              minY: Math.min(-2.0, ...allPts.map((p) => p[1])) - 0.5,
+              maxY: Math.max(3.0, ...allPts.map((p) => p[1])) + 0.5,
             }
           : {
-              minX: Math.min(-1_000_000, ...allPts.map((p) => p[0])) - 10_000,
-              maxX: Math.max(devX * 1.2, ...allPts.map((p) => p[0])) + 10_000,
-              minY: Math.min(-1_000_000, ...allPts.map((p) => p[1])) - 10_000,
-              maxY: Math.max(devY * 1.2, ...allPts.map((p) => p[1])) + 10_000,
+              minX: Math.min(-10_000_000, ...allPts.map((p) => p[0])) - 100_000,
+              maxX: Math.max(devX * 2.0, ...allPts.map((p) => p[0])) + 100_000,
+              minY: Math.min(-10_000_000, ...allPts.map((p) => p[1])) - 100_000,
+              maxY: Math.max(devY * 2.0, ...allPts.map((p) => p[1])) + 100_000,
             };
         for (let pIdx = 0; pIdx < gateInfos.length; pIdx++) {
           const gi = gateInfos[pIdx];
@@ -1080,7 +1212,8 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
           warnings.push(`Skipped 1D CytExpert gate "${name}" with insufficient coordinates.`);
           continue;
         }
-        const xs = pts.slice(0, Math.min(pts.length, 4)).map((p) => p[0]);
+        // First 2 points are the 1D range endpoints [xMin, y] and [xMax, y]; ignore trailing anchor/label points
+        const xs = pts.slice(0, 2).map((p) => p[0]);
         const min = Math.min(...xs);
         const max = Math.max(...xs);
         if (!(max > min)) continue;
@@ -1139,6 +1272,41 @@ export function parseXit(bytes: Uint8Array, fileName = 'experiment.xit'): Parsed
 
       // Ellipse gate (GraphType === 3 with 2-point bounding box)
       if (graphType === 3 && pts.length === 2) {
+        const usesNonLinearEllipseAxis =
+          (xTransform && xTransform.type !== 'linear') ||
+          (yTransform && yTransform.type !== 'linear');
+        if (usesNonLinearEllipseAxis && xTransform && yTransform) {
+          const dx0 = forwardTransformValue(pts[0][0], xTransform);
+          const dy0 = forwardTransformValue(pts[0][1], yTransform);
+          const dx1 = forwardTransformValue(pts[1][0], xTransform);
+          const dy1 = forwardTransformValue(pts[1][1], yTransform);
+          const cx = 0.5 * (dx0 + dx1);
+          const cy = 0.5 * (dy0 + dy1);
+          const rx = 0.5 * Math.abs(dx1 - dx0);
+          const ry = 0.5 * Math.abs(dy1 - dy0);
+          if (Number.isFinite(cx) && Number.isFinite(cy) && rx > 0 && ry > 0) {
+            const node: EllipseGateNode = {
+              id: allocId(gi),
+              name,
+              parentId,
+              type: 'ellipse',
+              xChannel,
+              yChannel,
+              cx,
+              cy,
+              rx,
+              ry,
+              angleRad: 0,
+              coordinateSpace: 'display',
+              xTransform,
+              yTransform,
+              color,
+              metadata: { proposedBy: 'xit' },
+            };
+            gates.push(node);
+            continue;
+          }
+        }
         const cx = (pts[0][0] + pts[1][0]) / 2;
         const cy = (pts[0][1] + pts[1][1]) / 2;
         const rx = Math.abs(pts[1][0] - pts[0][0]) / 2;

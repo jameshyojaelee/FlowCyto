@@ -515,6 +515,8 @@ export interface FlowCytoWorkspace {
   transforms: Record<string, TransformSpec>;
   provenance: ProvenanceEntry[];
   sampleGates?: Record<string, GateNode[]>;
+  /** Optional per-sample axis transforms overriding workspace.transforms */
+  sampleTransforms?: Record<string, Record<string, TransformSpec>>;
   /** Persisted deterministic FlowSOM codebooks (0-event drift across reloads) */
   flowSomCodebooks?: Array<{ id: string; name: string; codebook: FlowSomCodebook }>;
   /** Persisted CytoNorm multi-batch quantile-spline models */

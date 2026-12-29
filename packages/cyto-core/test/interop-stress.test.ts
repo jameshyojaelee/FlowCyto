@@ -188,9 +188,11 @@ describe('Interop stress-test regressions (FlowJo v10/v9, Gating-ML 2.0/1.5, Mat
       const timeTx = parsed.transforms['Time'];
       expect(timeTx?.type).toBe('linear');
       if (timeTx?.type === 'linear') {
-        expect(timeTx.gain).toBeCloseTo(0.0102654811, 8);
+        // Gain is folded into [min, max] (ticks) and cleared so forwardTransformValue never applies gain^2
+        expect(timeTx.gain).toBeUndefined();
         // 1.021415373 / 0.0102654811 === 99.5 exact
         expect(timeTx.min).toBeCloseTo(99.5, 4);
+        expect(timeTx.max).toBeCloseTo(10000, 4);
       }
       const timeGate = parsed.gates[0];
       expect(timeGate.type).toBe('rectangle');

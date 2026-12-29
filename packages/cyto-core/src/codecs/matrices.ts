@@ -9,6 +9,7 @@ import type {
   GateNode,
   SpectralUnmixingModel,
   SpilloverMatrixData,
+  TransformSpec,
 } from '../types.js';
 import { parseGatingMl, parseSpectrumMatrixNode } from './gatingml.js';
 import { parseFlowJoV9CompensationMatrixNode, parseWsp } from './wsp.js';
@@ -904,6 +905,7 @@ export function migrateWorkspace(options: {
     };
 
     const perSampleMap: Record<string, GateNode[]> = {};
+    const perSampleTransforms: Record<string, Record<string, TransformSpec>> = {};
     const primarySig = gateStructuralSignature(wsp.gates);
     let overrideSamples = 0;
 
@@ -921,16 +923,21 @@ export function migrateWorkspace(options: {
         ...(s.spilloverMatrixId ? { compensationId: s.spilloverMatrixId } : {}),
         ...(s.unmixingModelId ? { unmixingId: s.unmixingModelId } : {}),
       });
-      if (s.gates.length > 0) {
-        perSampleMap[s.sampleId] = s.gates;
-        if (gateStructuralSignature(s.gates) !== primarySig) {
-          overrideSamples++;
-        }
+      if (Object.keys(s.transforms).length > 0) {
+        perSampleTransforms[s.sampleId] = { ...s.transforms };
+      }
+      // Preserve explicit 0-gate controls in perSampleMap so ungated samples don't inherit stained gates
+      perSampleMap[s.sampleId] = s.gates;
+      if (s.gates.length > 0 && gateStructuralSignature(s.gates) !== primarySig) {
+        overrideSamples++;
       }
     }
-    if (Object.keys(perSampleMap).length > 0) {
+    if (Object.keys(perSampleMap).length > 0 && wsp.samples.some((s) => s.gates.length > 0)) {
       sampleGates = perSampleMap;
       workspace.sampleGates = perSampleMap;
+    }
+    if (Object.keys(perSampleTransforms).length > 0) {
+      workspace.sampleTransforms = perSampleTransforms;
     }
     if (overrideSamples > 0) {
       warnings.push(

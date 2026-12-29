@@ -1059,17 +1059,21 @@ function splitControlPositiveNegative(
 
 function getChannelIdx(ds: FcsDataset, name: string): number {
   const trimmed = name.trim();
-  // 1. Exact $PnN match (raw and with Comp-/Comp_/FJComp-/FJComp_ prefix stripped)
-  let idx = ds.channels.findIndex((c) => c.name === name);
+  const unbracketed =
+    trimmed.length >= 3 && trimmed.startsWith('<') && trimmed.endsWith('>')
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  // 1. Exact $PnN match (raw, angle-bracket stripped, and Comp-/Comp_/FJComp-/FJComp_/Unmixed- stripped)
+  let idx = ds.channels.findIndex((c) => c.name === name || c.name === unbracketed);
   if (idx >= 0) return idx;
-  const stripped = trimmed.replace(/^(?:FJ)?Comp[-_]/i, '');
+  const stripped = unbracketed.replace(/^(?:(?:FJ)?Comp|Unmixed)[-_]/i, '');
   if (stripped !== name) {
     idx = ds.channels.findIndex((c) => c.name === stripped);
     if (idx >= 0) return idx;
   }
 
   // 2. Case-insensitive $PnN match
-  const lowerRaw = trimmed.toLowerCase();
+  const lowerRaw = unbracketed.toLowerCase();
   const lowerStripped = stripped.toLowerCase();
   idx = ds.channels.findIndex((c) => {
     const cn = c.name.trim().toLowerCase();
@@ -1077,14 +1081,25 @@ function getChannelIdx(ds: FcsDataset, name: string): number {
   });
   if (idx >= 0) return idx;
 
-  // 3. Exact / case-insensitive $PnS (stain / CytoFLEX detector name) match
+  // 3. Custom compensation prefix fallback (e.g. "CustomComp-FITC-A" matching exact $PnN "FITC-A")
+  const sepIdx = unbracketed.search(/[-_]/);
+  if (sepIdx > 0 && sepIdx < unbracketed.length - 1) {
+    const afterPrefix = unbracketed.slice(sepIdx + 1).trim();
+    const afterLower = afterPrefix.toLowerCase();
+    idx = ds.channels.findIndex(
+      (c) => c.name === afterPrefix || c.name.trim().toLowerCase() === afterLower,
+    );
+    if (idx >= 0) return idx;
+  }
+
+  // 4. Exact / case-insensitive $PnS (stain / CytoFLEX detector name) match
   idx = ds.channels.findIndex((c) => {
     const st = c.stain?.trim().toLowerCase();
     return Boolean(st) && (st === lowerRaw || st === lowerStripped);
   });
   if (idx >= 0) return idx;
 
-  // 4. Whitespace/delimiter token or suffix match in $PnS (e.g. "GFP B525-FITC-A" matches "B525-FITC-A")
+  // 5. Whitespace/delimiter token or suffix match in $PnS (e.g. "GFP B525-FITC-A" matches "B525-FITC-A")
   if (lowerStripped.length > 0) {
     idx = ds.channels.findIndex((c) => {
       const st = c.stain?.trim().toLowerCase();
@@ -1096,9 +1111,9 @@ function getChannelIdx(ds: FcsDataset, name: string): number {
     if (idx >= 0) return idx;
   }
 
-  // 5. Legacy FCS 3.0 1-based numeric parameter index
-  if (/^\d+$/.test(trimmed)) {
-    const oneBased = Number.parseInt(trimmed, 10) - 1;
+  // 6. Legacy FCS 3.0 1-based numeric parameter index
+  if (/^\d+$/.test(unbracketed)) {
+    const oneBased = Number.parseInt(unbracketed, 10) - 1;
     if (oneBased >= 0 && oneBased < ds.channels.length) return oneBased;
   }
   throw new Error(`Channel "${name}" not found in "${ds.sampleName}"`);

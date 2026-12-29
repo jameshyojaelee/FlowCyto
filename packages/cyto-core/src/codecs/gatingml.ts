@@ -514,12 +514,15 @@ export function fasinhAToMin(cofactor: number, A: number): number {
   return Number.isFinite(minVal) ? minVal : 0;
 }
 
-/** Convert Logicle W (decades) into FlowJo v10 negative width-basis: width = -T * 10^{-(M - 2W)}. */
-export function logicleWToFlowJoWidth(T: number, W: number, M: number): number {
-  const safeT = Number.isFinite(T) && T > 0 ? T : 262144;
+/**
+ * Convert Logicle W (decades) into FlowJo v10 negative width-basis: width = -10^(2*W).
+ * Matches FlowJo v10, FlowKit (`WSPBiexTransform`), and CytoML (`flowjo_biexp`), where
+ * width-basis is independent of T (`maxRange`) and M (`pos`).
+ */
+export function logicleWToFlowJoWidth(_T: number, W: number, M: number): number {
   const safeM = Number.isFinite(M) && M > 0 ? M : 4.5;
-  const safeW = Number.isFinite(W) && W >= 0 ? Math.min(W, safeM / 2 - 1e-6) : 0.5;
-  const val = -safeT * Math.pow(10, -(safeM - 2 * safeW));
+  const safeW = Number.isFinite(W) && W >= 0 ? Math.min(W, safeM / 2) : 0.5;
+  const val = -Math.pow(10, 2 * safeW);
   return Number.isFinite(val) ? val : -10;
 }
 
@@ -536,17 +539,10 @@ export function normalizeLogicleParams(
   if (!Number.isFinite(rawW)) {
     W = Math.min(0.5, maxW);
   } else if (rawW < 0) {
-    // FlowJo negative width-basis conversion:
-    // Standard formula: W = (M - log10(T / |width|)) / 2.
-    // Note: FlowJo v10 exports pos = log10(T) - 1 (e.g. 4.418539922 for T=262144) with width=-10 or -7.943282,
-    // where (M - log10(T/|width|))/2 <= 0; in that case use FlowJo/CytoML width_decades = log10(|width|)/2.
+    // Exact FlowJo / FlowKit / CytoML biexponential width-basis conversion:
+    // W = log10(|widthBasis|) / 2 (independent of T and M; 0 when |widthBasis| <= 1).
     const absW = Math.abs(rawW);
-    const converted = (M - Math.log10(T / absW)) / 2;
-    if (converted <= 1e-4 && absW > 1) {
-      W = Math.max(0, Math.min(maxW, Math.log10(absW) / 2));
-    } else {
-      W = Math.max(0, Math.min(maxW, converted));
-    }
+    W = absW > 1 ? Math.max(0, Math.min(maxW, Math.log10(absW) / 2)) : 0;
   } else {
     W = Math.max(0, Math.min(maxW, rawW));
   }
@@ -1739,24 +1735,12 @@ function wrapInvertedIfNeeded(
   if (!isInverted || gates.length === 0) return gates;
   if (gates.length === 1) {
     const inner = gates[0];
-    const innerId = `${inner.id}__inner`;
-    const baseGate: GateNode = {
-      ...inner,
-      id: innerId,
-      name: `${inner.name} (excluded region)`,
-    };
-    const notGate: BooleanGateNode = {
-      id: inner.id,
-      name: inner.name,
-      parentId: inner.parentId,
-      type: 'boolean',
-      op: 'NOT',
-      refs: [innerId],
-      color: customColor ?? inner.color,
-      coordinateSpace: inner.coordinateSpace,
-      metadata: baseMeta,
-    };
-    return [baseGate, notGate];
+    return [
+      {
+        ...inner,
+        complement: !inner.complement,
+      },
+    ];
   }
   const innerIds: string[] = [];
   const out: GateNode[] = [];
@@ -2148,6 +2132,7 @@ export function parseGatingMlGateNode(
     const fociNode = findChild(node, 'foci');
     const edgeNode = findChild(node, 'edge');
     if (fociNode || edgeNode) {
+      const compInfo = resolveDimCompRefs([dims[0], dims[1]]);
       const rawFoci = fociNode ? parseVertices2D(fociNode, rawId, 'EllipsoidGate') : [];
       const rawEdges = edgeNode ? parseVertices2D(edgeNode, rawId, 'EllipsoidGate') : [];
       if (rawFoci.length < 2 && rawEdges.length < 2) {
@@ -2164,9 +2149,9 @@ export function parseGatingMlGateNode(
       if (!useTxX && !useTxY && baseCoordinateSpace === 'raw' && transforms) {
         const chTxX = lookupChannelTransform(transforms, xChannel)?.spec;
         const chTxY = lookupChannelTransform(transforms, yChannel)?.spec;
-        if (chTxX && chTxY) {
-          useTxX = chTxX;
-          useTxY = chTxY;
+        if (chTxX || chTxY) {
+          useTxX = chTxX ?? { type: 'linear', min: 0, max: 262144 };
+          useTxY = chTxY ?? { type: 'linear', min: 0, max: 262144 };
           finalSpace = 'display';
         }
       }
@@ -2186,7 +2171,7 @@ export function parseGatingMlGateNode(
         finalSpace === 'display' &&
         allInFlowJo256 &&
         !explicitSpace.xTransform &&
-        (axisScaleExceeds256(useTxX) || axisScaleExceeds256(useTxY));
+        (fromWsp || axisScaleExceeds256(useTxX) || axisScaleExceeds256(useTxY));
 
       const projectPt = ([px, py]: [number, number]): [number, number] => {
         if (isFlowJoDisplay256) {
@@ -2289,6 +2274,8 @@ export function parseGatingMlGateNode(
         coordinateSpace: finalSpace,
         ...(useTxX ? { xTransform: useTxX } : {}),
         ...(useTxY ? { yTransform: useTxY } : {}),
+        ...(compInfo.gateCompRef ? { compensationRef: compInfo.gateCompRef } : {}),
+        ...(compInfo.perDim ? { xCompensationRef: compInfo.perDim[0], yCompensationRef: compInfo.perDim[1] } : {}),
         metadata: baseMeta,
       };
       return wrapInvertedIfNeeded([g], isInverted, rawId, name, parentId, customColor, baseMeta);

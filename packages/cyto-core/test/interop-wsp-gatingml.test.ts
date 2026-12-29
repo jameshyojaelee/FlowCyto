@@ -373,9 +373,9 @@ describe('Interop codecs (FlowJo .wsp, Gating-ML 2.0, Matrices, Workspace, SVG/P
     expect(fitcTx?.type).toBe('logicle');
     expect(peTx?.type).toBe('logicle');
     if (fitcTx?.type === 'logicle' && peTx?.type === 'logicle') {
-      expect(fitcTx.W).toBeGreaterThan(0.4);
-      expect(fitcTx.W).toBeLessThan(0.7);
-      expect(peTx.W).toBeCloseTo((4.5 - Math.log10(262144 / 10)) / 2, 5);
+      // Exact FlowJo / FlowKit / CytoML biex formula: W = log10(|widthBasis|) / 2
+      expect(fitcTx.W).toBeCloseTo(1.0, 6); // log10(100) / 2
+      expect(peTx.W).toBeCloseTo(0.5, 6); // log10(10) / 2
       expect(() => new LogicleScale(fitcTx)).not.toThrow();
       expect(() => new LogicleScale(peTx)).not.toThrow();
     }

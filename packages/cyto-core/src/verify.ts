@@ -497,24 +497,28 @@ export function resolveWorkspaceSampleGates(
   sampleKey?: string,
 ): ResolvedWorkspaceSample {
   const sampleGatesMap = workspace.sampleGates;
+  const sampleTransformsMap = workspace.sampleTransforms;
   const hasSampleGates = Boolean(sampleGatesMap && Object.keys(sampleGatesMap).length > 0);
   const trimmedKey = sampleKey?.trim() || undefined;
+  const transformsFor = (id?: string): Record<string, TransformSpec> =>
+    id && sampleTransformsMap && Object.prototype.hasOwnProperty.call(sampleTransformsMap, id)
+      ? sampleTransformsMap[id]
+      : workspace.transforms;
 
-  // 1. Direct exact sampleId or sampleGates key match
+  // 1. Direct exact sampleId, exact filePath, or sampleGates key match (before basename matching!)
   if (trimmedKey) {
     const exactIdRef = workspace.samples.find((s) => s.id === trimmedKey);
     if (exactIdRef) {
-      const override =
-        hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, exactIdRef.id)
-          ? sampleGatesMap![exactIdRef.id]
-          : undefined;
-      if (override && override.length > 0) {
+      const hasOverride =
+        hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, exactIdRef.id);
+      const override = hasOverride ? sampleGatesMap![exactIdRef.id] : undefined;
+      if (hasOverride && override!.length > 0) {
         return {
           sampleRef: exactIdRef,
           matchedSampleKey: exactIdRef.id,
-          gates: override,
+          gates: override!,
           usingSampleGates: true,
-          transforms: workspace.transforms,
+          transforms: transformsFor(exactIdRef.id),
         };
       }
       if (!hasSampleGates) {
@@ -523,11 +527,28 @@ export function resolveWorkspaceSampleGates(
           matchedSampleKey: exactIdRef.id,
           gates: workspace.gates,
           usingSampleGates: false,
-          transforms: workspace.transforms,
+          transforms: transformsFor(exactIdRef.id),
         };
       }
       // If workspace.sampleGates exists, fall through so a load_folder-registered entry
       // keyed by filename does not shadow a migrated sample entry (e.g. id="2") carrying sampleGates.
+    }
+    const exactPathMatches = workspace.samples.filter(
+      (s) =>
+        s.filePath !== undefined &&
+        s.filePath === trimmedKey &&
+        (s.filePath.includes('/') || s.filePath.includes('\\')),
+    );
+    if (exactPathMatches.length === 1) {
+      const hit = exactPathMatches[0];
+      const hasOverride = hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, hit.id);
+      return {
+        sampleRef: hit,
+        matchedSampleKey: hit.id,
+        gates: hasOverride ? sampleGatesMap![hit.id] : hasSampleGates ? [] : workspace.gates,
+        usingSampleGates: hasOverride,
+        transforms: transformsFor(hit.id),
+      };
     }
     if (
       hasSampleGates &&
@@ -538,32 +559,10 @@ export function resolveWorkspaceSampleGates(
         matchedSampleKey: trimmedKey,
         gates: sampleGatesMap![trimmedKey],
         usingSampleGates: true,
-        transforms: workspace.transforms,
+        transforms: transformsFor(trimmedKey),
       };
     }
   }
-
-  const rawLookups = new Set<string>();
-  const baseLookups = new Set<string>();
-  const baseLookupsLower = new Set<string>();
-  const stemLookupsLower = new Set<string>();
-
-  const addLookup = (val?: string): void => {
-    if (!val) return;
-    const trimmed = val.trim();
-    if (!trimmed) return;
-    rawLookups.add(trimmed);
-    const base = normalizeSampleBaseName(trimmed);
-    if (base) {
-      baseLookups.add(base);
-      baseLookupsLower.add(base.toLowerCase());
-      stemLookupsLower.add(stripFlowExtension(base).toLowerCase());
-    }
-  };
-
-  addLookup(trimmedKey);
-  addLookup(dataset.sampleName);
-  addLookup(dataset.keywords?.$FIL);
 
   const sampleBases = (s: WorkspaceSampleRef): string[] => {
     const out: string[] = [];
@@ -573,27 +572,81 @@ export function resolveWorkspaceSampleGates(
     return out.filter(Boolean);
   };
 
-  // Tiered matching against workspace.samples
-  let candidates = workspace.samples.filter(
-    (s) =>
-      rawLookups.has(s.id) ||
-      rawLookups.has(s.name) ||
-      (s.filePath !== undefined && rawLookups.has(s.filePath)) ||
-      sampleBases(s).some((b) => baseLookups.has(b)),
-  );
-  if (candidates.length === 0) {
-    candidates = workspace.samples.filter((s) =>
-      sampleBases(s).some((b) => baseLookupsLower.has(b.toLowerCase())),
+  // Match primary identifiers (sampleKey, dataset.sampleName) strictly BEFORE falling back to $FIL
+  // so a renamed file ("Patient_B.fcs" with stale $FIL="Tube_001.fcs") matches Patient_B.fcs, not Tube_001.fcs.
+  const findCandidatesForIdentifiers = (ids: Array<string | undefined>): WorkspaceSampleRef[] => {
+    const rawL = new Set<string>();
+    const baseL = new Set<string>();
+    const baseLowerL = new Set<string>();
+    const stemLowerL = new Set<string>();
+    for (const val of ids) {
+      if (!val) continue;
+      const t = val.trim();
+      if (!t) continue;
+      rawL.add(t);
+      const b = normalizeSampleBaseName(t);
+      if (b) {
+        baseL.add(b);
+        baseLowerL.add(b.toLowerCase());
+        stemLowerL.add(stripFlowExtension(b).toLowerCase());
+      }
+    }
+    if (rawL.size === 0) return [];
+
+    // Tier A: exact full filePath (when identifier is a path) or exact id match carrying sampleGates
+    let hits = workspace.samples.filter((s) => {
+      const exactPath =
+        s.filePath !== undefined &&
+        rawL.has(s.filePath) &&
+        (s.filePath.includes('/') || s.filePath.includes('\\'));
+      const exactIdWithGates =
+        rawL.has(s.id) &&
+        (!hasSampleGates || Object.prototype.hasOwnProperty.call(sampleGatesMap, s.id));
+      return exactPath || exactIdWithGates;
+    });
+    if (hits.length > 0) return hits;
+
+    // Tier B: exact name or exact basename match
+    hits = workspace.samples.filter(
+      (s) => rawL.has(s.name) || sampleBases(s).some((b) => baseL.has(b)),
     );
-  }
-  if (candidates.length === 0) {
-    candidates = workspace.samples.filter((s) =>
-      sampleBases(s).some((b) => stemLookupsLower.has(stripFlowExtension(b).toLowerCase())),
+    if (hits.length > 0) return hits;
+
+    // Tier C: case-insensitive basename match
+    hits = workspace.samples.filter((s) =>
+      sampleBases(s).some((b) => baseLowerL.has(b.toLowerCase())),
     );
+    if (hits.length > 0) return hits;
+
+    // Tier D: case-insensitive stem match
+    return workspace.samples.filter((s) =>
+      sampleBases(s).some((b) => stemLowerL.has(stripFlowExtension(b).toLowerCase())),
+    );
+  };
+
+  let candidates = findCandidatesForIdentifiers([trimmedKey, dataset.sampleName]);
+  if (candidates.length === 0) {
+    candidates = findCandidatesForIdentifiers([dataset.keywords?.$FIL]);
   }
 
   // Fallback: match keys of workspace.sampleGates directly when workspace.samples has no hit
   if (candidates.length === 0 && hasSampleGates) {
+    const rawLookups = new Set<string>();
+    const baseLookups = new Set<string>();
+    const baseLookupsLower = new Set<string>();
+    const stemLookupsLower = new Set<string>();
+    for (const val of [trimmedKey, dataset.sampleName, dataset.keywords?.$FIL]) {
+      if (!val) continue;
+      const t = val.trim();
+      if (!t) continue;
+      rawLookups.add(t);
+      const b = normalizeSampleBaseName(t);
+      if (b) {
+        baseLookups.add(b);
+        baseLookupsLower.add(b.toLowerCase());
+        stemLookupsLower.add(stripFlowExtension(b).toLowerCase());
+      }
+    }
     const gateKeys = Object.keys(sampleGatesMap!).filter((k) => sampleGatesMap![k].length > 0);
     const matchedKey =
       gateKeys.find((k) => rawLookups.has(k) || baseLookups.has(normalizeSampleBaseName(k))) ??
@@ -606,7 +659,7 @@ export function resolveWorkspaceSampleGates(
         matchedSampleKey: matchedKey,
         gates: sampleGatesMap![matchedKey],
         usingSampleGates: true,
-        transforms: workspace.transforms,
+        transforms: transformsFor(matchedKey),
       };
     }
     return {
@@ -675,19 +728,20 @@ export function resolveWorkspaceSampleGates(
     }
   }
 
-  const resolvedOverride =
-    hasSampleGates &&
-    Object.prototype.hasOwnProperty.call(sampleGatesMap, selected.id) &&
-    sampleGatesMap![selected.id].length > 0
-      ? sampleGatesMap![selected.id]
-      : undefined;
+  const hasExactSampleGateEntry =
+    hasSampleGates && Object.prototype.hasOwnProperty.call(sampleGatesMap, selected.id);
+  const resolvedGates = hasExactSampleGateEntry
+    ? sampleGatesMap![selected.id]
+    : hasSampleGates
+      ? []
+      : workspace.gates;
 
   return {
     sampleRef: selected,
     matchedSampleKey: selected.id,
-    gates: resolvedOverride ?? workspace.gates,
-    usingSampleGates: Boolean(resolvedOverride),
-    transforms: workspace.transforms,
+    gates: resolvedGates,
+    usingSampleGates: hasSampleGates,
+    transforms: transformsFor(selected.id),
   };
 }
 

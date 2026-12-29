@@ -268,7 +268,7 @@ export function invertSquareMatrixScaled(mat: readonly (readonly number[])[]): n
   return inv;
 }
 
-const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Unmixed-)/i;
+const COMP_PREFIX_RE = /^(?:FJComp[-_]|Comp[-_]|Unmixed[-_])/i;
 
 function stripCompPrefix(name: string): string {
   let s = name.trim();
@@ -278,12 +278,40 @@ function stripCompPrefix(name: string): string {
   return s.replace(COMP_PREFIX_RE, '');
 }
 
+function extractSignalMode(label: string): 'A' | 'H' | 'W' | undefined {
+  const cleaned = label.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
+  const m = /(?:^|[\s_-])(?:(a|area)|(h|height)|(w|width))$/i.exec(cleaned);
+  if (!m) return undefined;
+  if (m[1]) return 'A';
+  if (m[2]) return 'H';
+  if (m[3]) return 'W';
+  return undefined;
+}
+
+function isDerivedUnmixQuery(label: string): boolean {
+  return /\(\s*(?:sw[-_\s]*)?unmix\w*\s*\)/i.test(label);
+}
+
+function isMultiMarkerDumpLabel(label: string): boolean {
+  const t = label.trim();
+  if (!t) return false;
+  if (/(?:^|[^a-z0-9])dump(?:$|[^a-z0-9])/i.test(t)) return true;
+  // Multi-marker slash composite like "CD3/CD14/CD19" (but NOT "Live/Dead" or "L/D")
+  if (t.includes('/') && !/^(?:live\s*\/\s*dead|l\s*\/\s*d)(?:[\s_-]*[ahw])?$/i.test(t)) {
+    const parts = t.split('/').filter((p) => /[a-z]{2,}\d*/i.test(p));
+    if (parts.length >= 2) return true;
+  }
+  return false;
+}
+
 /**
  * Token-boundary marker ontology matcher that avoids false positives on:
  * - 2-char detector prefixes (B1-A, B4-A, PB450-A, T4, T8)
- * - Unanchored CD prefixes (CD34/CD38 != CD3, CD40/CD44 != CD4, CD80/CD86 != CD8, CD45RO != CD45)
+ * - Unanchored CD prefixes (CD34/CD38 != CD3, CD40/CD44 != CD4, CD80/CD86 != CD8, CD45-RA != CD45)
  * - Panel-specific CyTOF metal isotopes (Gd156Di != CD3 when $PnS is CXCR3)
- * - Scatter/DNA collisions (FSC-W != FSC-A, SSC-H != SSC-A, Spi1 != PI, Ir191Di != Ir193Di)
+ * - Multi-marker dump channels ("Dump (CD3/CD14/CD19)")
+ * - Distinct dyes/reagents (7-AAD != Zombie Aqua, CFSE != CellTrace Far Red, PI != PI-3K, DAPI != PI)
+ * - Signal-mode collisions (-A vs -H vs -W)
  */
 const CANONICAL_MARKER_RULES: ReadonlyArray<{ id: string; patterns: readonly RegExp[] }> = [
   { id: 'FSC-A', patterns: [/^(?:fsc|fs)[\s_-]*a$/i, /^(?:fsc|fs)$/i, /^fs[\s_-]*lin$/i] },
@@ -294,15 +322,30 @@ const CANONICAL_MARKER_RULES: ReadonlyArray<{ id: string; patterns: readonly Reg
   { id: 'SSC-W', patterns: [/^(?:ssc|ss)[\s_-]*(?:w|width)$/i] },
   { id: 'DNA1', patterns: [/(?:^|[^a-z0-9])(?:ir191di|191ir|dna1)(?:$|[^a-z0-9])/i] },
   { id: 'DNA2', patterns: [/(?:^|[^a-z0-9])(?:ir193di|193ir|dna2)(?:$|[^a-z0-9])/i] },
+  // Generic viability role (matches any viability reagent below)
   {
     id: 'LiveDead',
     patterns: [
-      /(?:^|[^a-z0-9])(?:live[\s/_-]*dead|viability|zombie|fvs\d*|cisplatin|pt194(?:di)?|194pt|pt195(?:di)?|195pt|pt198(?:di)?|198pt|rh103(?:di)?|103rh|aqua[\s_-]*amine|fixable[\s_-]*aqua|near[\s_-]*ir|efluor[\s_-]*(?:780|506|450)|sytox|draq7|7[\s_-]*aad|dead|fixable[\s_-]*viab\w*|l\/d)(?:$|[^a-z0-9])/i,
+      /(?:^|[^a-z0-9])(?:live[\s/_-]*dead|viability|fixable[\s_-]*viab\w*|dead|l\/d)(?:$|[^a-z0-9])/i,
     ],
   },
-  { id: 'CD45RA', patterns: [/(?:^|[^a-z0-9])(?:cd45ra|ptprc[\s_-]*ra)(?:$|[^a-z0-9])/i] },
-  { id: 'CD45RO', patterns: [/(?:^|[^a-z0-9])(?:cd45ro)(?:$|[^a-z0-9])/i] },
-  { id: 'CD45', patterns: [/(?:^|[^a-z0-9])(?:cd45|lca)(?:$|[^a-z0-9])/i] },
+  // Specific viability dyes (do NOT cross-bind to each other, e.g., 7-AAD != Zombie Aqua)
+  { id: 'VIAB:7-AAD', patterns: [/(?:^|[^a-z0-9])7[\s_-]*aad(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:Zombie', patterns: [/(?:^|[^a-z0-9])zombie(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:AquaAmine', patterns: [/(?:^|[^a-z0-9])(?:aqua[\s_-]*amine|fixable[\s_-]*aqua)(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:FVS', patterns: [/(?:^|[^a-z0-9])fvs\d*(?:$|[^a-z0-9])/i] },
+  {
+    id: 'VIAB:Cisplatin',
+    patterns: [/(?:^|[^a-z0-9])(?:cisplatin|pt194(?:di)?|194pt|pt195(?:di)?|195pt|pt198(?:di)?|198pt|rh103(?:di)?|103rh)(?:$|[^a-z0-9])/i],
+  },
+  { id: 'VIAB:NearIR', patterns: [/(?:^|[^a-z0-9])near[\s_-]*ir(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:eFluor', patterns: [/(?:^|[^a-z0-9])efluor[\s_-]*(?:780|506|450)(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:Sytox', patterns: [/(?:^|[^a-z0-9])sytox(?:$|[^a-z0-9])/i] },
+  { id: 'VIAB:DRAQ7', patterns: [/(?:^|[^a-z0-9])draq7(?:$|[^a-z0-9])/i] },
+  // Surface / lineage markers (hyphen-aware CD45-RA / CD45-RO before CD45; exclude LCA-FITC lectin)
+  { id: 'CD45RA', patterns: [/(?:^|[^a-z0-9])(?:cd45[\s_-]*ra|ptprc[\s_-]*ra)(?:$|[^a-z0-9])/i] },
+  { id: 'CD45RO', patterns: [/(?:^|[^a-z0-9])(?:cd45[\s_-]*ro)(?:$|[^a-z0-9])/i] },
+  { id: 'CD45', patterns: [/(?:^|[^a-z0-9])cd45(?![\s_-]*r[ao](?:$|[^a-z0-9]))(?:$|[^a-z0-9])/i] },
   { id: 'CD3', patterns: [/(?:^|[^a-z0-9])(?:cd3[edg]?)(?:$|[^a-z0-9])/i] },
   { id: 'CD4', patterns: [/(?:^|[^a-z0-9])(?:cd4)(?:$|[^a-z0-9])/i] },
   { id: 'CD8', patterns: [/(?:^|[^a-z0-9])(?:cd8[ab]?)(?:$|[^a-z0-9])/i] },
@@ -312,20 +355,35 @@ const CANONICAL_MARKER_RULES: ReadonlyArray<{ id: string; patterns: readonly Reg
   { id: 'CD16', patterns: [/(?:^|[^a-z0-9])(?:cd16|fcgr3a)(?:$|[^a-z0-9])/i] },
   { id: 'CD14', patterns: [/(?:^|[^a-z0-9])(?:cd14)(?:$|[^a-z0-9])/i] },
   { id: 'CCR7', patterns: [/(?:^|[^a-z0-9])(?:ccr7|cd197)(?:$|[^a-z0-9])/i] },
-  { id: 'CD25', patterns: [/(?:^|[^a-z0-9])(?:cd25|il2ra)(?:$|[^a-z0-9])/i] },
+  { id: 'CD25', patterns: [/(?:^|[^a-z0-9])(?:cd25|il[\s_-]*2[\s_-]*ra)(?:$|[^a-z0-9])/i] },
   { id: 'HLA-DR', patterns: [/(?:^|[^a-z0-9])(?:hla[\s_-]*dr|mhc[\s_-]*ii)(?:$|[^a-z0-9])/i] },
   { id: 'PD-1', patterns: [/(?:^|[^a-z0-9])(?:pd[\s_-]*1|cd279|pdcd1)(?:$|[^a-z0-9])/i] },
-  { id: 'CFSE', patterns: [/(?:^|[^a-z0-9])(?:cfse|ctv|celltrace\w*)(?:$|[^a-z0-9])/i] },
+  // Proliferation dyes separated so CFSE does NOT silently bind to CellTrace Far Red
+  { id: 'CFSE', patterns: [/(?:^|[^a-z0-9])cfse(?:$|[^a-z0-9])/i] },
+  { id: 'CTV', patterns: [/(?:^|[^a-z0-9])(?:ctv|celltrace[\s_-]*violet)(?:$|[^a-z0-9])/i] },
   { id: 'BeadID', patterns: [/(?:^|[^a-z0-9])(?:bead[\s_-]*apc|apc[\s_-]*bead|beadid|classification)(?:$|[^a-z0-9])/i] },
   { id: 'ReporterPE', patterns: [/(?:^|[^a-z0-9])(?:reporter[\s_-]*pe|pe[\s_-]*reporter|analyte[\s_-]*pe|reporterpe)(?:$|[^a-z0-9])/i] },
-  { id: 'DNA-H', patterns: [/(?:^|[^a-z0-9])(?:pi|dapi|dna|7[\s_-]*aad|hoechst|draq5)[\s_-]*(?:h|height)(?:$|[^a-z0-9])/i] },
-  { id: 'DNA-A', patterns: [/(?:^|[^a-z0-9])(?:pi|dapi|dna|7[\s_-]*aad|hoechst|draq5)[\s_-]*(?:a|area)(?:$|[^a-z0-9])/i] },
-  { id: 'DNA', patterns: [/(?:^|[^a-z0-9])(?:dna|pi|dapi|7[\s_-]*aad|hoechst|draq5)(?:$|[^a-z0-9])/i] },
+  // Generic DNA role vs specific DNA dyes (PI != PI-3K, DAPI != PI, DRAQ5 != PI)
+  { id: 'DNA-H', patterns: [/(?:^|[^a-z0-9])dna[\s_-]*(?:h|height)(?:$|[^a-z0-9])/i] },
+  { id: 'DNA-A', patterns: [/(?:^|[^a-z0-9])dna[\s_-]*(?:a|area)(?:$|[^a-z0-9])/i] },
+  { id: 'DNA', patterns: [/(?:^|[^a-z0-9])dna(?:$|[^a-z0-9])/i] },
+  {
+    id: 'DYE:PI',
+    patterns: [
+      /(?:^|[^a-z0-9])propidium[\s_-]*iodide(?:$|[^a-z0-9])/i,
+      /(?:^|[\s(])pi(?:[\s_-]*(?:a|h|w|area|height|width))?(?:$|[\s)])/i,
+    ],
+  },
+  { id: 'DYE:DAPI', patterns: [/(?:^|[^a-z0-9])dapi(?:$|[^a-z0-9])/i] },
+  { id: 'DYE:Hoechst', patterns: [/(?:^|[^a-z0-9])hoechst\d*(?:$|[^a-z0-9])/i] },
+  { id: 'DYE:DRAQ5', patterns: [/(?:^|[^a-z0-9])draq5(?:$|[^a-z0-9])/i] },
 ];
+
+const SPECIFIC_DNA_DYE_IDS = new Set(['DYE:PI', 'DYE:DAPI', 'DYE:Hoechst', 'DYE:DRAQ5', 'VIAB:7-AAD']);
 
 function matchSafeMarkerId(label: string): string | undefined {
   const trimmed = label.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || isMultiMarkerDumpLabel(trimmed)) return undefined;
   for (const rule of CANONICAL_MARKER_RULES) {
     if (rule.patterns.some((re) => re.test(trimmed))) {
       return rule.id;
@@ -377,14 +435,26 @@ export function resolveChannelIndex(dataset: FcsDataset, query: string): number 
     if (ci >= 0) return ci;
   }
 
+  // Never silently substitute a hardware channel for a missing derived/software-unmixed channel
+  if (isDerivedUnmixQuery(trimmed)) return -1;
+
   // Detector-token match for cytometers (e.g., Beckman CytoFLEX) that prepend custom stain labels
-  // onto the detector name in $PnS: query "B525-FITC-A" matches stain "GFP B525-FITC-A" on whole token boundary.
+  // onto the detector name in $PnS: query "B525-FITC-A" matches stain "GFP B525-FITC-A" on whitespace/paren boundaries.
+  // Never treat '-' / '_' / '/' as token boundaries so CD45 != CD45-RA, PE-Cy5 != PE-Cy5-5, IL-2 != IL-2-RA.
   const qLower = stripped.toLowerCase();
+  const qMode = extractSignalMode(stripped);
   if (qLower.length >= 4) {
-    const tokenRe = new RegExp(`(?:^|[\\s/(_-])${qLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[\\s/)_-])`, 'i');
+    const tokenRe = new RegExp(
+      `(?:^|[\\s(])${qLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[\\s)])`,
+      'i',
+    );
     const tokenIdx = dataset.channels.findIndex((c) => {
       const s = c.stain.trim();
-      return s.length > 0 && tokenRe.test(s);
+      if (!s || isMultiMarkerDumpLabel(s)) return false;
+      if (!tokenRe.test(s)) return false;
+      const cMode = extractSignalMode(s) ?? extractSignalMode(c.name);
+      if (qMode && cMode && cMode !== qMode) return false;
+      return true;
     });
     if (tokenIdx >= 0) return tokenIdx;
   }
@@ -393,12 +463,43 @@ export function resolveChannelIndex(dataset: FcsDataset, query: string): number 
   const targetOntId =
     matchSafeMarkerId(trimmed) ?? (stripped !== trimmed ? matchSafeMarkerId(stripped) : undefined);
   if (targetOntId) {
-    const isCompatible = (chOntId: string | undefined): boolean => {
+    const isScatterTarget =
+      targetOntId === 'FSC-A' ||
+      targetOntId === 'FSC-H' ||
+      targetOntId === 'FSC-W' ||
+      targetOntId === 'SSC-A' ||
+      targetOntId === 'SSC-H' ||
+      targetOntId === 'SSC-W';
+    const isDnaTarget = targetOntId === 'DNA' || targetOntId === 'DNA-A' || targetOntId === 'DNA-H';
+    const requiredMode: 'A' | 'H' | 'W' | undefined =
+      targetOntId === 'DNA-H' ? 'H' : targetOntId === 'DNA-A' ? 'A' : qMode;
+
+    const isCompatible = (chOntId: string | undefined, chMode: 'A' | 'H' | 'W' | undefined): boolean => {
       if (!chOntId) return false;
+      // Enforce signal-mode compatibility (-A vs -H vs -W) on all non-scatter channels
+      if (!isScatterTarget) {
+        if (requiredMode) {
+          if (chMode && chMode !== requiredMode) return false;
+          // DNA-H must explicitly match a Height channel
+          if (targetOntId === 'DNA-H' && chMode !== 'H') return false;
+        } else if (chMode === 'H' || chMode === 'W') {
+          // Never bind an unsuffixed marker/dye query (e.g. "7-AAD", "DRAQ5", "DNA") to Height (-H) or Width (-W)
+          return false;
+        }
+      }
       if (chOntId === targetOntId) return true;
-      // Allow generic DNA query to match DNA-A or DNA1 (but NEVER DNA-H or DNA2 for Ir191!)
-      if (targetOntId === 'DNA' && (chOntId === 'DNA-A' || chOntId === 'DNA1')) return true;
-      if (targetOntId === 'DNA-A' && chOntId === 'DNA') return true;
+      // Generic Live/Dead query may match any specific viability dye
+      if (targetOntId === 'LiveDead' && chOntId.startsWith('VIAB:')) return true;
+      // Generic DNA / DNA-A / DNA-H queries may match DNA or specific DNA dyes (with mode already enforced above)
+      if (targetOntId === 'DNA' && (chOntId === 'DNA-A' || chOntId === 'DNA1' || SPECIFIC_DNA_DYE_IDS.has(chOntId))) {
+        return true;
+      }
+      if (targetOntId === 'DNA-A' && (chOntId === 'DNA' || SPECIFIC_DNA_DYE_IDS.has(chOntId))) {
+        return true;
+      }
+      if (targetOntId === 'DNA-H' && (chOntId === 'DNA' || SPECIFIC_DNA_DYE_IDS.has(chOntId))) {
+        return true;
+      }
       return false;
     };
 
@@ -409,29 +510,25 @@ export function resolveChannelIndex(dataset: FcsDataset, query: string): number 
         stainTrim.length > 0 &&
         stainTrim.toLowerCase() !== ch.name.trim().toLowerCase();
 
+      const chMode = extractSignalMode(stainTrim) ?? extractSignalMode(ch.name);
       const stainOnt = stainTrim ? matchSafeMarkerId(stainTrim) : undefined;
-      if (isCompatible(stainOnt)) return i;
+      if (isCompatible(stainOnt, chMode)) return i;
 
-      // If $PnS carries an explicit distinct biological marker name (e.g. "GFP", "CXCR3", "Viability"),
-      // do NOT fall back to matching the detector/isotope $PnN name (except for physical scatter/DNA-A/H).
+      // If $PnS carries an explicit distinct biological marker name (e.g. "CD3", "GFP", "CXCR3", "Viability"),
+      // NEVER fall back to matching the detector/isotope $PnN name (e.g. PI-A [$PnS="CD3"] must NOT match DNA-A/PI/DAPI).
       if (stainDiffersFromName) {
         const allowNameFallback =
-          targetOntId === 'FSC-A' ||
-          targetOntId === 'FSC-H' ||
-          targetOntId === 'FSC-W' ||
-          targetOntId === 'SSC-A' ||
-          targetOntId === 'SSC-H' ||
-          targetOntId === 'SSC-W' ||
+          isScatterTarget ||
           targetOntId === 'DNA1' ||
           targetOntId === 'DNA2' ||
-          ((targetOntId === 'DNA-A' || targetOntId === 'DNA-H' || targetOntId === 'DNA') &&
-            stainOnt !== 'LiveDead');
+          (isDnaTarget && !stainOnt && /^(?:dna|pi|dapi|hoechst|draq5|7[\s_-]*aad)/i.test(stainTrim));
         if (!allowNameFallback) continue;
       }
 
       const nameOnt =
         matchSafeMarkerId(ch.name) ?? matchSafeMarkerId(stripCompPrefix(ch.name));
-      if (isCompatible(nameOnt)) return i;
+      const nameMode = extractSignalMode(ch.name);
+      if (isCompatible(nameOnt, nameMode)) return i;
     }
   }
   return -1;
@@ -1183,10 +1280,16 @@ function createColumnAccessor(
     if (space === 'raw') return rawCol;
 
     const ch: ChannelMeta = targetDs.channels[idx];
+    const strippedChName = stripCompPrefix(ch.name);
+    const strippedQueryName = stripCompPrefix(channelName);
     const tx: TransformSpecExt =
       explicitTransform ??
-      getOwn(transforms, ch.name) ??
       getOwn(transforms, channelName) ??
+      getOwn(transforms, ch.name) ??
+      getOwn(transforms, strippedQueryName) ??
+      getOwn(transforms, strippedChName) ??
+      getOwn(transforms, `Comp-${strippedChName}`) ??
+      getOwn(transforms, `FJComp-${strippedChName}`) ??
       defaultTransformForChannel(ch, targetDs.modality);
     // Gating-ML 2.0 Time transforms (e.g. FlowKit flin T=72s) operate in $TIMESTEP-scaled seconds.
     // Never trigger on injected IDENTITY_LINEAR ({ type: 'linear', min: 0, max: 1 }) for an untransformed Time axis.

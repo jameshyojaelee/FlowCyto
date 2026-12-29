@@ -450,6 +450,7 @@ export const FlowCytoWorkspaceSchema = z.object({
     }),
   ),
   sampleGates: z.record(z.string(), z.array(GateNodeSchema)).optional(),
+  sampleTransforms: z.record(z.string(), z.record(z.string(), TransformSpecSchema)).optional(),
   flowSomCodebooks: z
     .array(
       z.object({
