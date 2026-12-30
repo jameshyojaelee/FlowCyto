@@ -797,6 +797,9 @@ test('native file startup and Finder events, vault round trip and installer prev
                 directory: '/projects/exp1',
               };
             }
+            if (command === 'install_signed_update') {
+              throw new Error('NO_SIGNED_MANIFEST: mock release has no latest.json yet');
+            }
             if (command === 'save_workspace_to_path') {
               saveCalls.push({ command, args });
               return {
@@ -821,9 +824,14 @@ test('native file startup and Finder events, vault round trip and installer prev
   await expect(id('gate-count')).toHaveText('240');
   await expect(id('desktop-update-badge')).toHaveText('Update available: v9.9.9');
   await id('desktop-update-badge').click();
-  expect(
-    await page.evaluate(() => (window as unknown as { calls: string[] }).calls.includes('open_download_page')),
-  ).toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const c = (window as unknown as { calls: string[] }).calls;
+        return c.includes('install_signed_update') && c.includes('open_download_page');
+      }),
+    )
+    .toBe(true);
   await id('header-connect-ai').click();
   await expect(id('desktop-ai-wizard')).toBeVisible();
   // Already-configured apps show persistent ✓ Linked badges and clear "already linked" status without asking to restart again
