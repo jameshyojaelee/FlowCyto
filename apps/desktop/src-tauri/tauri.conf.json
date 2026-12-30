@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": "all",
     "category": "Medical",
     "shortDescription": "Open-source, local-first, AI-native flow cytometry workbench",
@@ -152,6 +153,15 @@
       "appimage": {
         "bundleMediaFramework": false
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdFQTZFODZFMzRCNkU0RUQKUldUdDVMWTBidWltZmw5SzVDcVFRODZBUHRHcHIrQjJLOXloajNxa2UxWFhVajJUYThtdEtRa24K",
+      "endpoints": [
+        "https://openscienceinfra.com/api/updates/flowcyto/latest.json",
+        "https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/latest.json"
+      ]
     }
   }
 }

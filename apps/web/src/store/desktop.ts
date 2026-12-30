@@ -344,6 +344,22 @@ export async function openDownloadPage(): Promise<void> {
   window.open(DOWNLOAD_PORTAL_URL, '_blank', 'noopener,noreferrer');
 }
 
+export async function installSignedDesktopUpdate(): Promise<
+  'installed' | 'fallback' | 'up-to-date'
+> {
+  if (isOsiMobileHost()) return 'fallback';
+  if (typeof window === 'undefined' || !window.__TAURI__) return 'fallback';
+  try {
+    await invoke<void>('install_signed_update');
+    return 'installed';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('NO_SIGNED_MANIFEST:')) return 'fallback';
+    if (msg.startsWith('UP_TO_DATE:')) return 'up-to-date';
+    throw err instanceof Error ? err : new Error(msg);
+  }
+}
+
 export type OpenedFile = { path: string; name: string };
 export type SavedFileResult = { path: string; name: string; directory?: string | null };
 export type SigCurveSendResult = {

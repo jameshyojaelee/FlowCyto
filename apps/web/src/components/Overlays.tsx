@@ -6,7 +6,12 @@ import { NotionModal } from './NotionModal';
 import { isOsiMobileHost, pickFilesMobile } from '../store/desktop';
 import { AgentHubModal } from './AgentHubModal';
 import { SampleNamesModal } from './SampleNamesModal';
-import { APP_VERSION, checkDesktopUpdate, openDownloadPage } from '../store/desktop';
+import {
+  APP_VERSION,
+  checkDesktopUpdate,
+  installSignedDesktopUpdate,
+  openDownloadPage,
+} from '../store/desktop';
 import { getState, popout } from '../store/windowManager';
 import { fixtures, type Fixture } from '../store/model';
 import { FONT_PRESETS, MOD_KEY, tabs, useStudio, viewFor, type Tab } from '../store/workspaceStore';
@@ -721,8 +726,17 @@ export function AiConsoleDrawer() {
               type="button"
               className="updateBadge flat"
               data-testid="desktop-update-badge"
-              title={`Open FlowCyto download page to update from v${APP_VERSION} to ${updateInfo.version}`}
-              onClick={() => void openDownloadPage()}
+              title={`Install signed FlowCyto ${updateInfo.version} update (or open download page)`}
+              onClick={() => {
+                void installSignedDesktopUpdate()
+                  .then((outcome) => {
+                    if (outcome === 'fallback') {
+                      return openDownloadPage();
+                    }
+                    return undefined;
+                  })
+                  .catch(() => openDownloadPage());
+              }}
             >
               Update available: {updateInfo.version}
             </button>
