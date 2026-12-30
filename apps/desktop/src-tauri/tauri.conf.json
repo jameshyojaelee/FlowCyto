@@ -159,7 +159,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdFQTZFODZFMzRCNkU0RUQKUldUdDVMWTBidWltZmw5SzVDcVFRODZBUHRHcHIrQjJLOXloajNxa2UxWFhVajJUYThtdEtRa24K",
       "endpoints": [
-        "https://openscienceinfra.com/api/updates/flowcyto/latest.json",
+        "https://openscienceinfra.com/api/updates/flowcyto/latest.json?v={{current_version}}&os={{target}}&arch={{arch}}&intent=install",
         "https://github.com/jameshyojaelee/FlowCyto/releases/latest/download/latest.json"
       ]
     }

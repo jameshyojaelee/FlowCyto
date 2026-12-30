@@ -785,6 +785,29 @@ class StudioErrorBoundary extends Component<
 }
 
 const root = createRoot(document.getElementById('root')!);
+
+// Cookie-free Web Studio session ping (strictly browser-only on deployed OSI HTTPS origins)
+try {
+  const isTauri = '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+  const host = window.location.hostname;
+  const isDeployedWeb =
+    window.location.protocol === 'https:' &&
+    (host === 'jameshyojaelee.github.io' ||
+      host === 'openscienceinfra.com' ||
+      host === 'app.openscienceinfra.com');
+  if (!isTauri && isDeployedWeb && !window.sessionStorage.getItem('osi:studio_open:flowcyto')) {
+    window.sessionStorage.setItem('osi:studio_open:flowcyto', '1');
+    void fetch('https://openscienceinfra.com/api/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app: 'flowcyto', event: 'studio_open', surface: 'web-studio', detail: 'web' }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+} catch {
+  /* ignore storage/network errors */
+}
+
 root.render(
   <div className="loading">
     <img src="./flowcyto-icon.svg" width="42" alt="" />
