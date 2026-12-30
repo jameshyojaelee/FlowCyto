@@ -1,4 +1,4 @@
-import { getCytoNormProvenance } from '@flowcyto/cyto-core';
+import { getCytoNormProvenance, sanitizeLegacyGateNode } from '@flowcyto/cyto-core';
 import type * as c from '@flowcyto/cyto-core';
 import type {
   FcsDataset as Data,
@@ -176,12 +176,15 @@ export function snapshot(
   const unmixingModels = model
     ? [model, ...workspace.unmixingModels.filter((m) => m.id !== model.id)]
     : [...workspace.unmixingModels];
+  const sanitizedSampleGates: Record<string, Gate[]> = {};
   const portableSampleGates: Record<string, Gate[]> = {};
   const sampleTransforms: Record<string, Record<string, TransformSpec>> = {};
   let hasPerSampleTransforms = false;
   samples.forEach((s, i) => {
     const sid = String(i);
-    portableSampleGates[sid] = filterPortableGates(s.gates, s.raw);
+    const cleanGates = s.gates.map((g) => sanitizeLegacyGateNode(g));
+    sanitizedSampleGates[sid] = cleanGates;
+    portableSampleGates[sid] = filterPortableGates(cleanGates, s.raw);
     if (s.transforms && Object.keys(s.transforms).length > 0) {
       sampleTransforms[sid] = s.transforms;
       hasPerSampleTransforms = true;
@@ -198,7 +201,7 @@ export function snapshot(
     activeModelId: model?.id ?? null,
     views: { ...study.views, ...(view && { [viewKey(safeIndex, gateId)]: view }) },
     layout: study.layout,
-    sampleGates: Object.fromEntries(samples.map((s, i) => [String(i), s.gates])),
+    sampleGates: sanitizedSampleGates,
     sampleBatchNorm,
     eventKeys: samples.map((s) => s.eventKey),
     derived: samples.map((s) => s.derived ?? []),

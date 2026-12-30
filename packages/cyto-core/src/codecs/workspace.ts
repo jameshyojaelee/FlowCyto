@@ -575,9 +575,115 @@ export const FlowCytoWorkspaceSchema = z.object({
     .optional(),
 });
 
+/**
+ * Strip legacy `yChannel` keys erroneously emitted on 1D range gates by older
+ * Studio builds without mutating the input object. Any other unrecognized key
+ * is preserved so strict schema validation still rejects malformed gates.
+ */
+export function sanitizeLegacyGateNode<T>(gate: T): T {
+  if (
+    gate &&
+    typeof gate === 'object' &&
+    !Array.isArray(gate) &&
+    (gate as Record<string, unknown>).type === 'range' &&
+    Object.prototype.hasOwnProperty.call(gate, 'yChannel')
+  ) {
+    const { yChannel: _legacyYChannel, ...rest } = gate as Record<string, unknown>;
+    return rest as T;
+  }
+  return gate;
+}
+
+function sanitizeLegacyGateArray(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  let changed = false;
+  const next = value.map((item) => {
+    const clean = sanitizeLegacyGateNode(item);
+    if (clean !== item) changed = true;
+    return clean;
+  });
+  return changed ? next : value;
+}
+
+function sanitizeLegacySampleGatesMap(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    const clean = sanitizeLegacyGateArray(v);
+    if (clean !== v) changed = true;
+    next[k] = clean;
+  }
+  return changed ? next : value;
+}
+
+function sanitizeLegacyWorkspaceRaw(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const ws = raw as Record<string, unknown>;
+  let changed = false;
+
+  const cleanGates = sanitizeLegacyGateArray(ws.gates);
+  if (cleanGates !== ws.gates) changed = true;
+
+  const cleanSampleGates = sanitizeLegacySampleGatesMap(ws.sampleGates);
+  if (cleanSampleGates !== ws.sampleGates) changed = true;
+
+  let cleanProvenance = ws.provenance;
+  if (Array.isArray(ws.provenance)) {
+    let provChanged = false;
+    const mappedProv = ws.provenance.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const rec = entry as Record<string, unknown>;
+      const params = rec.params;
+      if (!params || typeof params !== 'object' || Array.isArray(params)) return entry;
+      const paramsRec = params as Record<string, unknown>;
+      let paramsChanged = false;
+      const nextParams: Record<string, unknown> = { ...paramsRec };
+
+      if (Object.prototype.hasOwnProperty.call(paramsRec, 'sampleGates')) {
+        const cleanProvSampleGates = sanitizeLegacySampleGatesMap(paramsRec.sampleGates);
+        if (cleanProvSampleGates !== paramsRec.sampleGates) {
+          nextParams.sampleGates = cleanProvSampleGates;
+          paramsChanged = true;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(paramsRec, 'gates')) {
+        const cleanProvGates = sanitizeLegacyGateArray(paramsRec.gates);
+        if (cleanProvGates !== paramsRec.gates) {
+          nextParams.gates = cleanProvGates;
+          paramsChanged = true;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(paramsRec, 'gate')) {
+        const cleanProvGate = sanitizeLegacyGateNode(paramsRec.gate);
+        if (cleanProvGate !== paramsRec.gate) {
+          nextParams.gate = cleanProvGate;
+          paramsChanged = true;
+        }
+      }
+      if (!paramsChanged) return entry;
+      provChanged = true;
+      return { ...rec, params: nextParams };
+    });
+    if (provChanged) {
+      cleanProvenance = mappedProv;
+      changed = true;
+    }
+  }
+
+  if (!changed) return raw;
+  return {
+    ...ws,
+    ...(Object.prototype.hasOwnProperty.call(ws, 'gates') ? { gates: cleanGates } : {}),
+    ...(Object.prototype.hasOwnProperty.call(ws, 'sampleGates') ? { sampleGates: cleanSampleGates } : {}),
+    ...(Object.prototype.hasOwnProperty.call(ws, 'provenance') ? { provenance: cleanProvenance } : {}),
+  };
+}
+
 export function parseWorkspaceJson(input: string | unknown): FlowCytoWorkspace {
   const raw = typeof input === 'string' ? JSON.parse(input) : input;
-  return FlowCytoWorkspaceSchema.parse(raw) as FlowCytoWorkspace;
+  return FlowCytoWorkspaceSchema.parse(sanitizeLegacyWorkspaceRaw(raw)) as FlowCytoWorkspace;
 }
 
 export function serializeWorkspaceJson(workspace: FlowCytoWorkspace): string {

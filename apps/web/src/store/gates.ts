@@ -1,4 +1,4 @@
-import type { GateNode, QuadrantGateNode } from '@flowcyto/cyto-core';
+import { sanitizeLegacyGateNode, type GateNode, type QuadrantGateNode } from '@flowcyto/cyto-core';
 
 export function linked(a: GateNode, b: GateNode) {
   return (
@@ -11,10 +11,11 @@ export function linked(a: GateNode, b: GateNode) {
 }
 
 export function replaceGate(before: GateNode[], next: GateNode): GateNode[] {
+  const cleanNext = sanitizeLegacyGateNode(next);
   return before.map((g) => {
-    if (g.id === next.id) return next;
-    if (next.type !== 'quadrant' || !linked(g, next)) return g;
-    const { cx, cy, coordinateSpace, xTransform, yTransform } = next;
+    if (g.id === cleanNext.id) return cleanNext;
+    if (cleanNext.type !== 'quadrant' || !linked(g, cleanNext)) return g;
+    const { cx, cy, coordinateSpace, xTransform, yTransform } = cleanNext;
     return { ...g, cx, cy, coordinateSpace, xTransform, yTransform };
   });
 }
@@ -22,9 +23,10 @@ export function replaceGate(before: GateNode[], next: GateNode): GateNode[] {
 // A bridge edit may contain just one quadrant. Apply the same constraints as
 // an on-canvas edit without changing IDs referenced by other gates.
 export function mergeGates(before: GateNode[], incoming: GateNode[]) {
-  const ids = new Set(incoming.map((g) => g.id));
-  let merged = [...before.filter((g) => !ids.has(g.id)), ...incoming];
-  for (const next of incoming) {
+  const cleanIncoming = incoming.map((g) => sanitizeLegacyGateNode(g));
+  const ids = new Set(cleanIncoming.map((g) => g.id));
+  let merged = [...before.filter((g) => !ids.has(g.id)), ...cleanIncoming];
+  for (const next of cleanIncoming) {
     if (next.type !== 'quadrant') continue;
     if (
       merged.some(

@@ -1,6 +1,7 @@
 import type { GatingTemplatePack } from '@flowcyto/cyto-data';
 import { bin1D } from './binning.js';
 import { applyCompensation, unmixSpectral } from './compensation.js';
+import { sanitizeLegacyGateNode } from './codecs/workspace.js';
 import {
   defaultTransformForChannel,
   forwardTransformValue,
@@ -15,6 +16,7 @@ import type {
   FmoValidationResult,
   GateNode,
   ProposedGate,
+  RangeGateNode,
   SpectralUnmixingModel,
   SpilloverMatrixData,
   TransformSpec,
@@ -3889,7 +3891,7 @@ export function applyGateTemplate(
       }
       const xName = dataset.channels[xIdx].name;
       if (g.type === 'range') {
-        mapped.push({ ...g, xChannel: xName });
+        mapped.push({ ...(sanitizeLegacyGateNode(g) as RangeGateNode), xChannel: xName });
         validIds.add(g.id);
       } else {
         const yIdx = resolveChannelIndex(dataset, g.yChannel);

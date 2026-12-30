@@ -218,15 +218,19 @@ function attachDefaultGateTransforms(
   gates: readonly Gate[],
   transforms: Record<string, TransformSpec>,
 ): Gate[] {
-  return gates.map((g) =>
-    g.type === 'boolean'
-      ? g
-      : {
-          ...g,
-          xTransform: g.xTransform ?? transforms[g.xChannel],
-          yTransform: g.yTransform ?? ('yChannel' in g ? transforms[g.yChannel] : undefined),
-        },
-  );
+  return gates.map((g) => {
+    if (g.type === 'boolean') return g;
+    if (g.type === 'range') {
+      const clean = c.sanitizeLegacyGateNode(g);
+      const xTransform = clean.xTransform ?? transforms[clean.xChannel];
+      return xTransform ? { ...clean, xTransform } : clean;
+    }
+    return {
+      ...g,
+      xTransform: g.xTransform ?? transforms[g.xChannel],
+      yTransform: g.yTransform ?? transforms[g.yChannel],
+    };
+  });
 }
 
 function canApplyCompensation(ds: Data, comp: CompensationMatrix): boolean {

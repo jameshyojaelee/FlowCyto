@@ -164,8 +164,9 @@ export function restoreStudio(
     next.customName = typeof savedCustom === 'string' && savedCustom.trim() ? savedCustom.trim() : undefined;
     next.name = resolveSampleName(next, sampleNaming, study.fixture === 'local');
 
-    const topLevelGates = ws.sampleGates?.[ref.id] ?? (ref.id === String(index) ? ws.gates : undefined);
-    const savedStudioGates = saved.sampleGates?.[ref.id];
+    const rawTopLevelGates = ws.sampleGates?.[ref.id] ?? (ref.id === String(index) ? ws.gates : undefined);
+    const topLevelGates = rawTopLevelGates?.map((g) => c.sanitizeLegacyGateNode(g));
+    const savedStudioGates = saved.sampleGates?.[ref.id]?.map((g) => c.sanitizeLegacyGateNode(g));
     let rawGates: c.GateNode[];
     if (savedStudioGates) {
       const savedPortable = filterPortableGates(savedStudioGates, next.raw);
@@ -186,7 +187,7 @@ export function restoreStudio(
     } else {
       rawGates = topLevelGates ?? [];
     }
-    next.gates = rawGates.map((g) => c.GateNodeSchema.parse(g));
+    next.gates = rawGates.map((g) => c.GateNodeSchema.parse(c.sanitizeLegacyGateNode(g)));
     const evalCtx = {
       compensationMatrices: ws.compensationMatrices,
       unmixingModels: ws.unmixingModels,

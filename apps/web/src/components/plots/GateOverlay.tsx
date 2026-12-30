@@ -2,6 +2,7 @@ import { useRef, useState, useEffect, type MouseEvent, type PointerEvent } from 
 import {
   forwardTransformValue,
   inverseTransformValue,
+  sanitizeLegacyGateNode,
   type FcsDataset,
   type TransformSpec,
   type GateNode,
@@ -67,10 +68,12 @@ export function move(g: Shape, i: number, [x, y]: Pt): Shape {
   switch (g.type) {
     case 'polygon':
       return { ...g, vertices: g.vertices.map((p, j) => (j === i ? [x, y] : p)) };
-    case 'range':
+    case 'range': {
+      const clean = sanitizeLegacyGateNode(g);
       return i
-        ? { ...g, max: Math.max(x, g.min + minSpan) }
-        : { ...g, min: Math.min(g.max - minSpan, x) };
+        ? { ...clean, max: Math.max(x, clean.min + minSpan) }
+        : { ...clean, min: Math.min(clean.max - minSpan, x) };
+    }
     case 'quadrant':
       return { ...g, cx: x, cy: y };
     case 'ellipse': {
@@ -155,13 +158,14 @@ export function translateGate(
           break;
         }
         case 'range': {
-          const p0 = map([g.min, 0.5]);
-          const p1 = map([g.max, 0.5]);
+          const clean = sanitizeLegacyGateNode(g);
+          const p0 = map([clean.min, 0.5]);
+          const p1 = map([clean.max, 0.5]);
           clampShift([p0, p1]);
           const n0 = map([p0[0] + dxDisp, 0.5], true)[0];
           const n1 = map([p1[0] + dxDisp, 0.5], true)[0];
           if (Number.isFinite(n0) && Number.isFinite(n1)) {
-            return { ...g, min: Math.min(n0, n1), max: Math.max(n0, n1) };
+            return { ...clean, min: Math.min(n0, n1), max: Math.max(n0, n1) };
           }
           break;
         }
@@ -251,15 +255,17 @@ export function translateGate(
         dy = clampRange(dy, loY - g.cy, hiY - g.cy);
       }
       return { ...g, cx: g.cx + dx, cy: g.cy + dy };
-    case 'range':
+    case 'range': {
+      const clean = sanitizeLegacyGateNode(g);
       if (clamp) {
-        const gMin = Math.min(g.min, g.max),
-          gMax = Math.max(g.min, g.max);
+        const gMin = Math.min(clean.min, clean.max),
+          gMax = Math.max(clean.min, clean.max);
         const loX = Math.min(bMinX, gMin),
           hiX = Math.max(bMaxX, gMax);
         dx = clampRange(dx, loX - gMin, hiX - gMax);
       }
-      return { ...g, min: g.min + dx, max: g.max + dx };
+      return { ...clean, min: clean.min + dx, max: clean.max + dx };
+    }
     case 'quadrant': {
       const loX = Math.min(bMinX, g.cx),
         hiX = Math.max(bMaxX, g.cx);
@@ -454,6 +460,71 @@ function viewBoundsInSaved(map: (p: Pt, reverse?: boolean) => Pt): Bounds {
     };
   }
   return { minX: 0, maxX: 1, minY: 0, maxY: 1 };
+}
+export function createGateShape(
+  tool: Exclude<GateNode['type'], 'boolean'>,
+  view: View,
+  a: Pt,
+  b: Pt,
+  options: {
+    id?: string;
+    name?: string;
+    parentId: string | null;
+    gateCount: number;
+    points?: Pt[];
+  },
+): Shape {
+  const { x, y, tx, ty } = view;
+  const common = {
+    id: options.id ?? 'gate_' + Date.now(),
+    name: options.name ?? tool[0].toUpperCase() + tool.slice(1) + ' ' + (options.gateCount + 1),
+    parentId: options.parentId,
+    xChannel: x,
+    xTransform: tx,
+    coordinateSpace: 'display' as const,
+  };
+  const [u, v] = a,
+    [w, z] = b;
+  if (tool === 'range') {
+    return { ...common, type: 'range', min: Math.min(u, w), max: Math.max(u, w) };
+  }
+  const base2d = {
+    ...common,
+    yChannel: y,
+    yTransform: ty,
+  };
+  switch (tool) {
+    case 'ellipse':
+      return {
+        ...base2d,
+        type: 'ellipse',
+        cx: (u + w) / 2,
+        cy: (z + v) / 2,
+        rx: Math.abs(u - w) / 2,
+        ry: Math.abs(z - v) / 2,
+        angleRad: 0,
+      };
+    case 'polygon':
+      return { ...base2d, type: 'polygon', vertices: options.points ?? [] };
+    case 'quadrant':
+      return {
+        ...base2d,
+        type: 'quadrant',
+        cx: w,
+        cy: z,
+        region: 'Q2',
+        name: options.name ?? 'Quadrant Q2 · ' + (options.gateCount + 1),
+      };
+    default:
+      return {
+        ...base2d,
+        type: 'rectangle',
+        xMin: Math.min(u, w),
+        xMax: Math.max(u, w),
+        yMin: Math.min(v, z),
+        yMax: Math.max(v, z),
+      };
+  }
 }
 export function nudge(g: Shape, saved: View, current: View, key: string, step: number) {
   const { map } = projection(g, saved, current);
@@ -652,53 +723,12 @@ export function GateOverlay({
     return [clip((e.clientX - r.left) / r.width), clip(1 - (e.clientY - r.top) / r.height)];
   }
   function shape(a: Pt, b: Pt): Shape {
-    const { x, y, tx, ty } = s!.view;
-    const base = {
-      id: 'gate_' + Date.now(),
-      name: tool[0].toUpperCase() + tool.slice(1) + ' ' + (s!.gates.length + 1),
+    const drawTool: Exclude<GateNode['type'], 'boolean'> = tool === 'select' ? 'rectangle' : tool;
+    return createGateShape(drawTool, s!.view, a, b, {
       parentId: parentId !== undefined ? parentId : (s!.gate?.id ?? null),
-      xChannel: x,
-      yChannel: y,
-      xTransform: tx,
-      yTransform: ty,
-      coordinateSpace: 'display' as const,
-    };
-    const [u, v] = a,
-      [w, z] = b;
-    switch (tool) {
-      case 'ellipse':
-        return {
-          ...base,
-          type: 'ellipse',
-          cx: (u + w) / 2,
-          cy: (z + v) / 2,
-          rx: Math.abs(u - w) / 2,
-          ry: Math.abs(z - v) / 2,
-          angleRad: 0,
-        };
-      case 'range':
-        return { ...base, type: 'range', min: Math.min(u, w), max: Math.max(u, w) };
-      case 'polygon':
-        return { ...base, type: 'polygon', vertices: points };
-      case 'quadrant':
-        return {
-          ...base,
-          type: 'quadrant',
-          cx: w,
-          cy: z,
-          region: 'Q2',
-          name: 'Quadrant Q2 · ' + (s!.gates.length + 1),
-        };
-      default:
-        return {
-          ...base,
-          type: 'rectangle',
-          xMin: Math.min(u, w),
-          xMax: Math.max(u, w),
-          yMin: Math.min(v, z),
-          yMax: Math.max(v, z),
-        };
-    }
+      gateCount: s!.gates.length,
+      points,
+    });
   }
   function findHitSibling(p: Pt): Shape | undefined {
     if (!s || !siblings.length) return undefined;

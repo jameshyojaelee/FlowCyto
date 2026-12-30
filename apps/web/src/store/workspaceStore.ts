@@ -844,7 +844,8 @@ export function useWorkspace() {
     }
     return list;
   }
-  function add(g: c.GateNode) {
+  function add(rawGate: c.GateNode) {
+    const g = c.sanitizeLegacyGateNode(rawGate);
     const preservedType = (node: c.GateNode): View | undefined => {
       if (node.type === 'boolean') return undefined;
       const base = viewFor(data, node);
