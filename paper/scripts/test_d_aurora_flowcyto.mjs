@@ -21,6 +21,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -28,13 +29,21 @@ import {
   matrixConditionNumber,
   parseFcs,
   unmixSpectral,
-} from '/scratch/jameslee/projects/FlowCyto/packages/cyto-core/dist/index.js';
+} from '../../packages/cyto-core/dist/index.js';
 
-const WORK_DIR = '/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d';
+const DATA_ROOT = process.env.FLOWCYTO_PAPER_DATA || path.join(os.tmpdir(), 'flowcyto-paper-data');
+const WORK_DIR = path.join(DATA_ROOT, 'phase1', 'work_cd', 'test_d');
 fs.mkdirSync(WORK_DIR, { recursive: true });
 
-const PANEL_BASE =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/extracted/tumor_total_panel/tumor_total_panel';
+const PANEL_BASE = path.join(
+  DATA_ROOT,
+  'raw',
+  'track4_spectral',
+  'zenodo_23235346',
+  'extracted',
+  'tumor_total_panel',
+  'tumor_total_panel',
+);
 const RAW_T5 = path.join(PANEL_BASE, 'raw', 'Tube_005.fcs');
 const UNM_T5 = path.join(PANEL_BASE, 'unmixed', 'Tube_005.fcs');
 const RAW_REF_DIR = path.join(PANEL_BASE, 'raw', 'Reference Group');

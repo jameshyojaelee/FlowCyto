@@ -27,7 +27,9 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import os
 import pathlib
+import tempfile
 import time
 import flowio
 import numpy as np
@@ -35,10 +37,19 @@ import scipy.linalg
 import scipy.optimize
 import scipy.stats
 
-WORK_DIR = pathlib.Path("/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d")
-PANEL_BASE = pathlib.Path(
-    "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/extracted/"
-    "tumor_total_panel/tumor_total_panel"
+DATA_ROOT = pathlib.Path(
+    os.environ.get("FLOWCYTO_PAPER_DATA")
+    or os.path.join(tempfile.gettempdir(), "flowcyto-paper-data")
+)
+WORK_DIR = DATA_ROOT / "phase1" / "work_cd" / "test_d"
+PANEL_BASE = (
+    DATA_ROOT
+    / "raw"
+    / "track4_spectral"
+    / "zenodo_23235346"
+    / "extracted"
+    / "tumor_total_panel"
+    / "tumor_total_panel"
 )
 
 

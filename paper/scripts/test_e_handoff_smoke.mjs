@@ -6,29 +6,61 @@
  *    `101_DEN084Y5_15_E01_008_clean.fcs` with a real migrated `.wsp` gate.
  * 2) Runs `flowcyto plot --format osi-handoff-v2 --to-app figsmith` on
  *    Cytek Aurora `Tube_005.fcs` (Zenodo 23235346).
- * 3) Inspects every emitted file in `/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/`,
+ * 3) Inspects every emitted file in `$FLOWCYTO_PAPER_DATA/phase1/handoff_smoke/`,
  *    verifies schemaVersion, toApp, digest field presence/format, independently recomputes SHA-256
  *    of the clean SVG payload and source FCS file, and validates SVG XML via Python `lxml.etree`.
  */
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const NODE_BIN = '/gpfs/commons/home/jameslee/.local/share/t3-node/bin/node';
-const PY_BIN = '/scratch/jameslee/paper-data/flowcyto/envs/py-ref/bin/python';
-const CLI_JS = '/scratch/jameslee/projects/FlowCyto/packages/cli/dist/index.js';
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DATA_ROOT = process.env.FLOWCYTO_PAPER_DATA || path.join(os.tmpdir(), 'flowcyto-paper-data');
+const NODE_BIN = process.env.NODE_BIN || process.execPath;
+const PY_BIN = process.env.PYTHON_BIN || path.join(DATA_ROOT, 'envs', 'py-ref', 'bin', 'python');
+const CLI_JS = path.resolve(SCRIPT_DIR, '../../packages/cli/dist/index.js');
 
-const PHASE1_DIR = '/scratch/jameslee/paper-data/flowcyto/phase1';
+const PHASE1_DIR = path.join(DATA_ROOT, 'phase1');
 const SMOKE_DIR = path.join(PHASE1_DIR, 'handoff_smoke');
 fs.mkdirSync(SMOKE_DIR, { recursive: true });
 
-const ICS_WSP =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/8_color_ICS.wsp';
-const ICS_FCS =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/fcs_files/101_DEN084Y5_15_E01_008_clean.fcs';
-const AURORA_FCS =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/extracted/tumor_total_panel/tumor_total_panel/unmixed/Tube_005.fcs';
+const ICS_WSP = path.join(
+  DATA_ROOT,
+  'raw',
+  'track3_wsp',
+  'flowkit',
+  'extracted',
+  'FlowKit-f2159043b6a56e527d4baacf97490caf8354618e',
+  'data',
+  '8_color_data_set',
+  '8_color_ICS.wsp',
+);
+const ICS_FCS = path.join(
+  DATA_ROOT,
+  'raw',
+  'track3_wsp',
+  'flowkit',
+  'extracted',
+  'FlowKit-f2159043b6a56e527d4baacf97490caf8354618e',
+  'data',
+  '8_color_data_set',
+  'fcs_files',
+  '101_DEN084Y5_15_E01_008_clean.fcs',
+);
+const AURORA_FCS = path.join(
+  DATA_ROOT,
+  'raw',
+  'track4_spectral',
+  'zenodo_23235346',
+  'extracted',
+  'tumor_total_panel',
+  'tumor_total_panel',
+  'unmixed',
+  'Tube_005.fcs',
+);
 
 const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 

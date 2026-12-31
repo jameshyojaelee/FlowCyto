@@ -1917,7 +1917,7 @@ args = ["-y", "@modelcontextprotocol/server-github"]
     }
 
     #[test]
-    fn loop7_installer_jsonc_readonly_antigravity_path_and_forbidden_roots() {
+    fn installer_jsonc_readonly_antigravity_path_and_forbidden_roots() {
         let dir = tempdir().unwrap();
         let vault = dir.path().join("vault");
         fs::create_dir_all(&vault).unwrap();

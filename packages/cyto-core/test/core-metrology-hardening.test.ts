@@ -116,7 +116,7 @@ function makeValidMinimalPng(options?: {
   return merged;
 }
 
-describe('Loop 10 @flowcyto/cyto-core metrology & OSI v2 firewall hardening', () => {
+describe('@flowcyto/cyto-core metrology & OSI v2 firewall hardening', () => {
   describe('P0-FC-2: unmixSpectral signature conditioning & detector-dropout observability', () => {
     it('rejects rank-0, duplicate/collinear, and ill-conditioned (> 1e8) signature matrices across ols, wls, and nnls', () => {
       const ds = makeDataset(

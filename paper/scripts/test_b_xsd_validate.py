@@ -19,18 +19,30 @@ Test B (Orchestrator & Strict ISAC Gating-ML 2.0 XSD Validator):
 import json
 import os
 import subprocess
+import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 
 import lxml.etree as ET
 import xmlschema
 
-NODE_BIN = "/gpfs/commons/home/jameslee/.local/share/t3-node/bin/node"
-PHASE1_DIR = "/scratch/jameslee/paper-data/flowcyto/phase1"
-SCRIPTS_DIR = os.path.join(PHASE1_DIR, "scripts")
+DATA_ROOT = os.environ.get(
+    "FLOWCYTO_PAPER_DATA",
+    os.path.join(tempfile.gettempdir(), "flowcyto-paper-data"),
+)
+NODE_BIN = os.environ.get("NODE_BIN", "node")
+PHASE1_DIR = os.path.join(DATA_ROOT, "phase1")
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 WORK_DIR = os.path.join(PHASE1_DIR, "test_b_work")
 
-ISAC_ROOT = "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122"
+ISAC_ROOT = os.path.join(
+    DATA_ROOT,
+    "raw",
+    "track2_gatingml",
+    "isac_gatingml_2_0",
+    "extracted",
+    "Gating-ML 2.0 Full 20130122",
+)
 XSD_DIR = os.path.join(ISAC_ROOT, "XSD")
 GML_XSD_PATH = os.path.join(XSD_DIR, "Gating-ML.v2.0.xsd")
 TX_XSD_PATH = os.path.join(XSD_DIR, "Transformations.v2.0.xsd")
@@ -228,7 +240,18 @@ def main():
         ex["has_spectrum_matrix_element"] = "spectrumMatrix" in xtxt
 
     # Verify Bioconductor gatingMLData Gml2 parity
-    bioc_gml2_expected = "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/gatingMLData/extdata/Gml2/ExpectedResults"
+    bioc_gml2_expected = os.path.join(
+        DATA_ROOT,
+        "envs",
+        "r-ref",
+        "lib",
+        "R",
+        "library",
+        "gatingMLData",
+        "extdata",
+        "Gml2",
+        "ExpectedResults",
+    )
     bioc_txt_count = 0
     if os.path.isdir(bioc_gml2_expected):
         for _, _, fns in os.walk(bioc_gml2_expected):

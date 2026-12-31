@@ -7,7 +7,7 @@
     "results_abe": "2026-12-28T18:52:08.240986+00:00",
     "results_cd": "2026-12-28T19:15:54+00:00"
   },
-  "host": "ne1dc6-006.nygenome.org",
+  "host": "linux-x86_64",
   "env_summary": {
     "flowcyto_version": "0.1.17",
     "flowcyto_commit": "61d4305fc29cfa6795c941803c913831db8a0feb",
@@ -131,7 +131,7 @@
   "test_a_fcs_dialects": {
     "generated_at_utc": "2026-12-28T18:52:08.021668+00:00",
     "zam36_mixed_type_fcs32": {
-      "file": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
+      "file": "raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
       "header_keywords": {
         "version": "FCS3.2",
         "$DATATYPE": "F",
@@ -944,7 +944,7 @@
         "id": "zenodo_19221995_fcs32__Zam36_YFP.fcs",
         "group": "zenodo_19221995_fcs32",
         "filename": "Zam36 YFP.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
+        "path": "raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1089,7 +1089,7 @@
         "id": "flowio_fixtures__100715.fcs",
         "group": "flowio_fixtures",
         "filename": "100715.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/100715.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/100715.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1169,7 +1169,7 @@
         "id": "flowio_fixtures__3FITC_4PE_004.fcs",
         "group": "flowio_fixtures",
         "filename": "3FITC_4PE_004.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/3FITC_4PE_004.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/3FITC_4PE_004.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1231,7 +1231,7 @@
         "id": "flowio_fixtures__B01_KC-A-W---91-US.fcs",
         "group": "flowio_fixtures",
         "filename": "B01 KC-A-W---91-US.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/B01 KC-A-W---91-US.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/B01 KC-A-W---91-US.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1306,7 +1306,7 @@
         "id": "flowio_fixtures__G11.fcs",
         "group": "flowio_fixtures",
         "filename": "G11.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/G11.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/G11.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1378,7 +1378,7 @@
         "id": "flowio_fixtures__coulter.lmd",
         "group": "flowio_fixtures",
         "filename": "coulter.lmd",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/coulter.lmd",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/coulter.lmd",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -1484,7 +1484,7 @@
         "id": "flowio_fixtures__data1.fcs",
         "group": "flowio_fixtures",
         "filename": "data1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data1.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1546,7 +1546,7 @@
         "id": "flowio_fixtures__data_start_offset_discrepancy_example.fcs",
         "group": "flowio_fixtures",
         "filename": "data_start_offset_discrepancy_example.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data_start_offset_discrepancy_example.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data_start_offset_discrepancy_example.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1609,7 +1609,7 @@
         "id": "flowio_fixtures__data_stop_offset_discrepancy_example.fcs",
         "group": "flowio_fixtures",
         "filename": "data_stop_offset_discrepancy_example.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data_stop_offset_discrepancy_example.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/data_stop_offset_discrepancy_example.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1672,7 +1672,7 @@
         "id": "flowio_fixtures__variable_int_example.fcs",
         "group": "flowio_fixtures",
         "filename": "variable_int_example.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/variable_int_example.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/variable_int_example.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1735,7 +1735,7 @@
         "id": "flowio_fixtures__Ki67-117_tube_1.LMD",
         "group": "flowio_fixtures",
         "filename": "Ki67-117 tube 1.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/empty_timestep/Ki67-117 tube 1.LMD",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/empty_timestep/Ki67-117 tube 1.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1797,7 +1797,7 @@
         "id": "flowio_fixtures__M0_WM278_S1.fcs",
         "group": "flowio_fixtures",
         "filename": "M0_WM278_S1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/zero_gain/M0_WM278_S1.fcs",
+        "path": "raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files/zero_gain/M0_WM278_S1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1868,7 +1868,7 @@
         "id": "zenodo_18439538__H1.fcs",
         "group": "zenodo_18439538",
         "filename": "H1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H1.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/H1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -1943,7 +1943,7 @@
         "id": "zenodo_18439538__H2.fcs",
         "group": "zenodo_18439538",
         "filename": "H2.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H2.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/H2.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2018,7 +2018,7 @@
         "id": "zenodo_18439538__H3.fcs",
         "group": "zenodo_18439538",
         "filename": "H3.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H3.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/H3.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2093,7 +2093,7 @@
         "id": "zenodo_18439538__L1.fcs",
         "group": "zenodo_18439538",
         "filename": "L1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L1.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/L1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2168,7 +2168,7 @@
         "id": "zenodo_18439538__L2.fcs",
         "group": "zenodo_18439538",
         "filename": "L2.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L2.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/L2.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2243,7 +2243,7 @@
         "id": "zenodo_18439538__L3.fcs",
         "group": "zenodo_18439538",
         "filename": "L3.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L3.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/L3.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2318,7 +2318,7 @@
         "id": "zenodo_18439538__M1.fcs",
         "group": "zenodo_18439538",
         "filename": "M1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M1.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/M1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2393,7 +2393,7 @@
         "id": "zenodo_18439538__M2.fcs",
         "group": "zenodo_18439538",
         "filename": "M2.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M2.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/M2.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2468,7 +2468,7 @@
         "id": "zenodo_18439538__M3.fcs",
         "group": "zenodo_18439538",
         "filename": "M3.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M3.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/M3.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2543,7 +2543,7 @@
         "id": "zenodo_18439538__WT1.fcs",
         "group": "zenodo_18439538",
         "filename": "WT1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/WT1.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/WT1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2618,7 +2618,7 @@
         "id": "zenodo_18439538__WT2.fcs",
         "group": "zenodo_18439538",
         "filename": "WT2.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/WT2.fcs",
+        "path": "raw/track1_fcs/zenodo_18439538/files/WT2.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2693,7 +2693,7 @@
         "id": "flowPloidyData_fcs__08.328",
         "group": "flowPloidyData_fcs",
         "filename": "08.328",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/08.328",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/08.328",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -2755,7 +2755,7 @@
         "id": "flowPloidyData_lmd__188-15.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "188-15.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/188-15.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/188-15.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -2868,7 +2868,7 @@
         "id": "flowPloidyData_lmd__222.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "222.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/222.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/222.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -2981,7 +2981,7 @@
         "id": "flowPloidyData_lmd__240_S.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "240+S.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/240+S.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/240+S.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3094,7 +3094,7 @@
         "id": "flowPloidyData_lmd__240-4-2_rad.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "240-4-2+rad.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/240-4-2+rad.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/240-4-2+rad.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3207,7 +3207,7 @@
         "id": "flowPloidyData_lmd__248_S.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "248+S.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/248+S.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/248+S.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3320,7 +3320,7 @@
         "id": "flowPloidyData_lmd__248_r.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "248+r.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/248+r.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/248+r.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3433,7 +3433,7 @@
         "id": "flowPloidyData_lmd__337.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "337.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/337.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/337.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3546,7 +3546,7 @@
         "id": "flowPloidyData_lmd__350.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "350.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/350.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/350.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3659,7 +3659,7 @@
         "id": "flowPloidyData_lmd__358.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "358.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/358.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/358.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3772,7 +3772,7 @@
         "id": "flowPloidyData_lmd__597.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "597.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/597.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/597.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3885,7 +3885,7 @@
         "id": "flowPloidyData_lmd__734.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "734.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/734.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/734.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -3998,7 +3998,7 @@
         "id": "flowPloidyData_lmd__744.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "744.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/744.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/744.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -4111,7 +4111,7 @@
         "id": "flowPloidyData_lmd__S.621.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "S.621.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/S.621.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/S.621.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -4224,7 +4224,7 @@
         "id": "flowPloidyData_lmd__SM239.LMD",
         "group": "flowPloidyData_lmd",
         "filename": "SM239.LMD",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/SM239.LMD",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/SM239.LMD",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 2,
@@ -4337,7 +4337,7 @@
         "id": "flowPloidyData_fcs__vac",
         "group": "flowPloidyData_fcs",
         "filename": "vac",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata/vac",
+        "path": "envs/r-ref/lib/R/library/flowPloidyData/extdata/vac",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4399,7 +4399,7 @@
         "id": "flowWorkspaceData__CytoTrol_CytoTrol_1.fcs",
         "group": "flowWorkspaceData",
         "filename": "CytoTrol_CytoTrol_1.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata/CytoTrol_CytoTrol_1.fcs",
+        "path": "envs/r-ref/lib/R/library/flowWorkspaceData/extdata/CytoTrol_CytoTrol_1.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4473,7 +4473,7 @@
         "id": "flowWorkspaceData__CytoTrol_CytoTrol_2.fcs",
         "group": "flowWorkspaceData",
         "filename": "CytoTrol_CytoTrol_2.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata/CytoTrol_CytoTrol_2.fcs",
+        "path": "envs/r-ref/lib/R/library/flowWorkspaceData/extdata/CytoTrol_CytoTrol_2.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4547,7 +4547,7 @@
         "id": "flowWorkspaceData__a2004_O1T2pb05i_A1_A01.fcs",
         "group": "flowWorkspaceData",
         "filename": "a2004_O1T2pb05i_A1_A01.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata/a2004_O1T2pb05i_A1_A01.fcs",
+        "path": "envs/r-ref/lib/R/library/flowWorkspaceData/extdata/a2004_O1T2pb05i_A1_A01.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4622,7 +4622,7 @@
         "id": "flowWorkspaceData__a2004_O1T2pb05i_A2_A02.fcs",
         "group": "flowWorkspaceData",
         "filename": "a2004_O1T2pb05i_A2_A02.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata/a2004_O1T2pb05i_A2_A02.fcs",
+        "path": "envs/r-ref/lib/R/library/flowWorkspaceData/extdata/a2004_O1T2pb05i_A2_A02.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4697,7 +4697,7 @@
         "id": "flowWorkspaceData__124500.fcs",
         "group": "flowWorkspaceData",
         "filename": "124500.fcs",
-        "path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata/diva/124500.fcs",
+        "path": "envs/r-ref/lib/R/library/flowWorkspaceData/extdata/diva/124500.fcs",
         "ts_ok": true,
         "ts_error": null,
         "ts_dataset_count": 1,
@@ -4773,7 +4773,7 @@
   "test_b_gatingml_isac": {
     "generated_at_utc": "2026-12-28T18:49:40.349911+00:00",
     "suite_verification": {
-      "isac_archive_root": "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122",
+      "isac_archive_root": "raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122",
       "set1_mask_count": 50,
       "set1_events": 13367,
       "set2_mask_count": 30,
@@ -4826,9 +4826,9 @@
         }
       ],
       "official_xsd_files": [
-        "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/Gating-ML.v2.0.xsd",
-        "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/Transformations.v2.0.xsd",
-        "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/DataTypes.v2.0.xsd"
+        "raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/Gating-ML.v2.0.xsd",
+        "raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/Transformations.v2.0.xsd",
+        "raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122/XSD/DataTypes.v2.0.xsd"
       ],
       "official_isac_xml_xsd_sanity_checks": {
         "official_set1_gates1.xml": {
@@ -12220,7 +12220,7 @@
       {
         "id": "ws_uncompensated_all_gate_types",
         "description": "Uncompensated workspace with polygon, rectangle, range, ellipse, quadrant, boolean AND/OR/NOT gates and linear/logicle/arcsinh/log10 transforms",
-        "xml_path": "/scratch/jameslee/paper-data/flowcyto/phase1/test_b_work/exported_xml/ws_uncompensated_all_gate_types.xml",
+        "xml_path": "phase1/test_b_work/exported_xml/ws_uncompensated_all_gate_types.xml",
         "gate_count": 7,
         "byte_length": 5098,
         "validation": {
@@ -12349,7 +12349,7 @@
       {
         "id": "ws_fcs_compensated",
         "description": "FCS-compensated workspace (compensationRef=\"FCS\") with polygon, rectangle, ellipse, quadrant",
-        "xml_path": "/scratch/jameslee/paper-data/flowcyto/phase1/test_b_work/exported_xml/ws_fcs_compensated.xml",
+        "xml_path": "phase1/test_b_work/exported_xml/ws_fcs_compensated.xml",
         "gate_count": 2,
         "byte_length": 2233,
         "validation": {
@@ -12366,7 +12366,7 @@
       {
         "id": "ws_custom_spillover_matrix",
         "description": "Custom spillover matrix workspace (compensationRef=\"MySpill\") \u2014 tests whether writeGatingMl emits <transforms:spectrumMatrix> or leaves dangling compensation-ref",
-        "xml_path": "/scratch/jameslee/paper-data/flowcyto/phase1/test_b_work/exported_xml/ws_custom_spillover_matrix.xml",
+        "xml_path": "phase1/test_b_work/exported_xml/ws_custom_spillover_matrix.xml",
         "gate_count": 1,
         "byte_length": 1264,
         "validation": {
@@ -12383,7 +12383,7 @@
       {
         "id": "ws_roundtrip_isac_set1",
         "description": "Round-trip export of parseGatingMl(gates1.xml) via writeGatingMl",
-        "xml_path": "/scratch/jameslee/paper-data/flowcyto/phase1/test_b_work/exported_xml/ws_roundtrip_isac_set1.xml",
+        "xml_path": "phase1/test_b_work/exported_xml/ws_roundtrip_isac_set1.xml",
         "gate_count": 53,
         "byte_length": 26424,
         "validation": {
@@ -23081,7 +23081,7 @@
         "conditionNumber": 36.75604838052315,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_ols_af.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_ols_af.f32"
       },
       "wls_default_af": {
         "method": "wls",
@@ -23096,7 +23096,7 @@
         "conditionNumber": 36.75604838052315,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_wls_default_af.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_wls_default_af.f32"
       },
       "wls_explicit_af": {
         "method": "wls",
@@ -23111,7 +23111,7 @@
         "conditionNumber": 36.75604838052315,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_wls_explicit_af.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_wls_explicit_af.f32"
       },
       "nnls_af": {
         "method": "nnls",
@@ -23126,7 +23126,7 @@
         "conditionNumber": 36.75604838052315,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_nnls_af.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_nnls_af.f32"
       },
       "ols_noaf": {
         "method": "ols",
@@ -23141,7 +23141,7 @@
         "conditionNumber": 35.30376304580305,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_ols_noaf.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_ols_noaf.f32"
       },
       "wls_default_noaf": {
         "method": "wls",
@@ -23156,7 +23156,7 @@
         "conditionNumber": 35.30376304580305,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_wls_default_noaf.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_wls_default_noaf.f32"
       },
       "nnls_noaf": {
         "method": "nnls",
@@ -23171,7 +23171,7 @@
         "conditionNumber": 35.30376304580305,
         "unobservableEventCount": 0,
         "warnings": [],
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd/test_d/fc_100k_nnls_noaf.f32"
+        "outputFile": "phase1/work_cd/test_d/fc_100k_nnls_noaf.f32"
       }
     },
     "step_d2_flowcyto_full_2965k_timings": {
@@ -27136,8 +27136,8 @@
   "test_e_osi_handoff_v2": {
     "generated_at_utc": "2026-12-28T18:51:21.508Z",
     "migrated_workspace": {
-      "source_wsp": "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/8_color_ICS.wsp",
-      "workspace_path": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/ics_migrated.flowcyto.json",
+      "source_wsp": "raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/8_color_ICS.wsp",
+      "workspace_path": "phase1/handoff_smoke/ics_migrated.flowcyto.json",
       "gate_count": 14,
       "selected_gate": {
         "id": "ID1353775174",
@@ -27151,7 +27151,7 @@
         "importedGates": 14,
         "importedMatrices": 1,
         "importedSamples": 3,
-        "outputFile": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/ics_migrated.flowcyto.json",
+        "outputFile": "phase1/handoff_smoke/ics_migrated.flowcyto.json",
         "warnings": [
           "2 sample(s) contain sample-specific gate overrides differing from the primary workspace hierarchy; preserved in workspace.sampleGates and MigrationReport.sampleGates."
         ],
@@ -27166,17 +27166,17 @@
       {
         "case_name": "flowkit_ics_migrated_wsp",
         "elapsed_ms": 5768,
-        "fcs_path": "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/fcs_files/101_DEN084Y5_15_E01_008_clean.fcs",
-        "bundle_dir": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc",
+        "fcs_path": "raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/fcs_files/101_DEN084Y5_15_E01_008_clean.fcs",
+        "bundle_dir": "phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc",
         "emitted_files": [
           {
             "rel_path": "envelope.json",
-            "abs_path": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc/envelope.json",
+            "abs_path": "phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc/envelope.json",
             "bytes": 883
           },
           {
             "rel_path": "payload/flowcyto-panel.svg",
-            "abs_path": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc/payload/flowcyto-panel.svg",
+            "abs_path": "phase1/handoff_smoke/flowkit_ics_bundle/8df20e06-a879-49d0-aff6-8a3c39874bdc/payload/flowcyto-panel.svg",
             "bytes": 1352417
           }
         ],
@@ -27282,17 +27282,17 @@
       {
         "case_name": "aurora_tube005_unmixed",
         "elapsed_ms": 50765,
-        "fcs_path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/extracted/tumor_total_panel/tumor_total_panel/unmixed/Tube_005.fcs",
-        "bundle_dir": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45",
+        "fcs_path": "raw/track4_spectral/zenodo_23235346/extracted/tumor_total_panel/tumor_total_panel/unmixed/Tube_005.fcs",
+        "bundle_dir": "phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45",
         "emitted_files": [
           {
             "rel_path": "envelope.json",
-            "abs_path": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45/envelope.json",
+            "abs_path": "phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45/envelope.json",
             "bytes": 785
           },
           {
             "rel_path": "payload/flowcyto-panel.svg",
-            "abs_path": "/scratch/jameslee/paper-data/flowcyto/phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45/payload/flowcyto-panel.svg",
+            "abs_path": "phase1/handoff_smoke/aurora_tube005_bundle/c2e68b54-2a9d-4559-b865-f2898d390b45/payload/flowcyto-panel.svg",
             "bytes": 1349452
           }
         ],

@@ -8,7 +8,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-describe('Loop 7 @flowcyto/cli installer & workspace-root hardening', () => {
+describe('@flowcyto/cli installer & workspace-root hardening', () => {
   const dirs: string[] = [];
 
   afterEach(() => {
@@ -41,7 +41,7 @@ describe('Loop 7 @flowcyto/cli installer & workspace-root hardening', () => {
   });
 
   it('P0-FC-2 & P0-XS-2: defaults workspaceRoot to ~/OSI-Vault and rejects /, $HOME, /tmp, /etc, and sensitive credential dirs', () => {
-    const fakeHome = makeTempDir('flowcyto-loop7-home-');
+    const fakeHome = makeTempDir('flowcyto-installer-home-');
     dirs.push(fakeHome);
 
     const defaultSpec = resolveMcpLaunchSpec({ homeDir: fakeHome });
@@ -69,8 +69,8 @@ describe('Loop 7 @flowcyto/cli installer & workspace-root hardening', () => {
   });
 
   it('P0-XS-3: preserves quoted ["mcp_servers.flowcyto"] 1-segment TOML tables alongside 2-segment [mcp_servers.flowcyto]', () => {
-    const cfgDir = makeTempDir('flowcyto-loop7-toml-');
-    const vaultDir = makeTempDir('flowcyto-loop7-vault-');
+    const cfgDir = makeTempDir('flowcyto-installer-toml-');
+    const vaultDir = makeTempDir('flowcyto-installer-vault-');
     dirs.push(cfgDir, vaultDir);
 
     const codexDir = path.join(cfgDir, 'codex');
@@ -104,8 +104,8 @@ describe('Loop 7 @flowcyto/cli installer & workspace-root hardening', () => {
   });
 
   it('P0-XS-1 & P1-XS-2: refuses 0444 read-only config files before backup/overwrite and merges JSONC comments + trailing commas cleanly', () => {
-    const cfgDir = makeTempDir('flowcyto-loop7-ro-');
-    const vaultDir = makeTempDir('flowcyto-loop7-vault2-');
+    const cfgDir = makeTempDir('flowcyto-installer-ro-');
+    const vaultDir = makeTempDir('flowcyto-installer-vault2-');
     dirs.push(cfgDir, vaultDir);
 
     // 1. JSONC with line comments, block comments, URLs inside strings, and trailing commas

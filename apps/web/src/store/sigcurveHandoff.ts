@@ -440,7 +440,7 @@ export function buildSigCurveHandoff(args: {
 
   const isCrossed = [...conditionsPerUnit.values()].some((s) => s.size > 1);
   // Exclude QC-failed (`qcPassed === false`) and `role === 'excluded'` samples from conditionAssignments
-  // so they can never leak into SigCurve inferential statistics (Loop 13 P0-1).
+  // so they can never leak into SigCurve inferential statistics.
   const conditionAssignments: SigCurveConditionAssignment[] | undefined = hasConfirmedMetadata
     ? sampleMetadataOut
         .filter((s) => s.role !== 'excluded' && s.qcPassed !== false)

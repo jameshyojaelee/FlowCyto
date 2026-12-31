@@ -22,22 +22,34 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 import flowio
 import numpy as np
 import pyreflow
 
-NODE_BIN = "/gpfs/commons/home/jameslee/.local/share/t3-node/bin/node"
-RSCRIPT_BIN = "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/bin/Rscript"
-RUST_PROBE_BIN = "/scratch/jameslee/paper-data/flowcyto/phase1/rust_probe/target/release/rust_probe"
+DATA_ROOT = os.environ.get(
+    "FLOWCYTO_PAPER_DATA",
+    os.path.join(tempfile.gettempdir(), "flowcyto-paper-data"),
+)
+NODE_BIN = os.environ.get("NODE_BIN", "node")
+RSCRIPT_BIN = os.environ.get(
+    "RSCRIPT_BIN", os.path.join(DATA_ROOT, "envs", "r-ref", "bin", "Rscript")
+)
+RUST_PROBE_BIN = os.environ.get(
+    "RUST_PROBE_BIN",
+    os.path.join(DATA_ROOT, "phase1", "rust_probe", "target", "release", "rust_probe"),
+)
 
-PHASE1_DIR = "/scratch/jameslee/paper-data/flowcyto/phase1"
-SCRIPTS_DIR = os.path.join(PHASE1_DIR, "scripts")
+PHASE1_DIR = os.path.join(DATA_ROOT, "phase1")
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 WORK_DIR = os.path.join(PHASE1_DIR, "test_a_work")
 os.makedirs(WORK_DIR, exist_ok=True)
 
-ZAM36_PATH = "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs"
+ZAM36_PATH = os.path.join(
+    DATA_ROOT, "raw", "track1_fcs", "zenodo_19221995", "files", "Zam36 YFP.fcs"
+)
 
 
 def build_manifest():
@@ -52,20 +64,31 @@ def build_manifest():
     add("zenodo_19221995_fcs32", ZAM36_PATH)
 
     # FlowIO fixtures (all 11 FCS/LMD files)
-    flowio_root = "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/extracted/FlowIO-83d28a22d42235c10d17afb017250ee208afed95/data/fcs_files"
+    flowio_root = os.path.join(
+        DATA_ROOT,
+        "raw",
+        "track1_fcs",
+        "flowio",
+        "extracted",
+        "FlowIO-83d28a22d42235c10d17afb017250ee208afed95",
+        "data",
+        "fcs_files",
+    )
     for root, _, fns in os.walk(flowio_root):
         for fn in sorted(fns):
             if fn.lower().endswith((".fcs", ".lmd")):
                 add("flowio_fixtures", os.path.join(root, fn))
 
     # Zenodo 18439538 (all 11 FCS files including L3.fcs)
-    z18_dir = "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files"
+    z18_dir = os.path.join(DATA_ROOT, "raw", "track1_fcs", "zenodo_18439538", "files")
     for fn in sorted(os.listdir(z18_dir)):
         if fn.lower().endswith(".fcs"):
             add("zenodo_18439538", os.path.join(z18_dir, fn))
 
     # flowPloidyData (14 Gallios .LMD + 2 FCS2.0 files: 08.328, vac)
-    fp_dir = "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData/extdata"
+    fp_dir = os.path.join(
+        DATA_ROOT, "envs", "r-ref", "lib", "R", "library", "flowPloidyData", "extdata"
+    )
     for fn in sorted(os.listdir(fp_dir)):
         p = os.path.join(fp_dir, fn)
         if os.path.isfile(p):
@@ -75,7 +98,9 @@ def build_manifest():
                     add(grp, p)
 
     # flowWorkspaceData (5 .fcs files)
-    fw_dir = "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata"
+    fw_dir = os.path.join(
+        DATA_ROOT, "envs", "r-ref", "lib", "R", "library", "flowWorkspaceData", "extdata"
+    )
     for root, _, fns in os.walk(fw_dir):
         for fn in sorted(fns):
             if fn.lower().endswith(".fcs"):

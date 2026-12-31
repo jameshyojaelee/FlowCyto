@@ -16,13 +16,23 @@ suppressPackageStartupMessages({
   library(jsonlite)
 })
 
-WORK_DIR <- "/scratch/jameslee/paper-data/flowcyto/phase1/work_cd"
+DATA_ROOT <- Sys.getenv("FLOWCYTO_PAPER_DATA", unset = file.path(tempdir(), "flowcyto-paper-data"))
+WORK_DIR <- file.path(DATA_ROOT, "phase1", "work_cd")
 MASK_DIR <- file.path(WORK_DIR, "masks_cml")
 dir.create(MASK_DIR, recursive = TRUE, showWarnings = FALSE)
 
-FLOWKIT_8_DIR <- "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set"
+FLOWKIT_8_DIR <- file.path(
+  DATA_ROOT,
+  "raw",
+  "track3_wsp",
+  "flowkit",
+  "extracted",
+  "FlowKit-f2159043b6a56e527d4baacf97490caf8354618e",
+  "data",
+  "8_color_data_set"
+)
 CYTOTROL_DIR <- system.file("extdata", package = "flowWorkspaceData")
-ZENODO_DIR <- "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files"
+ZENODO_DIR <- file.path(DATA_ROOT, "raw", "track1_fcs", "zenodo_19221995", "files")
 
 sanitize_id <- function(s) gsub("[^A-Za-z0-9._-]+", "_", as.character(s))
 

@@ -146,7 +146,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     const symLinkRoot = `${realTmp}-link`;
     fs.symlinkSync(realTmp, symLinkRoot);
     cleanups.push(() => {
-      fs.rmSync(symLinkRoot, { force: true });
+      fs.rmSync(symLinkRoot, { recursive: true, force: true });
       fs.rmSync(realTmp, { recursive: true, force: true });
     });
 
@@ -344,7 +344,7 @@ describe('@flowcyto/mcp-server adversarial hardening', () => {
     const symParent = `${realTmp}-sym`;
     fs.symlinkSync(realTmp, symParent);
     cleanups.push(() => {
-      fs.rmSync(symParent, { force: true });
+      fs.rmSync(symParent, { recursive: true, force: true });
       fs.rmSync(realTmp, { recursive: true, force: true });
     });
     const nonExistentRoot = path.join(symParent, 'does', 'not', 'exist');

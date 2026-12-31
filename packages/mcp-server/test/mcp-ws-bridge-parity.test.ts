@@ -42,7 +42,7 @@ function buildMaskedClientFrame(opcode: number, payload: Buffer): Buffer {
   return Buffer.concat([header, mask, masked]);
 }
 
-describe('Loop 12 P2-FC-3: TS CanvasWsBridge auth & binary-frame parity with Rust ws_bridge.rs', () => {
+describe('TS CanvasWsBridge auth & binary-frame parity with Rust ws_bridge.rs', () => {
   const bridges: CanvasWsBridge[] = [];
 
   afterEach(async () => {

@@ -2,14 +2,14 @@
 """
 FlowCyto Paper Phase 1B — Complete Manifest Merger & Consolidated Results Builder
 
-1. Merges /scratch/jameslee/paper-data/flowcyto/datasets_manifest_raw.json with the
+1. Merges $FLOWCYTO_PAPER_DATA/datasets_manifest_raw.json with the
    4 installed Bioconductor data packages from env_versions.json
    (gatingMLData, flowWorkspaceData, flowPloidyData, flowFitExampleData)
-   into /scratch/jameslee/paper-data/flowcyto/datasets_manifest_complete.json.
+   into $FLOWCYTO_PAPER_DATA/datasets_manifest_complete.json.
    (Strictly preserves LOCKED_NOT_EXTRACTED on zenodo_18197940!)
 
 2. Consolidates Test C (test_c_summary.json), Test D (test_d_summary.json), and
-   Phase 0B manifest status into /scratch/jameslee/paper-data/flowcyto/phase1/results_cd.json.
+   Phase 0B manifest status into $FLOWCYTO_PAPER_DATA/phase1/results_cd.json.
 """
 
 from __future__ import annotations
@@ -17,10 +17,15 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
-import socket
+import platform
+import tempfile
 
-STORAGE_ROOT = pathlib.Path("/scratch/jameslee/paper-data/flowcyto")
+STORAGE_ROOT = pathlib.Path(
+    os.environ.get("FLOWCYTO_PAPER_DATA")
+    or os.path.join(tempfile.gettempdir(), "flowcyto-paper-data")
+)
 ENV_PATH = STORAGE_ROOT / "env_versions.json"
 RAW_MANIFEST_PATH = STORAGE_ROOT / "datasets_manifest_raw.json"
 COMPLETE_MANIFEST_PATH = STORAGE_ROOT / "datasets_manifest_complete.json"
@@ -104,7 +109,7 @@ def main():
     bioc_entries = build_bioc_entries(env)
     complete_manifest = {
         "generated_at": utc_now_iso(),
-        "host": socket.gethostname(),
+        "host": f"{platform.system().lower()}-{platform.machine()}",
         "storage_root": str(STORAGE_ROOT),
         "raw_manifest_generated_at": raw_manifest.get("generated_at"),
         "env_versions_generated_at": env.get("generated_at_utc"),
@@ -264,7 +269,7 @@ def main():
 
     results_cd = {
         "generated_at_utc": utc_now_iso(),
-        "host": socket.gethostname(),
+        "host": f"{platform.system().lower()}-{platform.machine()}",
         "flowcyto_commit": "61d4305fc29cfa6795c941803c913831db8a0feb",
         "phase": "Phase 1B (Pre-Fix Decisive Smoke Tests C & D + Complete Phase 0B Manifest)",
         "manifest_completion": manifest_summary,

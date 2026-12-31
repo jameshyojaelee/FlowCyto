@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn loop7_plugin_vault_rejects_forbidden_roots_and_symlinks() {
+    fn plugin_vault_rejects_forbidden_roots_and_symlinks() {
         let dir = TempDir::new().unwrap();
         let valid_vault = dir.path().join("OSI-Vault").join("Cytometry");
         let state = FlowCytoPluginState::with_vault_root(valid_vault, false).unwrap();

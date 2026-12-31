@@ -13,6 +13,7 @@
  *    for strict XSD validation against the 3 official ISAC Gating-ML 2.0 XSD schemas.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   applyCompensation,
@@ -22,14 +23,31 @@ import {
   parseGatingMl,
   topologicalSortGates,
   writeGatingMl,
-} from '/scratch/jameslee/projects/FlowCyto/packages/cyto-core/dist/index.js';
+} from '../../packages/cyto-core/dist/index.js';
 
-const ISAC_ROOT =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/extracted/Gating-ML 2.0 Full 20130122';
+const DATA_ROOT = process.env.FLOWCYTO_PAPER_DATA || path.join(os.tmpdir(), 'flowcyto-paper-data');
+const ISAC_ROOT = path.join(
+  DATA_ROOT,
+  'raw',
+  'track2_gatingml',
+  'isac_gatingml_2_0',
+  'extracted',
+  'Gating-ML 2.0 Full 20130122',
+);
 const COMP_DIR = path.join(ISAC_ROOT, 'Compliance tests');
-const BIOC_GML2_EXP_DIR =
-  '/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/gatingMLData/extdata/Gml2/ExpectedResults';
-const OUT_DIR = '/scratch/jameslee/paper-data/flowcyto/phase1/test_b_work';
+const BIOC_GML2_EXP_DIR = path.join(
+  DATA_ROOT,
+  'envs',
+  'r-ref',
+  'lib',
+  'R',
+  'library',
+  'gatingMLData',
+  'extdata',
+  'Gml2',
+  'ExpectedResults',
+);
+const OUT_DIR = path.join(DATA_ROOT, 'phase1', 'test_b_work');
 const EXPORT_DIR = path.join(OUT_DIR, 'exported_xml');
 fs.mkdirSync(EXPORT_DIR, { recursive: true });
 

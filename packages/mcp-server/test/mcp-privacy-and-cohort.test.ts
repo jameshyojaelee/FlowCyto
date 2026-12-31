@@ -63,7 +63,7 @@ function makeTinyFcsBytes(
   return writeFcs(ds);
 }
 
-describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summary_only privacy', () => {
+describe('@flowcyto/mcp-server cohort integrity, closed schemas, & summary_only privacy', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -73,7 +73,7 @@ describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summar
   });
 
   it('P0-FC-1: raises default maxCachedDatasets to 256, auto-purges --demo fixtures on real file load, and blocks silent multi-folder/partial-cohort eviction', async () => {
-    const tmp = makeTempDir('flowcyto-loop7-cohort-');
+    const tmp = makeTempDir('flowcyto-mcp-cohort-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const defaultEngine = new FlowCytoMcpEngine({
@@ -192,7 +192,7 @@ describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summar
   });
 
   it('P0-FC-3: recursively rejects unknown keys in top-level and nested MCP tool arguments', async () => {
-    const tmp = makeTempDir('flowcyto-loop7-closed-');
+    const tmp = makeTempDir('flowcyto-mcp-closed-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
     fs.writeFileSync(path.join(tmp, 's1.fcs'), makeTinyFcsBytes('s1.fcs'));
 
@@ -271,7 +271,7 @@ describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summar
   });
 
   it('P0-FC2-1: enforces summary_only privacy redaction across inspect, convert(csv), plot(svg), diff(fcs), notion_publish, and resources/read', async () => {
-    const tmp = makeTempDir('flowcyto-loop7-privacy-');
+    const tmp = makeTempDir('flowcyto-mcp-privacy-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const phiKeywords = {
@@ -386,7 +386,7 @@ describe('Loop 7 @flowcyto/mcp-server cohort integrity, closed schemas, & summar
   });
 
   it('P1-FC2-3 & P1-FC2-4: writeSecretFile0600 refuses symlinks with 0600 mode and CanvasWsBridge authenticates tokens cleanly', async () => {
-    const tmp = makeTempDir('flowcyto-loop7-sec-');
+    const tmp = makeTempDir('flowcyto-mcp-sec-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const secretPath = path.join(tmp, 'private', 'bridge.token');

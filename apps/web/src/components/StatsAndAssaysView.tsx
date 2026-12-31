@@ -488,7 +488,7 @@ export function StatsAndAssaysView() {
   const alreadySynced = hasSyncedSigCurve || syncedHandoffIds.has(handoffId);
 
   // ---------------------------------------------------------------------------
-  // Wave 2C Studio State: Sample Metadata, Cohort Stats, CytoNorm Batch Alignment
+  // Cohort Studio State: Sample Metadata, Cohort Stats, CytoNorm Batch Alignment
   // ---------------------------------------------------------------------------
   const studioRef = useRef<HTMLElement>(null);
   const csvFileRef = useRef<HTMLInputElement>(null);
@@ -1540,7 +1540,7 @@ export function StatsAndAssaysView() {
         </>
       )}
 
-      {/* Wave 2C Studio: Sample Metadata, Multi-Design Cohort Hypothesis Testing & CytoNorm Alignment */}
+      {/* Cohort Studio: Sample Metadata, Multi-Design Cohort Hypothesis Testing & CytoNorm Alignment */}
       <section ref={studioRef} className="card cohortStudio" data-testid="cohort-studio">
         <div className="cohortStudioHeader">
           <div>

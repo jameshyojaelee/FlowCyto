@@ -14,25 +14,42 @@ Exports exact event counts, binary uint8 membership masks, and compensated-chann
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import tempfile
 import numpy as np
 import flowkit as fk
 
-WORK_DIR = pathlib.Path("/scratch/jameslee/paper-data/flowcyto/phase1/work_cd")
+DATA_ROOT = pathlib.Path(
+    os.environ.get("FLOWCYTO_PAPER_DATA")
+    or os.path.join(tempfile.gettempdir(), "flowcyto-paper-data")
+)
+WORK_DIR = DATA_ROOT / "phase1" / "work_cd"
 MASK_DIR = WORK_DIR / "masks_fk"
 MASK_DIR.mkdir(parents=True, exist_ok=True)
 
-FLOWKIT_8_DIR = pathlib.Path(
-    "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/"
-    "FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set"
+FLOWKIT_8_DIR = (
+    DATA_ROOT
+    / "raw"
+    / "track3_wsp"
+    / "flowkit"
+    / "extracted"
+    / "FlowKit-f2159043b6a56e527d4baacf97490caf8354618e"
+    / "data"
+    / "8_color_data_set"
 )
-CYTOTROL_DIR = pathlib.Path(
-    "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata"
+CYTOTROL_DIR = (
+    DATA_ROOT
+    / "envs"
+    / "r-ref"
+    / "lib"
+    / "R"
+    / "library"
+    / "flowWorkspaceData"
+    / "extdata"
 )
-ZENODO_19221995_DIR = pathlib.Path(
-    "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files"
-)
+ZENODO_19221995_DIR = DATA_ROOT / "raw" / "track1_fcs" / "zenodo_19221995" / "files"
 
 
 def sanitize_id(s: str) -> str:

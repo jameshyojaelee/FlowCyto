@@ -1,9 +1,9 @@
 #[allow(dead_code)]
-#[path = "/scratch/jameslee/projects/FlowCyto/crates/tauri-plugin-flowcyto/src/vault.rs"]
+#[path = "../../../../crates/tauri-plugin-flowcyto/src/vault.rs"]
 mod vault;
 
 #[allow(dead_code)]
-#[path = "/scratch/jameslee/projects/FlowCyto/crates/tauri-plugin-flowcyto/src/accel.rs"]
+#[path = "../../../../crates/tauri-plugin-flowcyto/src/accel.rs"]
 mod accel;
 
 use std::path::Path;

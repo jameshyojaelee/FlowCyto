@@ -54,7 +54,7 @@ function makeEmbeddedSpilloverFcs(
   return writeFcs(ds, { version: 'FCS3.1' });
 }
 
-describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats export', () => {
+describe('MCP integration: compensation guardrails & osi-handoff-v2 stats export', () => {
   const cleanups: Array<() => void> = [];
 
   afterEach(() => {
@@ -64,7 +64,7 @@ describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats
   });
 
   it('surfaces conditionNumber + qcStatus in MCP compensate and returns structured errors on singular, negative-diagonal, or >1e12 matrices', () => {
-    const tmp = makeTempDir('flowcyto-loop1-mcp-comp-');
+    const tmp = makeTempDir('flowcyto-mcp-comp-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     // 1. Healthy well-conditioned matrix -> qcStatus: "pass"
@@ -173,7 +173,7 @@ describe('Loop 1 MCP integration: compensation guardrails & osi-handoff-v2 stats
   });
 
   it('exports validated osi-handoff-v2 (osi.table/1) cohort population summaries via MCP stats with exact raw file SHA-256 provenance', () => {
-    const tmp = makeTempDir('flowcyto-loop1-mcp-handoff-');
+    const tmp = makeTempDir('flowcyto-mcp-handoff-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const pbmc = generatePbmcStarterBundle(1000);

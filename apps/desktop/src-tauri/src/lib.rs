@@ -3907,7 +3907,7 @@ mod tests {
     }
 
     #[test]
-    fn loop7_cli_pipe_cap_secret_redaction_atomic_symlink_guard_and_runtime_trust() {
+    fn cli_pipe_cap_secret_redaction_atomic_symlink_guard_and_runtime_trust() {
         // 1. Secret redaction & 2 MiB pipe cap
         let raw_secret = "Header Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload and key=sk-ant-api03-1234567890abcdef and ntn_1234567890abcdef and AIzaSyA1234567890123456789";
         let redacted = redact_cli_output_secrets(raw_secret);

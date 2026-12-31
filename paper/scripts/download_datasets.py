@@ -3,7 +3,7 @@
 FlowCyto Paper Phase 0B — Public Dataset Downloader & Checksum Freezer.
 
 Uses Python standard library only. Downloads public flow cytometry benchmark
-datasets into /scratch/jameslee/paper-data/flowcyto/raw/, computes archive and
+datasets into $FLOWCYTO_PAPER_DATA/raw/, computes archive and
 extracted-member SHA-256 digests, and writes datasets_manifest_raw.json.
 
 CRITICAL LOCKED HELD-OUT RULE:
@@ -21,10 +21,11 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import shutil
-import socket
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -32,7 +33,10 @@ import urllib.request
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-STORAGE_ROOT = pathlib.Path("/scratch/jameslee/paper-data/flowcyto")
+STORAGE_ROOT = pathlib.Path(
+    os.environ.get("FLOWCYTO_PAPER_DATA")
+    or os.path.join(tempfile.gettempdir(), "flowcyto-paper-data")
+)
 RAW_ROOT = STORAGE_ROOT / "raw"
 MANIFEST_PATH = STORAGE_ROOT / "datasets_manifest_raw.json"
 
@@ -415,7 +419,7 @@ def run_all(only: Optional[List[str]] = None) -> Dict[str, Any]:
             merged[e["id"]] = e
         manifest = {
             "generated_at": utc_now_iso(),
-            "host": socket.gethostname(),
+            "host": f"{platform.system().lower()}-{platform.machine()}",
             "storage_root": str(STORAGE_ROOT),
             "raw_root": str(RAW_ROOT),
             "datasets": list(merged.values()),
@@ -618,7 +622,7 @@ def run_all(only: Optional[List[str]] = None) -> Dict[str, Any]:
                 "probe_results": fr_res,
                 "notes": (
                     "Probed all 8 requested FlowRepository IDs with 10s timeout. "
-                    + ("At least one reachable." if any_ok else "All 8 endpoints timed out / unreachable from ne1-node0.")
+                    + ("At least one reachable." if any_ok else "All 8 endpoints timed out / unreachable at collection time.")
                 ),
             }
         )

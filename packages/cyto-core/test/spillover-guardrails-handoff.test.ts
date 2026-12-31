@@ -68,7 +68,7 @@ function makeSimpleDataset(
   };
 }
 
-describe('Loop 1: Spillover matrix numerical guardrails', () => {
+describe('Spillover matrix numerical guardrails', () => {
   it('validates identity matrices across 1x1, 2x2, and 8x8 with conditionNumber=1, det=1, qcStatus=pass, and exact identity compensation', () => {
     for (const k of [1, 2, 8]) {
       const channels = Array.from({ length: k }, (_, i) => `FL${i + 1}-A`);
@@ -432,7 +432,7 @@ describe('Loop 1: Spillover matrix numerical guardrails', () => {
   });
 });
 
-describe('Loop 1: osi-handoff-v2 gated-population summary table & SVG panel exporter', () => {
+describe('osi-handoff-v2 gated-population summary table & SVG panel exporter', () => {
   const sampleStatsA: PopulationStats[] = [
     {
       gateId: 'cd3',
@@ -578,7 +578,7 @@ describe('Loop 1: osi-handoff-v2 gated-population summary table & SVG panel expo
         '02_Healthy_Donor1_Rep2.fcs': shaAUpper,
       },
       createdAtIso: '2026-12-25T04:00:00.000Z',
-      deterministicSeed: 'loop1-deterministic-check',
+      deterministicSeed: 'handoff-deterministic-check',
     });
 
     // Deterministic repeatability with identical seed + timestamp
@@ -616,7 +616,7 @@ describe('Loop 1: osi-handoff-v2 gated-population summary table & SVG panel expo
       ],
       rawInputSha256s: [shaA, shaAUpper.toLowerCase(), shaB],
       createdAtIso: '2026-12-25T04:00:00.000Z',
-      deterministicSeed: 'loop1-deterministic-check',
+      deterministicSeed: 'handoff-deterministic-check',
     });
     expect(bundle1.envelopeCanonicalJson).toBe(bundle2.envelopeCanonicalJson);
     expect(bundle1.envelopeSha256).toBe(bundle2.envelopeSha256);

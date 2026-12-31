@@ -82,7 +82,7 @@ function makeSampleFcsBytes(sampleName: string, fl1Base = 1000, fl2Base = 2000):
   return writeFcs(ds);
 }
 
-describe('Loop 10 @flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SVG handoff', () => {
+describe('@flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SVG handoff', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -92,7 +92,7 @@ describe('Loop 10 @flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SV
   });
 
   it('P0-FC-1 & P1-FC-2: evicts transient unpinned datasets before pinned cohort samples and fails closed if any pinned cohort sample is evicted', async () => {
-    const tmp = makeTempDir('flowcyto-loop10-lru-');
+    const tmp = makeTempDir('flowcyto-mcp-lru-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const cohortDir = path.join(tmp, 'cohort');
@@ -220,8 +220,8 @@ describe('Loop 10 @flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SV
     expect(compRes.content[0].text).toMatch(/SAMPLE_CACHE_LIMIT_EXCEEDED/);
   });
 
-  it('Gate B #132 regression: protects current tool working set against mid-call self-eviction when pinned cohort samples occupy maxCachedDatasets - 1', async () => {
-    const tmp = makeTempDir('flowcyto-loop10-working-set-');
+  it('protects current tool working set against mid-call self-eviction when pinned cohort samples occupy maxCachedDatasets - 1', async () => {
+    const tmp = makeTempDir('flowcyto-mcp-working-set-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const cohortDir = path.join(tmp, 'cohort');
@@ -359,7 +359,7 @@ describe('Loop 10 @flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SV
   });
 
   it('P1-FC-3: discovers owner-only 0600 ws-bridge.json for Desktop WS relay and rejects insecure/symlinked/stale runtime files', async () => {
-    const tmp = makeTempDir('flowcyto-loop10-wsrt-');
+    const tmp = makeTempDir('flowcyto-mcp-wsrt-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const received: WsBridgeMessage[] = [];
@@ -435,7 +435,7 @@ describe('Loop 10 @flowcyto/mcp-server cohort LRU pinning, WS runtime auth, & SV
   });
 
   it('P1-4: MCP plot(format="osi-handoff-v2") exports a firewall-validated OSI v2 Vault bundle respecting summary_only', async () => {
-    const tmp = makeTempDir('flowcyto-loop10-mcp-svg-');
+    const tmp = makeTempDir('flowcyto-mcp-svg-');
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
     fs.writeFileSync(path.join(tmp, 'donor1.fcs'), makeSampleFcsBytes('donor1.fcs'));
 

@@ -59,7 +59,7 @@ function makeDataset(
   };
 }
 
-describe('Loop 7 @flowcyto/cyto-core hardening regressions', () => {
+describe('@flowcyto/cyto-core hardening regressions', () => {
   it('P0-FC2-3 & P2-FC2-1: CytoNorm Fritsch-Carlson radius-3 clamp guarantees strict monotonicity (0 rank inversions) and validates models', () => {
     const quantiles = [0, 0.25, 0.5, 0.75, 1];
     const refKnots = [0, 10, 100, 110, 120];
@@ -314,7 +314,7 @@ describe('Loop 7 @flowcyto/cyto-core hardening regressions', () => {
   });
 
   it('P0-XS-4: osi-handoff-v2 SVG sanitizer matches osi-core::sanitize_svg cleanSha256 byte-for-byte and blocks unsupported elements', () => {
-    // Exact [Repro 12] from loop_05_rev-studios.md:101
+    // Canonical SVG sanitizer fixture verifying byte-for-byte cleanSha256 parity with osi-core::sanitize_svg
     const repro12Svg =
       '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">\n  <rect x="0" y="0" width="50" height="50" fill="#0072B2"/>\n</svg>';
     const checked = inspectAndValidateOsiSvg(repro12Svg);

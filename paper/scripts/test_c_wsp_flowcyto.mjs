@@ -15,7 +15,9 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
   applyCompensation,
@@ -28,21 +30,38 @@ import {
   runTimeSeriesQc,
   serializeWorkspaceJson,
   verifyGatingReproducibility,
-} from '/scratch/jameslee/projects/FlowCyto/packages/cyto-core/dist/index.js';
-import { FlowCytoMcpEngine } from '/scratch/jameslee/projects/FlowCyto/packages/mcp-server/dist/server.js';
+} from '../../packages/cyto-core/dist/index.js';
+import { FlowCytoMcpEngine } from '../../packages/mcp-server/dist/server.js';
 
-const NODE_BIN = '/gpfs/commons/home/jameslee/.local/share/t3-node/bin/node';
-const CLI_JS = '/scratch/jameslee/projects/FlowCyto/packages/cli/dist/index.js';
-const WORK_DIR = '/scratch/jameslee/paper-data/flowcyto/phase1/work_cd';
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DATA_ROOT = process.env.FLOWCYTO_PAPER_DATA || path.join(os.tmpdir(), 'flowcyto-paper-data');
+const NODE_BIN = process.env.NODE_BIN || process.execPath;
+const CLI_JS = path.resolve(SCRIPT_DIR, '../../packages/cli/dist/index.js');
+const WORK_DIR = path.join(DATA_ROOT, 'phase1', 'work_cd');
 const MASK_DIR = path.join(WORK_DIR, 'masks_fc');
 fs.mkdirSync(MASK_DIR, { recursive: true });
 
-const FLOWKIT_8_DIR =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set';
-const CYTOTROL_DIR =
-  '/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData/extdata';
-const ZENODO_19221995_DIR =
-  '/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files';
+const FLOWKIT_8_DIR = path.join(
+  DATA_ROOT,
+  'raw',
+  'track3_wsp',
+  'flowkit',
+  'extracted',
+  'FlowKit-f2159043b6a56e527d4baacf97490caf8354618e',
+  'data',
+  '8_color_data_set',
+);
+const CYTOTROL_DIR = path.join(
+  DATA_ROOT,
+  'envs',
+  'r-ref',
+  'lib',
+  'R',
+  'library',
+  'flowWorkspaceData',
+  'extdata',
+);
+const ZENODO_19221995_DIR = path.join(DATA_ROOT, 'raw', 'track1_fcs', 'zenodo_19221995', 'files');
 
 function sanitizeId(s) {
   return String(s).replace(/[^A-Za-z0-9._-]+/g, '_');
@@ -286,14 +305,14 @@ async function runReproducibilityProofs(eightColorMig, cytotrolMig) {
   const cliCytoJson = JSON.parse(cliCytoRaw);
 
   // Also test MCP `verify_reproducibility` on the exact same 8_color_ICS.flowcyto.json + E05_010
-  // Note: MCP workspaceRoot must encompass the files; copy ws + fcs symlink/temp or set workspaceRoot=/scratch/jameslee/paper-data/flowcyto
+  // Note: MCP workspaceRoot must encompass the files; set workspaceRoot to DATA_ROOT
   const mcpEngine = new FlowCytoMcpEngine({
-    workspaceRoot: '/scratch/jameslee/paper-data/flowcyto',
+    workspaceRoot: DATA_ROOT,
     preloadStarterFixture: false,
   });
-  const relWs8 = path.relative('/scratch/jameslee/paper-data/flowcyto', ws8Path);
+  const relWs8 = path.relative(DATA_ROOT, ws8Path);
   const relFcs8Dir = path.relative(
-    '/scratch/jameslee/paper-data/flowcyto',
+    DATA_ROOT,
     path.join(FLOWKIT_8_DIR, 'fcs_files'),
   );
 

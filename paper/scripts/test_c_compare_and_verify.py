@@ -15,14 +15,27 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pathlib
+import tempfile
 import xml.etree.ElementTree as ET
 import numpy as np
 
-WORK_DIR = pathlib.Path("/scratch/jameslee/paper-data/flowcyto/phase1/work_cd")
-FLOWKIT_8_WSP = pathlib.Path(
-    "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/extracted/"
-    "FlowKit-f2159043b6a56e527d4baacf97490caf8354618e/data/8_color_data_set/8_color_ICS.wsp"
+DATA_ROOT = pathlib.Path(
+    os.environ.get("FLOWCYTO_PAPER_DATA")
+    or os.path.join(tempfile.gettempdir(), "flowcyto-paper-data")
+)
+WORK_DIR = DATA_ROOT / "phase1" / "work_cd"
+FLOWKIT_8_WSP = (
+    DATA_ROOT
+    / "raw"
+    / "track3_wsp"
+    / "flowkit"
+    / "extracted"
+    / "FlowKit-f2159043b6a56e527d4baacf97490caf8354618e"
+    / "data"
+    / "8_color_data_set"
+    / "8_color_ICS.wsp"
 )
 
 

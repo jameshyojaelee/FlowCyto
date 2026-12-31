@@ -342,9 +342,9 @@ describe('@flowcyto/cli E2E', () => {
     expect(codex).toContain('FLOWCYTO_WS_PORT = "47831"');
     expect(codex).toContain('FLOWCYTO_WS_URL = "ws://127.0.0.1:47831"');
 
-    const agy = JSON.parse(fs.readFileSync(preFiles[3][0], 'utf8'));
-    expect(agy.mcpServers.keepme.command).toBe('baz');
-    expect(agy.mcpServers.flowcyto.command).toBe(process.execPath);
+    const antigravityCfg = JSON.parse(fs.readFileSync(preFiles[3][0], 'utf8'));
+    expect(antigravityCfg.mcpServers.keepme.command).toBe('baz');
+    expect(antigravityCfg.mcpServers.flowcyto.command).toBe(process.execPath);
 
     const gpt = fs.readFileSync(preFiles[4][0], 'utf8');
     expect(gpt).toContain('Keep this note.');

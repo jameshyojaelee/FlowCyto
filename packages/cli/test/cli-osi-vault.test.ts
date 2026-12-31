@@ -24,7 +24,7 @@ function runFlowCyto(args: string[], cwd?: string) {
   });
 }
 
-describe('Loop 10 @flowcyto/cli OSI v2 Vault bundle export (stats & plot)', () => {
+describe('@flowcyto/cli OSI v2 Vault bundle export (stats & plot)', () => {
   const dirs: string[] = [];
 
   function makeTmp(prefix: string): string {
@@ -40,7 +40,7 @@ describe('Loop 10 @flowcyto/cli OSI v2 Vault bundle export (stats & plot)', () =
   });
 
   it('P1-1: writes canonical <outDir>/<handoffId>/{envelope.json, payload/<fileName>, receipts/} Vault bundle on stats --format osi-handoff-v2 and refuses symlink targets', () => {
-    const tmp = makeTmp('flowcyto-cli-loop10-vault-');
+    const tmp = makeTmp('flowcyto-cli-osi-vault-');
     const pbmc = generatePbmcStarterBundle(200);
     const fcsPath = path.join(tmp, 'PBMC_Healthy_Donor1.fcs');
     fs.writeFileSync(fcsPath, pbmc.files['PBMC_Healthy_Donor1.fcs']);
@@ -141,7 +141,7 @@ describe('Loop 10 @flowcyto/cli OSI v2 Vault bundle export (stats & plot)', () =
   });
 
   it('P1-4: plot --format osi-handoff-v2 writes firewall-sanitized SVG panel Vault bundle bound to raw FCS SHA-256', () => {
-    const tmp = makeTmp('flowcyto-cli-loop10-plot-');
+    const tmp = makeTmp('flowcyto-cli-osi-plot-');
     const pbmc = generatePbmcStarterBundle(200);
     const rawFcsBytes = pbmc.files['PBMC_Healthy_Donor1.fcs'];
     const fcsPath = path.join(tmp, 'PBMC_Healthy_Donor1.fcs');

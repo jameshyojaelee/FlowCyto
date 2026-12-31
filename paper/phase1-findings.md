@@ -2,7 +2,7 @@
 
 - **Baseline Commit:** `61d4305fc29cfa6795c941803c913831db8a0feb` (`flowcyto` v0.1.17, clean worktree)
 - **Date:** 2026-12-28
-- **Host:** `ne1dc6-006.nygenome.org` (HPC `ne1-node0` worker)
+- **Host:** `linux-x86_64`
 - **Frozen Machine-Readable Artifacts:**
   - Dataset manifest: `paper/manifests/datasets.json`
   - Reference environment lock: `paper/manifests/env_versions.json`

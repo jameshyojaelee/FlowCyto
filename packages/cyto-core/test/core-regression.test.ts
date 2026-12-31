@@ -66,7 +66,7 @@ function makeDataset(
   };
 }
 
-describe('Loop 12 FlowCyto hardening regressions (P0-FC-1, P1-FC-1..3, P2-FC-1, Loop 13 P0-1/P1-3/P2-1)', () => {
+describe('FlowCyto hardening regressions (CytoNorm, spectral unmixing, strict XML, and OSI handoff)', () => {
   it('P0-FC-1: nearestCentroid never overflows diff*diff on >1.34e154 linear scales in fitCytoNormModel and applyCytoNorm', () => {
     const makeBimodal = (name: string) => {
       const col = new Float32Array(200);
@@ -248,7 +248,7 @@ describe('Loop 12 FlowCyto hardening regressions (P0-FC-1, P1-FC-1..3, P2-FC-1, 
     expect(() => inspectAndValidateOsiSvg(badSvg)).toThrow();
   });
 
-  it('Loop 13 P0-1, P1-3 & P2-1: excludes qcPassed=false samples in design.v1, preserves rare <0.00005% precision, and meets 7pt/300DPI OSI SVG press floors', () => {
+  it('excludes qcPassed=false samples in design.v1, preserves rare <0.00005% precision, and meets 7pt/300DPI OSI SVG press floors', () => {
     // 1. Rare-event precision (0.00004%) + qcPassed=false exclusion
     const dsRare = makeDataset(
       'D1_Ctrl.fcs',

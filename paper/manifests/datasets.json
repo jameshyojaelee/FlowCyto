@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-12-28T19:15:54+00:00",
-  "host": "ne1dc6-006.nygenome.org",
-  "storage_root": "/scratch/jameslee/paper-data/flowcyto",
+  "host": "linux-x86_64",
+  "storage_root": "$FLOWCYTO_PAPER_DATA",
   "raw_manifest_generated_at": "2026-12-28T19:15:48+00:00",
   "env_versions_generated_at": "2026-12-28T18:20:33.765142+00:00",
   "total_raw_datasets": 15,
@@ -17,7 +17,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/20250307.wsp",
+          "path": "raw/track1_fcs/zenodo_19221995/files/20250307.wsp",
           "bytes": 8524265,
           "sha256": "c0b9a0646b714916518f000a43d1fbc1635f89fc3b447828c9742ef47f6e6e1a",
           "md5": "a2f816d4aa053d938a8da06983a9b588",
@@ -26,7 +26,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/20250307.wsp/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/20250815.wsp",
+          "path": "raw/track1_fcs/zenodo_19221995/files/20250815.wsp",
           "bytes": 2935079,
           "sha256": "dec1c14936902c86ec571b0fdae7882c5b1995823980688791f050b452f1eaff",
           "md5": "9a152b16ad5fe886529f82e5b9f67b7e",
@@ -35,7 +35,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/20250815.wsp/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/DRAQ5 Only.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/DRAQ5 Only.fcs",
           "bytes": 18319748,
           "sha256": "43a5802ef31af47030d0c3163b957b66ff2e1a9e6056b4c20c6bae96538e020c",
           "md5": "b3085c0fb1ecfb66443dd38f5c490b14",
@@ -44,7 +44,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/DRAQ5%20Only.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam36 YFP.fcs",
           "bytes": 18319692,
           "sha256": "13b1f5e7e90134f288c24339c3ef884e182755f54240fc16a3208316f2a2c218",
           "md5": "bfd875442bb4a24cd46e0883291e0ea6",
@@ -53,7 +53,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam36%20YFP.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam37 mCherry.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam37 mCherry.fcs",
           "bytes": 18319739,
           "sha256": "1c1366abd40508cb5589d5f4a68eaf084185940fa95797192c64c5858cba49f7",
           "md5": "b055015deb940ed34370ba73e2602dd9",
@@ -62,7 +62,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam37%20mCherry.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam39 GFP.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam39 GFP.fcs",
           "bytes": 18319744,
           "sha256": "e7fc7e23501620266a4e6bb5a0ef6c29ff46d6f656069e97eee7c57b59a8bdff",
           "md5": "2e1e1dd060cf0aa6471dbd4966f87f66",
@@ -71,7 +71,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam39%20GFP.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam45 mKO2.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam45 mKO2.fcs",
           "bytes": 18319728,
           "sha256": "1393bfb7f56e95fd37006901b51fae21de0ba49644369155e04134bb1869b4ef",
           "md5": "fc7b61c77a8a19906ebe663aea90739b",
@@ -80,7 +80,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam45%20mKO2.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam47 500k.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam47 500k.fcs",
           "bytes": 880745217,
           "sha256": "5968c1fba26a710a62f348b1c704d6879a0cbb6018d1692c84f53483d062adab",
           "md5": "d02581649ffe75772746b95dd1b3e4f5",
@@ -89,7 +89,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam47%20500k.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam47.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam47.fcs",
           "bytes": 352762375,
           "sha256": "e142f7d1242e8e75ca3e9aea9ab8993414716d5133787d5c2d1f6b98ffbf454c",
           "md5": "48f000c824329a32f06dc7f2b895b48c",
@@ -98,7 +98,7 @@
           "source_url": "https://zenodo.org/api/records/19221995/files/Zam47.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_19221995/files/Zam47_2.fcs",
+          "path": "raw/track1_fcs/zenodo_19221995/files/Zam47_2.fcs",
           "bytes": 176761636,
           "sha256": "7ea7d4bbe084680a0c5ee766ae9b8f1b9ca1524b7029f94851c79bbb10716202",
           "md5": "31d808ed57b32a10f1d8ba704627c45d",
@@ -120,7 +120,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/isac_gatingml_2_0/GatingML_2.0_Specification.20130122.full.zip",
+          "path": "raw/track2_gatingml/isac_gatingml_2_0/GatingML_2.0_Specification.20130122.full.zip",
           "bytes": 2228245,
           "sha256": "f3ec0bd75cfecd5faf30ac2bc73104307464405cc09349b8db8da44fccdc7eae",
           "mirror_url": "https://sourceforge.net/projects/flowcyt/files/Gating-ML/Gating-ML%202.0/GatingML_2.0_Specification.20130122.full.zip/download"
@@ -1181,7 +1181,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track2_gatingml/bioc_gatingMLData/gatingMLData_2.38.0.tar.gz",
+          "path": "raw/track2_gatingml/bioc_gatingMLData/gatingMLData_2.38.0.tar.gz",
           "bytes": 8507583,
           "sha256": "d3bb9293055c255bbd5ce7930562196f05e18c65850050aee9c007982d2215b6"
         }
@@ -4970,7 +4970,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/flowkit/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e.tar.gz",
+          "path": "raw/track3_wsp/flowkit/FlowKit-f2159043b6a56e527d4baacf97490caf8354618e.tar.gz",
           "bytes": 99549359,
           "sha256": "1b382cb9045687b50f7f40e0939e14d2bce53003db534c25fbf298afd82f153c"
         }
@@ -6279,7 +6279,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track3_wsp/bioc_flowWorkspaceData/flowWorkspaceData_3.26.0.tar.gz",
+          "path": "raw/track3_wsp/bioc_flowWorkspaceData/flowWorkspaceData_3.26.0.tar.gz",
           "bytes": 74609378,
           "sha256": "3dacbf4839d7450b80ebd5f459a1fbe311a301c9bdd3774eee1e2bf4d5393b88"
         }
@@ -6568,7 +6568,7 @@
           "error": "URLError(TimeoutError('timed out'))"
         }
       },
-      "notes": "Probed all 8 requested FlowRepository IDs with 10s timeout. All 8 endpoints timed out / unreachable from ne1-node0."
+      "notes": "Probed all 8 requested FlowRepository IDs with 10s timeout. All 8 endpoints timed out / unreachable at collection time."
     },
     {
       "id": "github_flowio",
@@ -6580,7 +6580,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/flowio/FlowIO-83d28a22d42235c10d17afb017250ee208afed95.tar.gz",
+          "path": "raw/track1_fcs/flowio/FlowIO-83d28a22d42235c10d17afb017250ee208afed95.tar.gz",
           "bytes": 18744697,
           "sha256": "5a23b30f55607dfa31fe5a1b1e06a9537079c1b2510c44dc5d2584f96bb3149f"
         }
@@ -6849,7 +6849,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/Gated cell populations.xlsx",
+          "path": "raw/track1_fcs/zenodo_18439538/files/Gated cell populations.xlsx",
           "bytes": 400963,
           "sha256": "29d31ca9dd32607863162431880a81bf8a81448ddd2a46281a0f3f84378ce860",
           "md5": "48171b6d6c8c307b4d7fa1ce40158ff3",
@@ -6858,7 +6858,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/Gated%20cell%20populations.xlsx/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H1.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/H1.fcs",
           "bytes": 2599048,
           "sha256": "e6b3af2e9cfed75b85b773770b2c1abf4cd30c82a03e545cb3f496d4de71d323",
           "md5": "9c7cc0b9807b24154168d9b24d621326",
@@ -6867,7 +6867,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/H1.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H2.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/H2.fcs",
           "bytes": 1037824,
           "sha256": "e0ba43b3c4ef3ddea29462575f60a4fd160cca87f9a170344acc4f27ecdbd2e8",
           "md5": "1298890f0ce1fef665e1dc92ef08b835",
@@ -6876,7 +6876,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/H2.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/H3.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/H3.fcs",
           "bytes": 1357248,
           "sha256": "402d14aa2bfafaf5ec00f22d37db8ba631c06a9ef825fd5911697eda7487d7b2",
           "md5": "22be4577a69bd8f0b0d10b71ccba52ee",
@@ -6885,7 +6885,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/H3.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L1.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/L1.fcs",
           "bytes": 2968872,
           "sha256": "6a956118e8273c63a8c2b44a09a9a1e34a7fc65f6064a66291be61fd11511481",
           "md5": "e5e233fffe933d55536db1a164d1cc89",
@@ -6894,7 +6894,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/L1.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L2.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/L2.fcs",
           "bytes": 1215176,
           "sha256": "8015900e4db5eb59e70e677b88d4c877ad95168ee2617a1a9dad1a2413eaafbd",
           "md5": "c0d16d148f2a4ad232154d59642c6f04",
@@ -6903,7 +6903,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/L2.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/L3.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/L3.fcs",
           "bytes": 1553096,
           "sha256": "eee0d8c066d9b9e99a623528fe9f6af9a4149962ea7f14c61ca2515d02c2773a",
           "md5": "b4c2bc6de6a4432b1d78edbc8e61cb3e",
@@ -6912,7 +6912,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/L3.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M1.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/M1.fcs",
           "bytes": 967488,
           "sha256": "379580edecda52f33842020ed15b06b9efa2f825b5f8a7e0ebd210dbb9c0a102",
           "md5": "d71d0f6147e7a9ec19cc5659d266f9ff",
@@ -6921,7 +6921,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/M1.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M2.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/M2.fcs",
           "bytes": 4276640,
           "sha256": "6e622510d8459bfd93154776a5f5091b12654a919b1d7004f7c3c1dff3278b86",
           "md5": "de20cd300c14a48b964d3cfd5d6d35d5",
@@ -6930,7 +6930,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/M2.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/M3.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/M3.fcs",
           "bytes": 1751152,
           "sha256": "4e4494eba5ba153d2dbfad6dd4d3b57f2fe39c195639f4370e56dcfef2d36429",
           "md5": "323d44c8a4e862526f2f7cabd3652b2d",
@@ -6939,7 +6939,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/M3.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/WT1.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/WT1.fcs",
           "bytes": 1301248,
           "sha256": "735ce356b61f26bc67ca6225dc289ed3a435bee17ada3ccaf576724f7020e6ad",
           "md5": "9bedb12b2bbe7a8e02917461af6efc85",
@@ -6948,7 +6948,7 @@
           "source_url": "https://zenodo.org/api/records/18439538/files/WT1.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track1_fcs/zenodo_18439538/files/WT2.fcs",
+          "path": "raw/track1_fcs/zenodo_18439538/files/WT2.fcs",
           "bytes": 4754712,
           "sha256": "01eb5dc755fced8d3c0cd62eca992ccd3e826df8966d5e32dd5a9d7ba6d67299",
           "md5": "1d24425873945a1cf020b1e3e35e9f95",
@@ -6970,7 +6970,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/files/FCS_File_Guide.xlsx",
+          "path": "raw/track4_spectral/zenodo_23235346/files/FCS_File_Guide.xlsx",
           "bytes": 12812,
           "sha256": "d5cc6854d9f500184ab9ffe1ebc62675b834d616fd06a4c435f7d41ee86ea926",
           "md5": "dac111da8b21d070992f634e1c45bcd9",
@@ -6979,7 +6979,7 @@
           "source_url": "https://zenodo.org/api/records/23235346/files/FCS_File_Guide.xlsx/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/files/README.txt",
+          "path": "raw/track4_spectral/zenodo_23235346/files/README.txt",
           "bytes": 1325,
           "sha256": "c3099548d3208c83f81b8d28a1ecc5aa5dbf3367cd9dd671ae16d9154f893e8e",
           "md5": "997aaaa7c36208aca10969f74c73ffff",
@@ -6988,7 +6988,7 @@
           "source_url": "https://zenodo.org/api/records/23235346/files/README.txt/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/files/reference_beads.zip",
+          "path": "raw/track4_spectral/zenodo_23235346/files/reference_beads.zip",
           "bytes": 71926183,
           "sha256": "04abc6eee6b17c509fe31bbf99fd762aa333db24c696d4fd765a530d13ddbf55",
           "md5": "c4f6f3bb770579e9abcafb84094d1f4d",
@@ -6997,7 +6997,7 @@
           "source_url": "https://zenodo.org/api/records/23235346/files/reference_beads.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_23235346/files/tumor_total_panel.zip",
+          "path": "raw/track4_spectral/zenodo_23235346/files/tumor_total_panel.zip",
           "bytes": 1448685722,
           "sha256": "63c058a10e43d2bb90c3e4797d29162183d1d1e1cf58a43435061b06e8090988",
           "md5": "1cc20443366126834b61f4d11deae5ef",
@@ -7695,7 +7695,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Dead_cells_for_gating_056.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Dead_cells_for_gating_056.fcs",
           "bytes": 87731848,
           "sha256": "57be9ff7563eb88e1aad8a8f6131de6a6c1b313990fba3b30402eae778721d4c",
           "md5": "89fad1fc1c48a3b8a3830f1d47425efc",
@@ -7704,7 +7704,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Dead_cells_for_gating_056.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Dead_cells_for_gating_056_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Dead_cells_for_gating_056_Unmixed.fcs",
           "bytes": 29656232,
           "sha256": "fd4226a6b28661c8d32055c10faceb9e836cb72498b4b58c8b6eb2eddd22b1c2",
           "md5": "92cc5a42941f0af0cdeb7dbd5b8ae073",
@@ -7713,7 +7713,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Dead_cells_for_gating_056_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_001.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_001.fcs",
           "bytes": 92519236,
           "sha256": "e0d51a47c5373a132065728d960dcc8feea3a40cf29b9e807dc40e45fef1af07",
           "md5": "54ed23cdd2247e320bd7c1fa5ebc81ac",
@@ -7722,7 +7722,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_001.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_001_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_001_Unmixed.fcs",
           "bytes": 31274504,
           "sha256": "d5394bbd3a71d2e1e44091b6c5eb61a9d5900d46d3e9bdccdd0cb0f2bf8f37ec",
           "md5": "e7e495d72360ab1b653b31cc7f8a285a",
@@ -7731,7 +7731,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_001_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_002.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_002.fcs",
           "bytes": 71425420,
           "sha256": "72742c075c5c767a19702fee476f4721cd21df3f33e1fc879bbf5d7fb57184c8",
           "md5": "7d2499499c29f3b64a11ac17c9b20e84",
@@ -7740,7 +7740,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_002.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_002_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_002_Unmixed.fcs",
           "bytes": 24144200,
           "sha256": "ab284ff2899ce1d978e3748b6332f5d1758623454cc366c4b8dba04ca41981f5",
           "md5": "4d78148a41e39bac71bd464ebf4fe969",
@@ -7749,7 +7749,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_002_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_003.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_003.fcs",
           "bytes": 142568556,
           "sha256": "d54ea1750ce4b3245a48618cc884e60307938b04b11d33b19388b2a553088032",
           "md5": "c8ac988577ed09af22de110b49c11de1",
@@ -7758,7 +7758,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_003.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_003_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_003_Unmixed.fcs",
           "bytes": 48192584,
           "sha256": "3ef9b9fc3feaccf7acff22d2e61b9dd3756ac0515acfc166f311bc9b2618d949",
           "md5": "91a994109e631c86f0c2cdc46ea6ee10",
@@ -7767,7 +7767,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_003_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_004.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_004.fcs",
           "bytes": 136334188,
           "sha256": "ab0db6102094904a61b2b62c0cb177402beb89ad73a1dc7283e60c465955b390",
           "md5": "b7d66ab7a4eaa79a9d1c0974a9c2ab27",
@@ -7776,7 +7776,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_004.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_004_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_004_Unmixed.fcs",
           "bytes": 46085192,
           "sha256": "5436441f11049d87a36f1d5fdf41a4f5940e2d8f9c942f22e4ac8db3cb67f6b3",
           "md5": "0c47a63f06345ad51207757ef27a1e95",
@@ -7785,7 +7785,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_004_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_005.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_005.fcs",
           "bytes": 72259244,
           "sha256": "19f95df4dae255db325f14f604ea5ab2762dafa0c0bb844b6d1fda9d7ac8bb16",
           "md5": "673d3e8ab2662c0d3503af422c9a89ea",
@@ -7794,7 +7794,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_005.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_005_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_005_Unmixed.fcs",
           "bytes": 24426056,
           "sha256": "e64556dcad4c87bb12f47b2181b896dea9ef86352aa4cf4e97d06892da751ce9",
           "md5": "ccc0b2babd43c0d16f2e5faab12ee393",
@@ -7803,7 +7803,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_005_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_006.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_006.fcs",
           "bytes": 70893772,
           "sha256": "419ac3d1a1ce26848f2b4a3adca93ddc9d73199a136bead7b1c59919af5120df",
           "md5": "2d4f9f792b4ce32ad5581d3d15fe768d",
@@ -7812,7 +7812,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_006.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PBS_006_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PBS_006_Unmixed.fcs",
           "bytes": 23964488,
           "sha256": "ca063b7c9f7c642cc5576c8d357c7fc41eee4a398356123d0439127f3fed8834",
           "md5": "565cf03ac337a0f4e1aad4b1169e21ff",
@@ -7821,7 +7821,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PBS_006_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_031.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_031.fcs",
           "bytes": 94252488,
           "sha256": "578809c988ff6282bd3d3c5363b74334696d8b5c6aa9dc9a610018f512dcff9a",
           "md5": "21760e0a4158181ea3bed962e23961c9",
@@ -7830,7 +7830,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_031.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_031_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_031_Unmixed.fcs",
           "bytes": 31860392,
           "sha256": "3c0bddff78e4fcd66b4e20c27ef20052d0b56e41ca0175a768a722ef52fa4e21",
           "md5": "366823cd35bb94b69e1a6d3dbb529a08",
@@ -7839,7 +7839,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_031_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_032.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_032.fcs",
           "bytes": 96017832,
           "sha256": "d4c82de9ca735169936eca3eeca68ec6399e181598662268f882abeebca1c034",
           "md5": "dc2d60016d593c0f5d20fd640ee8133d",
@@ -7848,7 +7848,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_032.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_032_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_032_Unmixed.fcs",
           "bytes": 32457128,
           "sha256": "0f1df56ba046388c04023e858355212c85dcc734bb26a5195a527486f3569117",
           "md5": "9ad1fa4eb38cde814d97ae7e054776da",
@@ -7857,7 +7857,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_032_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_033.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_033.fcs",
           "bytes": 56948236,
           "sha256": "e341ca3a2c4b574ca2e38317b231e4a9bd0d3266af0d3e6b0d564817b78b6eba",
           "md5": "caff6e3f3df5a78be4ee820271d5c0dc",
@@ -7866,7 +7866,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_033.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_033_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_033_Unmixed.fcs",
           "bytes": 19250504,
           "sha256": "fc8684b7f3e13ab219d142919a34e752b3ddd26d8bfb36a72d05fe5edf7feee5",
           "md5": "18c7e98060bcd936f35416e661b5ad68",
@@ -7875,7 +7875,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_033_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_034.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_034.fcs",
           "bytes": 107748172,
           "sha256": "e78738e0ede82b73c2fe0b43b60622aac0ddaa178dcba0bbd5d0acaf82987273",
           "md5": "3c368f3723b508814dfe00119fa1148f",
@@ -7884,7 +7884,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_034.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_034_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_034_Unmixed.fcs",
           "bytes": 36422316,
           "sha256": "28ccc78f92fd7be3825553779d0aa41b161099c9743a605faccebc30521a165b",
           "md5": "cd170fe7eb74d82cb8b3379a1f849269",
@@ -7893,7 +7893,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_034_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_035.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_035.fcs",
           "bytes": 78995728,
           "sha256": "34bce6e094692170756fa876e7efd403f1dbcb9b4fda85e58a1fa6fc81069813",
           "md5": "f69a504ceeffcaf3ae8e5d2bea036220",
@@ -7902,7 +7902,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_035.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_035_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_035_Unmixed.fcs",
           "bytes": 26703180,
           "sha256": "6a4af001a100591ce7e3796cf9639727c8f0acc8fd7daf61243f15775e9ddea9",
           "md5": "8e82505bd3d82ae107a4b7c8c879e4c7",
@@ -7911,7 +7911,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_035_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_036.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_036.fcs",
           "bytes": 87979500,
           "sha256": "0b7ad062d73b93a11db0a6e9a19660988ef0ebf1560988c16a3995b65b23ee0e",
           "md5": "155f397249fc0db5438555e5db431448",
@@ -7920,7 +7920,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_036.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/PDT_036_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/PDT_036_Unmixed.fcs",
           "bytes": 29739948,
           "sha256": "365da1e76047826aeaaa82ba0a3bddd6cc85f96bbf3eea5411d101d254259b4c",
           "md5": "efd8560a0f7d1c14033b5e721950c7f7",
@@ -7929,7 +7929,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/PDT_036_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A1 Unstained (Cells).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A1 Unstained (Cells).fcs",
           "bytes": 5301132,
           "sha256": "d8a70a081b8381ee7dafdcd1957678907a8c31fdbeb2b0d98131bfd6b46274b1",
           "md5": "de7d77654f33531e495c6dff7b95ed39",
@@ -7938,7 +7938,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A1%20Unstained%20%28Cells%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A10 CD25 Real Blue RB 744 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A10 CD25 Real Blue RB 744 (Beads).fcs",
           "bytes": 2873232,
           "sha256": "d23df1b9fb3a0dc1e9f0d28612209bef5115dc3df870bece7cd42b229d4a0c79",
           "md5": "819bb03c5444ada032ad68107c24e8e4",
@@ -7947,7 +7947,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A10%20CD25%20Real%20Blue%20RB%20744%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A11 FOXP3 PE-Cy5 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A11 FOXP3 PE-Cy5 (Beads).fcs",
           "bytes": 2875496,
           "sha256": "a3c42c889f567ae93ac93ac8b0f2f0fa3d0431b9ca14513c99dabfe8f524dc41",
           "md5": "dbcc3ef4bfa02e9c3fece25a9db13195",
@@ -7956,7 +7956,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A11%20FOXP3%20PE-Cy5%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A12 NKp46 BV421 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A12 NKp46 BV421 (Beads).fcs",
           "bytes": 1961296,
           "sha256": "2d9035f908c8da1440989155dcaa16c3251a0f436f0fab83ca1ce80e4e3717a0",
           "md5": "df2d0149ebbe51607e6a9f756afd691a",
@@ -7965,7 +7965,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A12%20NKp46%20BV421%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A2 CD11b BV510 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A2 CD11b BV510 (Beads).fcs",
           "bytes": 1729552,
           "sha256": "7254f68029c6cbbb87708abc0408b49eb20ce182b460068f289251adb28be56b",
           "md5": "95a903f302d1ecb1190c4efd1535554b",
@@ -7974,7 +7974,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A2%20CD11b%20BV510%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A3 MHC II APC (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A3 MHC II APC (Beads).fcs",
           "bytes": 2895372,
           "sha256": "3add64fa89bfd96e40ac406fdeb0cf47a27aacec75e1529bb27c89d22f59b2b7",
           "md5": "22b3ea2d1d99e83c85b60feb20b06a1f",
@@ -7983,7 +7983,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A3%20MHC%20II%20APC%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A4 F4-80 PE-eFluor 610 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A4 F4-80 PE-eFluor 610 (Beads).fcs",
           "bytes": 2873796,
           "sha256": "6b6a1f51ebb88213eaf9f1c744e65120781cfaa7f4c0e478b4447b5c8c814bed",
           "md5": "9c2ed0c814dcf92422e0f72ca7f675a2",
@@ -7992,7 +7992,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A4%20F4-80%20PE-eFluor%20610%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A5 CD206 PE (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A5 CD206 PE (Beads).fcs",
           "bytes": 2874352,
           "sha256": "2e71e0c233781d334c2e2d392662db54266c061421f8ac8de22e1c1a49d465c7",
           "md5": "1ab689ceec88e8c3f99912d74b6b08d2",
@@ -8001,7 +8001,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A5%20CD206%20PE%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A6 CD38 PerCP-eFluor 710 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A6 CD38 PerCP-eFluor 710 (Beads).fcs",
           "bytes": 2931164,
           "sha256": "04a9ae9203ca858489d9b4cdb819fd700b2f4c675745c4f8e7f078555111efba",
           "md5": "daafe87b828282573e749f4e523cd386",
@@ -8010,7 +8010,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A6%20CD38%20PerCP-eFluor%20710%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A7 iNOS APC-eFluor 780 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A7 iNOS APC-eFluor 780 (Beads).fcs",
           "bytes": 2231956,
           "sha256": "f35d85371352f8b20715e48cd0cf3289ae91372de6df61d8bb5102c57e7d6911",
           "md5": "83e25b367df48e4213403c6da43dc1e0",
@@ -8019,7 +8019,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A7%20iNOS%20APC-eFluor%20780%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A8 CD4 Real Blue RB 545 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A8 CD4 Real Blue RB 545 (Beads).fcs",
           "bytes": 991160,
           "sha256": "192656727bae2210dc71c1496b78c59ed9b5bf5aca6b017e301290159450b784",
           "md5": "611931cdf1361a3f66dc5fac4fffad81",
@@ -8028,7 +8028,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A8%20CD4%20Real%20Blue%20RB%20545%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-A9 CD3 BV605 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-A9 CD3 BV605 (Beads).fcs",
           "bytes": 982060,
           "sha256": "0553928510888ca15f2f6558b918ce0941ded65b2c2a8770b95629ea446f37a9",
           "md5": "8a33ad98e469b94610f97f51d6897aa6",
@@ -8037,7 +8037,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-A9%20CD3%20BV605%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B1 Viability Live-or-dye_TM (Cells).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B1 Viability Live-or-dye_TM (Cells).fcs",
           "bytes": 5708688,
           "sha256": "00a7cb71fbfca615bfdf8c7b0c983ecc9f80f40a8e0e82809f0af28004e96bd4",
           "md5": "d62306e1e2e4911035a8c1ff36fdc8cd",
@@ -8046,7 +8046,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B1%20Viability%20Live-or-dye_TM%20%28Cells%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B2 Ly-6G Spark UV 387 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B2 Ly-6G Spark UV 387 (Beads).fcs",
           "bytes": 1050512,
           "sha256": "7c33e2cd1da20c7311a1e5479584cd13bbad56bfec39ce36308d533e540e8d5f",
           "md5": "04d5cb8d5bdaeca4761bdbb19b75d557",
@@ -8055,7 +8055,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B2%20Ly-6G%20Spark%20UV%20387%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B3 Ly-6C StarBright Violet 475 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B3 Ly-6C StarBright Violet 475 (Beads).fcs",
           "bytes": 1141120,
           "sha256": "5fc04d13a78ef06920b63bbe73375a629808d44f91057fb2af6095fe893f5251",
           "md5": "3a8875fe384fcfc76b93a207bcf738a9",
@@ -8064,7 +8064,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B3%20Ly-6C%20StarBright%20Violet%20475%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B4 CD8 FITC (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B4 CD8 FITC (Beads).fcs",
           "bytes": 2179404,
           "sha256": "efdb128f75a112c1e3f4c3628ea54c31da726b917ce714506351083fd6290132",
           "md5": "f1130b133b74c138d18e51baed5c1c5a",
@@ -8073,7 +8073,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B4%20CD8%20FITC%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B5 Arginase 1 BV650 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B5 Arginase 1 BV650 (Beads).fcs",
           "bytes": 1438632,
           "sha256": "d24eaf27f4292d4417f98f656f345a387b06a17317211436d456ca6cb9db7365",
           "md5": "865f04db242e04b47eeedd990588872a",
@@ -8082,7 +8082,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B5%20Arginase%201%20BV650%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Reference Group-B6 CD11c AF660 (Beads).fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Reference Group-B6 CD11c AF660 (Beads).fcs",
           "bytes": 475312,
           "sha256": "ca7e9c324f6ea8b73f936aa66f145c591564c4184f1b9e01fdc3282ffae78e52",
           "md5": "a9939e35c92d4650523b11486fe686c9",
@@ -8091,7 +8091,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Reference%20Group-B6%20CD11c%20AF660%20%28Beads%29.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_019.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_019.fcs",
           "bytes": 120859596,
           "sha256": "96ccd43b50fafec8a205cc8c31b6b1ff7d0eac3520955e460b745a6802c7d52e",
           "md5": "cdadc8459e2ff8dc9e39ebfb3914991d",
@@ -8100,7 +8100,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_019.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_019_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_019_Unmixed.fcs",
           "bytes": 40854344,
           "sha256": "d7d2e24835e6669ef3de735f7ea24be5ec2f422d02b14b0ee258daa4cd89725b",
           "md5": "35af1c87376a2737c17b8ddf0d094335",
@@ -8109,7 +8109,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_019_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_020.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_020.fcs",
           "bytes": 140126440,
           "sha256": "c5cad473a0ac563209c25761650619af59c57d907054ca3d44704e9bd308c01a",
           "md5": "803191e3d89aa19e68807aec92a42ec7",
@@ -8118,7 +8118,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_020.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_020_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_020_Unmixed.fcs",
           "bytes": 47367080,
           "sha256": "b03333e27ec1b42637eddb1b68606bf31d292b6b30f93054d41578ad94d986e9",
           "md5": "8e3b0d612c828e6a98bf4da70079f716",
@@ -8127,7 +8127,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_020_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_021.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_021.fcs",
           "bytes": 129852172,
           "sha256": "74d015f9b34e7b1f822315a14047941feeec6150d6cb455cfad712cda557bb1d",
           "md5": "6340fb44ce89615a922dced82c5b0439",
@@ -8136,7 +8136,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_021.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_021_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_021_Unmixed.fcs",
           "bytes": 43894088,
           "sha256": "061f19d6f4a76e6273ec43d96bbcdc99113cd0f41fa50274e1d987693eb8dc30",
           "md5": "411e15a5a94a6a95236baa9c9dd34757",
@@ -8145,7 +8145,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_021_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_022.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_022.fcs",
           "bytes": 143429932,
           "sha256": "bb7a82868dcb9d7db16c50d1e39597681c96f74cfae5b3a2eb96823c3b10ec0f",
           "md5": "6a7e64c75dad43d7e9ba352f6e2398ee",
@@ -8154,7 +8154,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_022.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_022_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_022_Unmixed.fcs",
           "bytes": 48483756,
           "sha256": "84298072fe1eb15c3b6b964f4eb2d84ad46a6e27177386df8fa4f1094afd8188",
           "md5": "5ec8f358a0d34cd67976e23ae9287509",
@@ -8163,7 +8163,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_022_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_023.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_023.fcs",
           "bytes": 125117612,
           "sha256": "702385d1c5e116d6c984492e188f2524a65892fd44fee58878aff3e7405f655b",
           "md5": "76689abf3b9144ac8dd0e67b86c899f4",
@@ -8172,7 +8172,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_023.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_023_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_023_Unmixed.fcs",
           "bytes": 42293676,
           "sha256": "c5dbaf585d3213c24e2c4241c1b227030ebf9932cd91667e579a38f33405a21e",
           "md5": "b40f65f1f7af791330074e4e21a559e8",
@@ -8181,7 +8181,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_023_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_024.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_024.fcs",
           "bytes": 108450220,
           "sha256": "6aac0cca06b9845189a3adb6a2a94db873daa39bfd5d080b1fa1b1813c4df0de",
           "md5": "75919b5af9861591bb9d18ba7b6046e1",
@@ -8190,7 +8190,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_024.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_024_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_024_Unmixed.fcs",
           "bytes": 36659628,
           "sha256": "03400ca5446b0f2b80019f60c9211b88477338d4e64f4270ae272ca23f18032b",
           "md5": "30cfc015457f89ff965a89aaf03ee8a7",
@@ -8199,7 +8199,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_024_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_007.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_007.fcs",
           "bytes": 9358924,
           "sha256": "87824930fa906ed3492c5960e1791da55aadef36bb4ba65194c8d144ece68d98",
           "md5": "ef459a98044a7f2a2186bfa9f8901b0c",
@@ -8208,7 +8208,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_007.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_007_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_007_Unmixed.fcs",
           "bytes": 3163976,
           "sha256": "d94310ba298e8833027bf15ff3476adf8d275a1c4d385b104b023f185f178463",
           "md5": "18eba3579e47af2febbbe29017313609",
@@ -8217,7 +8217,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_007_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_008.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_008.fcs",
           "bytes": 20430380,
           "sha256": "d595d676ed5af98d16c74b7f09cb0032eb8b72276c9b2b2fc784a43d37de0ac7",
           "md5": "1fe80a2769d701d7f15f26409172092d",
@@ -8226,7 +8226,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_008.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_008_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_008_Unmixed.fcs",
           "bytes": 6906440,
           "sha256": "d19d6ce66ddb537d096dc2fbf547f1dae3cbd552a39c98fc776d6f31368537c4",
           "md5": "f92e3fa6f03ba42ae482e7566798bcc3",
@@ -8235,7 +8235,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_008_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_009.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_009.fcs",
           "bytes": 38722252,
           "sha256": "1c6508accb4532d28f238ec954dd76b83b0affb47c5347f3311f4b807dfa9fa4",
           "md5": "bc6026c949cdf01b058afca29e95c0ea",
@@ -8244,7 +8244,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_009.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_009_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_009_Unmixed.fcs",
           "bytes": 13089608,
           "sha256": "04f21520d99e2d7f69077807b65dcda1c99b7f2243eb8d4e011a85a6e0ca6603",
           "md5": "e71b47fee4c3c2b66c9d7503bf2c4a0f",
@@ -8253,7 +8253,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_009_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_011.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_011.fcs",
           "bytes": 17442988,
           "sha256": "bf4311e5f84ce00d1c64af04aa20b019fea2bce9dd829b8dd336ba863dfc9a64",
           "md5": "79d2b922a8007fe18616aa1fa56bdfb9",
@@ -8262,7 +8262,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_011.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_011_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_011_Unmixed.fcs",
           "bytes": 5896620,
           "sha256": "783ddb868667ac4d1d89d112c71bd3e518aa0230c87be918a997b496c233305c",
           "md5": "394e5d1aedf6ce9ad4b6ca6e874c2a67",
@@ -8271,7 +8271,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_011_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_012.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_012.fcs",
           "bytes": 122736272,
           "sha256": "0de42c4c3eb5e2a122aebf0837a16065b17e463b1c8fea324b0b6e76e60979a7",
           "md5": "d6bc8b0b39ded6b6f31a3e0aed1dbeb5",
@@ -8280,7 +8280,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_012.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_012_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-IFNg_PDT_012_Unmixed.fcs",
           "bytes": 41488716,
           "sha256": "bb7199744a5723330160ec6afd107066b3607a3e5041e134025a9c51817ca2ca",
           "md5": "1e895ba01603352667cb12564e71b829",
@@ -8289,7 +8289,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-IFNg_PDT_012_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_025.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_025.fcs",
           "bytes": 126775884,
           "sha256": "e2714221e4d059b97922958d77d0198b6135adc0617fad64efbfe6b120bb5440",
           "md5": "2c0da88f52e6d7221a67bab17d024a1b",
@@ -8298,7 +8298,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_025.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_025_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_025_Unmixed.fcs",
           "bytes": 42854216,
           "sha256": "c9c7988fdaaf794e9890a31b197113b36f7ee803a92125d2da6016e598a8a9ab",
           "md5": "41713921a2014cc0e7af4d9cafcfaaad",
@@ -8307,7 +8307,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_025_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_026.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_026.fcs",
           "bytes": 137872616,
           "sha256": "f3d492e75daba63ba123e8930efaaefe035cbb026da5f215253f7d3de816bcfe",
           "md5": "d6eb2d9d4c2e9dd9f7377ad978df0aa5",
@@ -8316,7 +8316,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_026.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_026_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_026_Unmixed.fcs",
           "bytes": 46605224,
           "sha256": "c215387fe0ae5fe4f70815a4ca52ba2c64c9dd9f90a29eb6ed6880177c37b1d5",
           "md5": "7a36e61df450b8267b3ca531ec22162c",
@@ -8325,7 +8325,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_026_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_027.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_027.fcs",
           "bytes": 98255752,
           "sha256": "0926effd874a23b074daf5b2d887bb517d62bed776629b5483add41e6c27a28b",
           "md5": "36a83098a45a3c087bff66f6b45de4d3",
@@ -8334,7 +8334,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_027.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_027_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_027_Unmixed.fcs",
           "bytes": 33213608,
           "sha256": "4fe5d39d614acf744a2a59bf07e3c8772f07c8243d761ccc3cc57089f98f9382",
           "md5": "1c322c5ff97058694826afee2d062cdf",
@@ -8343,7 +8343,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_027_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_029.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_029.fcs",
           "bytes": 118260712,
           "sha256": "e58df648a6c2370224effa46e3d59d01d589668664247d24650d6039aa8da257",
           "md5": "c6f355a347bb785eac56b0bd06296de5",
@@ -8352,7 +8352,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_029.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_029_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_029_Unmixed.fcs",
           "bytes": 39975848,
           "sha256": "2d0f4ae9419a991b210012b56f8f6d9a68ddce8afbca4aa4a511d117b94ecc74",
           "md5": "b8782348d1fb1774a19e6537ad67ab3e",
@@ -8361,7 +8361,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_029_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_030.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_030.fcs",
           "bytes": 132360744,
           "sha256": "1e05e4e1c06069cdcbaa249efd4595f549a78de840b86495901e2378fa0b4f46",
           "md5": "8cb07637a8ee7a27a50babe25b56017f",
@@ -8370,7 +8370,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_030.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_030_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_030_Unmixed.fcs",
           "bytes": 44742056,
           "sha256": "83b5e7c9cdfdccbea452abae9c2bb7f125fc57da9cb9e053c452837183e891c6",
           "md5": "0ef976b98c5d9f85f4b818661fd8acc0",
@@ -8379,7 +8379,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_030_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_043.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_043.fcs",
           "bytes": 109960812,
           "sha256": "bd6798ff0339e3ae59b9363f4663f3baab85c1ac591a76bb65d719ddda682814",
           "md5": "906d3b56a5a44d51a086b9b69fc3062f",
@@ -8388,7 +8388,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_043.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_043_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_043_Unmixed.fcs",
           "bytes": 37170248,
           "sha256": "530c60877ba7171966f78a1e998f4ee43e492d5b21dee5f861c28439d9dbc551",
           "md5": "d58e3e978e3e7f42445095ff53f8f2f2",
@@ -8397,7 +8397,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_043_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_044.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_044.fcs",
           "bytes": 89367972,
           "sha256": "582aa345279e227b795001bd9071c00765af47332bd91a575f78aaed7c1bfb7b",
           "md5": "0aa8b6c8a4539adb57f9291ebea6dfd9",
@@ -8406,7 +8406,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_044.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_044_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_044_Unmixed.fcs",
           "bytes": 30209288,
           "sha256": "918c7c2d07d643c03d9bc05938d79114b837de43f0571ad91887d6f312d9523f",
           "md5": "67d15fe7d9de66a558b1285edb06763c",
@@ -8415,7 +8415,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_044_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_045.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_045.fcs",
           "bytes": 82689996,
           "sha256": "625a7062cfcaaa49f750a5206629f0b419f3a7b5db66d67decbd33cbf74f4df2",
           "md5": "845f12739ea295a970c29add8067c1fa",
@@ -8424,7 +8424,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_045.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_045_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_045_Unmixed.fcs",
           "bytes": 27951944,
           "sha256": "b7eeb5faf323c3310a2e53be5aa7c908dd383b863d095b34f029596929c0a5b4",
           "md5": "af1142b493ad50f9ce58661619ab643f",
@@ -8433,7 +8433,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_045_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_046.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_046.fcs",
           "bytes": 64746028,
           "sha256": "c69169047633c4d4064824b521c1e4152241901b5f1325fdd49a29d255eca752",
           "md5": "ff4f17cde3cd1518a44f8f88ed82ceba",
@@ -8442,7 +8442,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_046.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_046_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_046_Unmixed.fcs",
           "bytes": 21886380,
           "sha256": "6509de37e175fc101acf33f045f913780f00ddfb82651eb91841375e3db75c20",
           "md5": "8d8bf8ab4a9ffff5ba55973d2726ab72",
@@ -8451,7 +8451,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_046_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_047.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_047.fcs",
           "bytes": 104185676,
           "sha256": "1c46436878c4c6c4a508be2d80874549c7cc9c63e36f621a0f27ecf8ddd76605",
           "md5": "808460c71edebc34bcd6b176136400f8",
@@ -8460,7 +8460,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_047.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_047_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_047_Unmixed.fcs",
           "bytes": 35218092,
           "sha256": "083a44c4b8476bb6da6551c7f6315ab80df17b6ebc5b5da8b9b32280067e8ac9",
           "md5": "86d531a5c751d0231ed97d9cdac3c485",
@@ -8469,7 +8469,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_047_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_048.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_048.fcs",
           "bytes": 85661776,
           "sha256": "10dc6ce62ff962d1275f4cfc083f0d58d0ef6aa53afcd4f1cf0c2f433f7cd336",
           "md5": "5435560ad111b638202d9e0fd60d7577",
@@ -8478,7 +8478,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_048.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_048_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/SFV-Luc_PDT_048_Unmixed.fcs",
           "bytes": 28956492,
           "sha256": "8aa24cd78445bd81094c9e066abcdb1b6d9abda05247dc924714ea8386826d38",
           "md5": "9df899aa4243c3fad1ce7c57339218a1",
@@ -8487,7 +8487,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/SFV-Luc_PDT_048_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Unstained_055.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Unstained_055.fcs",
           "bytes": 218614668,
           "sha256": "126eec2100a069b36dd52c694bb02e2da2ab2d44c6c38cb54a172fc385e27994",
           "md5": "1efbadcd32e8046baf851cf5174948d4",
@@ -8496,7 +8496,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Unstained_055.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Unstained_055_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Unstained_055_Unmixed.fcs",
           "bytes": 73898312,
           "sha256": "7e0bb7649076b207b36dceac715ea777b5f854460fdb3443eda65358ca907682",
           "md5": "c0c6a2f2fbbab5b28fa3f209adb79a9e",
@@ -8505,7 +8505,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Unstained_055_Unmixed.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Unstained_057.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Unstained_057.fcs",
           "bytes": 153572136,
           "sha256": "f7ff781ff5291c5f57dc60350f0132ea43c3e7c8b0e19cb07e924fbebb16e132",
           "md5": "396471b3679132d12c37179d4fedf443",
@@ -8514,7 +8514,7 @@
           "source_url": "https://zenodo.org/api/records/17457137/files/Unstained_057.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_spectral/zenodo_17457137/files/Unstained_057_Unmixed.fcs",
+          "path": "raw/track4_spectral/zenodo_17457137/files/Unstained_057_Unmixed.fcs",
           "bytes": 51912104,
           "sha256": "2f3ec0dd09f1d8579a4659fccb8f0d2e28e571fe78371dd20f9ba8b0306b4e30",
           "md5": "250fb1abbd543d4282b1865fce284f5b",
@@ -8536,7 +8536,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/locked_held_out/zenodo_18197940/Panel 1_RC vs MC.zip",
+          "path": "raw/locked_held_out/zenodo_18197940/Panel 1_RC vs MC.zip",
           "bytes": 3472283714,
           "sha256": "07d3ec011e3154a60f63964ce8a9a05f0a33d39dc7c854cbc5513301b29f295d",
           "md5": "f8ee18009168c4176b20a73fa4602df3",
@@ -8545,7 +8545,7 @@
           "source_url": "https://zenodo.org/api/records/18197940/files/Panel%201_RC%20vs%20MC.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/locked_held_out/zenodo_18197940/Panel 1_for OMIP.zip",
+          "path": "raw/locked_held_out/zenodo_18197940/Panel 1_for OMIP.zip",
           "bytes": 5179622362,
           "sha256": "2664a16d479eb871544a6e64a4d2239038949fce706b36fa57a4c223155496db",
           "md5": "5c8d950076d0f090ae9eceee9fc8311c",
@@ -8554,7 +8554,7 @@
           "source_url": "https://zenodo.org/api/records/18197940/files/Panel%201_for%20OMIP.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/locked_held_out/zenodo_18197940/Panel 2_RC vs MC.zip",
+          "path": "raw/locked_held_out/zenodo_18197940/Panel 2_RC vs MC.zip",
           "bytes": 3539101800,
           "sha256": "acaa6363f70d76c80fb4e81458792794eff4197e3a9cdb4eea761eb94ec26ea6",
           "md5": "080b45d9f63e374cf85062f9f5d43302",
@@ -8563,7 +8563,7 @@
           "source_url": "https://zenodo.org/api/records/18197940/files/Panel%202_RC%20vs%20MC.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/locked_held_out/zenodo_18197940/Panel 2_for OMIP.zip",
+          "path": "raw/locked_held_out/zenodo_18197940/Panel 2_for OMIP.zip",
           "bytes": 7954579189,
           "sha256": "c60a2937742b4da343cecf31dbd98420e1a1413e487a60a44587cda53b83b434",
           "md5": "cf6eed2b9b7d074d9daf0ced11446da6",
@@ -8585,7 +8585,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_14018551/files/PI_wt_Rho+_25.fcs",
+          "path": "raw/track4_additional/zenodo_14018551/files/PI_wt_Rho+_25.fcs",
           "bytes": 5604920,
           "sha256": "7454a71a8960dfbb7b90abf7942582f2e4bff0f1fa5c757f376c753d0e542eaa",
           "md5": "a06f586b296df3813e45e6a1fd7d7d2e",
@@ -8594,7 +8594,7 @@
           "source_url": "https://zenodo.org/api/records/14018551/files/PI_wt_Rho%2B_25.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_14018551/files/PI_wt_Rho0_25.fcs",
+          "path": "raw/track4_additional/zenodo_14018551/files/PI_wt_Rho0_25.fcs",
           "bytes": 5604920,
           "sha256": "54541edecd6e1261d515c6e5f8a090095b54ad1aacbb80823b43be915dc2aecf",
           "md5": "262fed38ba17a39759a008f9053ac578",
@@ -8603,7 +8603,7 @@
           "source_url": "https://zenodo.org/api/records/14018551/files/PI_wt_Rho0_25.fcs/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_14018551/files/sytox_exp1.zip",
+          "path": "raw/track4_additional/zenodo_14018551/files/sytox_exp1.zip",
           "bytes": 30036547,
           "sha256": "99ed846641e6bdd1457c5e7c2291875c7e5067a87af8087b9305f14fb662b8fc",
           "md5": "99f08c38c4cb76e879a9f34e2a4ac02b",
@@ -8612,7 +8612,7 @@
           "source_url": "https://zenodo.org/api/records/14018551/files/sytox_exp1.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_14018551/files/sytox_exp2.zip",
+          "path": "raw/track4_additional/zenodo_14018551/files/sytox_exp2.zip",
           "bytes": 27413787,
           "sha256": "40db19798cedb3f608c5240cba8a35809590c3faa6fdbd2063836f0811300b89",
           "md5": "05d53422ba2025b9c62c5a68e42e0e16",
@@ -8621,7 +8621,7 @@
           "source_url": "https://zenodo.org/api/records/14018551/files/sytox_exp2.zip/content"
         },
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_14018551/files/sytox_exp3.zip",
+          "path": "raw/track4_additional/zenodo_14018551/files/sytox_exp3.zip",
           "bytes": 30034696,
           "sha256": "a0a620e0665f460099ff15ccaf2e6b9f96aa49e50226219d68c792b80c50c957",
           "md5": "fa6c613bb01cc12bce7bd599e86a818b",
@@ -8824,7 +8824,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/zenodo_21507492/files/FCS_files&Gating_strategy_fig_.zip",
+          "path": "raw/track4_additional/zenodo_21507492/files/FCS_files&Gating_strategy_fig_.zip",
           "bytes": 129350786,
           "sha256": "57cc92fa19d0b77fbc0e455041fe472cac7cea7713e479d404373be97ec83431",
           "md5": "fe09b86c5d205b5dedeeee1ed600bedd",
@@ -9247,7 +9247,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/mendeley_ws9jwvbfmj_v1/ws9jwvbfmj_v1.zip",
+          "path": "raw/track4_additional/mendeley_ws9jwvbfmj_v1/ws9jwvbfmj_v1.zip",
           "bytes": 5243363888,
           "sha256": "046c34e14492902ac4b0a69a2fa9b06b6009bc03a0e6ae85cc98e9d45dc12397",
           "source_url": "https://data.mendeley.com/public-api/zip/ws9jwvbfmj/download/1"
@@ -10832,7 +10832,7 @@
       "status": "downloaded",
       "archives": [
         {
-          "path": "/scratch/jameslee/paper-data/flowcyto/raw/track4_additional/mendeley_2kvc98hc65_v2/2kvc98hc65_v2.zip",
+          "path": "raw/track4_additional/mendeley_2kvc98hc65_v2/2kvc98hc65_v2.zip",
           "bytes": 7832940788,
           "sha256": "2b17733f968f5fc428bdd8581c7247185e9adfc6870a80cb748438bb95c62b83",
           "source_url": "https://data.mendeley.com/public-api/zip/2kvc98hc65/download/2"
@@ -12229,7 +12229,7 @@
       "source_url": "https://bioconductor.org/packages/3.16/data/experiment/src/contrib/gatingMLData_2.38.0.tar.gz (Bioconductor 3.16 archive)",
       "accession": "Bioconductor:gatingMLData@2.38.0",
       "status": "installed_in_r_ref",
-      "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/gatingMLData",
+      "root_path": "envs/r-ref/lib/R/library/gatingMLData",
       "summary_counts": {
         "total_files": 768,
         "extdata_files": 749,
@@ -15996,7 +15996,7 @@
       "source_url": "Bioconductor 3.22 (flowWorkspaceData)",
       "accession": "Bioconductor:flowWorkspaceData@3.22.0",
       "status": "installed_in_r_ref",
-      "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowWorkspaceData",
+      "root_path": "envs/r-ref/lib/R/library/flowWorkspaceData",
       "summary_counts": {
         "total_files": 57,
         "extdata_files": 38,
@@ -16208,7 +16208,7 @@
       "source_url": "Bioconductor 3.22 (flowPloidyData)",
       "accession": "Bioconductor:flowPloidyData@1.36.0",
       "status": "installed_in_r_ref",
-      "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowPloidyData",
+      "root_path": "envs/r-ref/lib/R/library/flowPloidyData",
       "summary_counts": {
         "total_files": 40,
         "extdata_files": 16,
@@ -16311,7 +16311,7 @@
       "source_url": "https://bioconductor.org/packages/3.12/data/experiment/src/contrib/flowFitExampleData_1.26.0.tar.gz (Bioconductor 3.12 archive)",
       "accession": "Bioconductor:flowFitExampleData@1.26.0",
       "status": "installed_in_r_ref",
-      "root_path": "/scratch/jameslee/paper-data/flowcyto/envs/r-ref/lib/R/library/flowFitExampleData",
+      "root_path": "envs/r-ref/lib/R/library/flowFitExampleData",
       "summary_counts": {
         "total_files": 28,
         "extdata_files": 0,

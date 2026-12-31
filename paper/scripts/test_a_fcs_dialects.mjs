@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseFcs, parseLmd } from '/scratch/jameslee/projects/FlowCyto/packages/cyto-core/dist/index.js';
+import { parseFcs, parseLmd } from '../../packages/cyto-core/dist/index.js';
 
 const args = process.argv.slice(2);
 if (args.length < 2) {

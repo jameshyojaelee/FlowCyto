@@ -339,7 +339,7 @@ describe('OSI v2 Handoff & Host Context (P0-FC-8)', () => {
     }
   });
 
-  it('Loop 13 P0-1 & P2-1: excludes qcPassed:false and role:excluded from conditionAssignments and preserves sub-0.0001% rare precision', () => {
+  it('excludes qcPassed:false and role:excluded from conditionAssignments and preserves sub-0.0001% rare precision', () => {
     const rarePct = 0.00004;
     const mrdGroupTable = {
       headers: ['Sample', 'MRD Blasts % Parent', 'MRD Blasts MFI (FITC-A)'],

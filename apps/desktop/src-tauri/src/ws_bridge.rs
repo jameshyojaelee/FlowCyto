@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop7_subprotocol_token_handshake_succeeds_without_url_query_leakage() {
+    async fn subprotocol_token_handshake_succeeds_without_url_query_leakage() {
         let t1 = generate_ws_token();
         let t2 = generate_ws_token();
         assert_eq!(t1.len(), 64);
@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop10_persistent_read_idle_evicts_dead_peer_under_continuous_broadcasts_and_rejects_dup_auth_and_binary() {
+    async fn persistent_read_idle_evicts_dead_peer_under_continuous_broadcasts_and_rejects_dup_auth_and_binary() {
         let timeouts = WsTimeouts {
             handshake: Duration::from_secs(2),
             write: Duration::from_secs(2),

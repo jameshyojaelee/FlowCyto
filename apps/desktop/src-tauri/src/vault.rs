@@ -2487,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn loop7_fcs_bounds_reject_dual_view_conflict_and_downward_tot_truncation() {
+    fn fcs_bounds_reject_dual_view_conflict_and_downward_tot_truncation() {
         let mut kw = BTreeMap::new();
         kw.insert("$BEGINDATA".to_string(), "300".to_string());
         kw.insert("$ENDDATA".to_string(), "315".to_string());
