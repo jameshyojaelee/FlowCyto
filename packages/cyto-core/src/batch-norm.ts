@@ -81,7 +81,7 @@ export interface CytoNormBatchModel {
   anchorEvents: number;
   /** Cluster-agnostic splines (legacy / all-sparse fallback) */
   globalSplines: CytoNormSpline[];
-  /** Optional per-clusterChannel bounded median translation applied only to clustering coordinates */
+  /** Optional per-clusterChannel median quantile translation applied only to clustering coordinates */
   clusterMedianShifts?: number[];
   clusters: CytoNormClusterMap[];
 }
@@ -179,7 +179,7 @@ export interface FitCytoNormOptions {
    */
   limit?: [number, number] | null;
   /**
-   * Bounded location-only median-shift pre-alignment prior to clustering (default `true`):
+   * Location-only pre-alignment by the median quantile shift prior to clustering (default `true`):
    * removes uniform batch gain/offset shifts in clustering space without non-linear quantile tail
    * stretching, so anchor dropouts never fabricate phantom populations. Pass `false` to cluster
    * unaligned transformed coordinates directly.
@@ -832,21 +832,25 @@ export function fitCytoNormModel(options: FitCytoNormOptions): CytoNormModel {
     g.map((qs, j) => buildMonotoneSpline(qs, globalGoal[j], specs[j], resolvedLimits[j])),
   );
 
-  // Optional bounded median-shift pre-alignment (never non-linear quantile tail stretching!).
+  // Optional location-only pre-alignment (never non-linear quantile tail stretching!). A uniform batch
+  // shift moves every quantile by the same amount, so take the median over the 1%..99% quantile
+  // differences. The 50% quantile alone jumps from one peak to the other when a marker is positive in
+  // about half of the events and the anchors differ by a few cells.
   const clusterMedianShifts: number[][] = batchIds.map(() => new Array<number>(dCluster).fill(0));
   if (preAlign) {
-    const batchMedians = anchors.map(({ clusRows }) =>
-      clusterChannels.map((_, j) => {
+    for (let j = 0; j < dCluster; j++) {
+      const batchQuantiles = anchors.map(({ clusRows }) => {
         const col = finiteColumnOf(clusRows, dCluster, j);
-        return col.length > 0 ? quantileSorted(col, 0.5) : 0;
-      }),
-    );
-    const goalMedians = clusterChannels.map(
-      (_, j) => batchMedians.reduce((s, bm) => s + bm[j], 0) / batchMedians.length,
-    );
-    for (let b = 0; b < batchIds.length; b++) {
-      for (let j = 0; j < dCluster; j++) {
-        clusterMedianShifts[b][j] = goalMedians[j] - batchMedians[b][j];
+        return Array.from({ length: 99 }, (_, q) =>
+          col.length > 0 ? quantileSorted(col, (q + 1) / 100) : 0,
+        );
+      });
+      const goal = batchQuantiles[0].map(
+        (_, q) => batchQuantiles.reduce((s, qs) => s + qs[q], 0) / batchQuantiles.length,
+      );
+      for (let b = 0; b < batchIds.length; b++) {
+        const diffs = Float64Array.from(goal, (g, q) => g - batchQuantiles[b][q]).sort();
+        clusterMedianShifts[b][j] = quantileSorted(diffs, 0.5);
       }
     }
   }
