@@ -15,6 +15,14 @@ import {
 import { invoke, watchFiles, openedFile, saveWorkspaceToPath, type OpenedFile } from './desktop';
 import { linked, mergeGates, partition, replaceGate } from './gates';
 import { gatesHaveCompRef, snapshot, studioKey, viewKey, type Layout, type SampleNameConfig } from './model';
+import {
+  DEFAULT_PIXELOGY_WS_URL,
+  extractOsiLiveV2Envelope,
+  ingestPixelogyCellsIntoStudy,
+  isLoopbackOsiUrl,
+  MIN_OSI_HMAC_SECRET_BYTES,
+  PixelogyBackGatingController,
+} from './osiLiveV2';
 import { applySampleNaming, resolveSampleName } from './sampleNaming';
 import { isGateDragging, nudge } from '../components/plots/GateOverlay';
 import { save, writeToFileHandle, type SaveOutcome } from '../components/UI';
@@ -339,6 +347,37 @@ export function useWorkspace() {
   const loadSeq = useRef(0);
   const activeIndexRef = useRef(index);
   activeIndexRef.current = index;
+  const osiBridgeSecretRef = useRef<string | null>(null);
+  const osiControllerRef = useRef<PixelogyBackGatingController | null>(null);
+  const lastBackGateKeyRef = useRef<string>('');
+  const resolveOsiLiveController = (): PixelogyBackGatingController | null => {
+    if (osiControllerRef.current) return osiControllerRef.current;
+    let secret = osiBridgeSecretRef.current;
+    let pixelogyUrl: string = DEFAULT_PIXELOGY_WS_URL;
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const qSecret = params.get('osiSecret');
+      const qPixelogyUrl = params.get('pixelogyWsUrl');
+      try {
+        secret = secret ?? qSecret ?? window.localStorage.getItem('flowcyto:osi-live-v2-secret');
+        const storedUrl = qPixelogyUrl ?? window.localStorage.getItem('flowcyto:pixelogy-ws-url');
+        if (storedUrl && isLoopbackOsiUrl(storedUrl, { allowedProtocols: ['ws:', 'wss:'], requirePort: true })) {
+          pixelogyUrl = storedUrl;
+        }
+      } catch {
+        secret = secret ?? qSecret;
+      }
+    }
+    if (!secret || new TextEncoder().encode(secret).byteLength < MIN_OSI_HMAC_SECRET_BYTES) {
+      return null;
+    }
+    const ctrl = new PixelogyBackGatingController({
+      hmacSecret: secret,
+      pixelogyWsUrl: pixelogyUrl,
+    });
+    osiControllerRef.current = ctrl;
+    return ctrl;
+  };
   const nudgeSession = useRef<{ gateId: string; at: number } | null>(null);
   const [tool, setTool] = useState<Drawing>('select');
   const [proposal, setProposal] = useState<Proposal>(),
@@ -475,6 +514,29 @@ export function useWorkspace() {
   useEffect(() => {
     if (result.error) notify(result.error, 'error');
   }, [result.error]);
+  useEffect(() => {
+    if (popout || !sample.pixelogySource || !ev) return;
+    if (!gate && gateId !== 'root') return;
+    const ctrl = resolveOsiLiveController();
+    if (!ctrl) return;
+    const dragging = isGateDragging();
+    const gateCount = ev.counts.get(gateId || 'root') ?? 0;
+    const emitKey = `${sample.pixelogySource.imageSha256}|${gateId}|${gateCount}|${dragging ? 'd' : 'c'}|${JSON.stringify(gate ?? null)}|${JSON.stringify(gates.map((g) => [g.id, g.parentId, g.name]))}`;
+    if (emitKey === lastBackGateKeyRef.current) return;
+    lastBackGateKeyRef.current = emitKey;
+    void ctrl
+      .emitGateSelection({
+        sample,
+        gates,
+        gateId,
+        evaluation: ev,
+        rootMask: root,
+        interactionState: dragging ? 'dragging' : 'committed',
+      })
+      .catch(() => {
+        /* Pixelogy listener may not be running locally; keep FlowCyto gating responsive. */
+      });
+  }, [sample, gates, gate, gateId, ev, root]);
   useEffect(() => onSyncConflict((message) => notify(message, 'warn')), []);
   useEffect(() => {
     if (!noticeState || noticeState.tone === 'error' || noticePaused) return undefined;
@@ -1086,6 +1148,39 @@ export function useWorkspace() {
   }, []);
 
   async function remote(type: string, p: Record<string, unknown>) {
+    if (type === 'osi-live-v2') {
+      const rawEnvelope = extractOsiLiveV2Envelope(p.envelope ?? p);
+      if (!rawEnvelope) {
+        throw Error('Invalid osi-live-v2 envelope received on bridge.');
+      }
+      const ctrl = resolveOsiLiveController();
+      if (!ctrl) {
+        throw Error('osi-live-v2 HMAC secret is not configured; refusing unauthenticated Pixelogy frame.');
+      }
+      const originUrl = typeof p.originUrl === 'string' ? p.originUrl : undefined;
+      const ingested = await ctrl.ingestPushCellsEnvelope(rawEnvelope, { originUrl });
+      if (!ingested.complete || !ingested.merged) {
+        notify(
+          `Pixelogy: received chunk ${ingested.receivedChunks}/${ingested.totalChunks} for ${ingested.envelope.payload.imageId}`,
+        );
+        return;
+      }
+      const { study: nextStudy, sampleIndex } = ingestPixelogyCellsIntoStudy(study, ingested.merged, {
+        pixelogyWsUrl: ctrl.targetUrl,
+      });
+      const applied = change(nextStudy, sampleIndex, false, {
+        markDirty: true,
+        mode: 'replace',
+      });
+      if (!applied) {
+        throw Error('Workspace changed while ingesting Pixelogy cells. Retry.');
+      }
+      setTab('canvas');
+      notify(
+        `Pixelogy: loaded ${ingested.merged.cellIds.length.toLocaleString()} cells from ${ingested.merged.imageId}`,
+      );
+      return;
+    }
     if (type === 'agent_presence') {
       const clientId = String(p.clientId ?? '').trim();
       const clientName = String(p.clientName ?? 'mcp-client').trim() || 'mcp-client';
@@ -1340,6 +1435,9 @@ export function useWorkspace() {
         if (typeof window !== 'undefined' && window.__TAURI__) {
           const st = await invoke<{ url?: string; token?: string }>('ws_bridge_status');
           const url = st?.url || base;
+          if (st?.token && !osiBridgeSecretRef.current) {
+            osiBridgeSecretRef.current = st.token;
+          }
           if (st?.token && /^[A-Za-z0-9_.-]+$/.test(st.token)) {
             // P1-FC2-4: Authenticate via WebSocket subprotocol in memory; never leak token into URL query params or localStorage
             return { url, protocols: ['flowcyto-v1', `flowcyto-token.${st.token}`] };
@@ -1361,10 +1459,18 @@ export function useWorkspace() {
           ws.onmessage = (e) => {
             try {
               const m = JSON.parse(e.data);
+              const osiEnvelope = extractOsiLiveV2Envelope(m);
               incoming = incoming
                 .then(async () => {
                   if (disposed) return;
-                  await handler.current(m.type, m.payload ?? m);
+                  if (osiEnvelope) {
+                    await handler.current('osi-live-v2', {
+                      envelope: osiEnvelope,
+                      originUrl: conn.url,
+                    });
+                  } else {
+                    await handler.current(m.type, m.payload ?? m);
+                  }
                   // Yield via timer (not rAF) so backgrounded/minimized Studio tabs never stall WS updates.
                   await new Promise<void>((resolve) => setTimeout(resolve, 0));
                 })

@@ -17,6 +17,286 @@ import {
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+export const OSI_LIVE_V2_PROTOCOL = 'osi-live-v2' as const;
+export const OSI_HANDOFF_V2_PROTOCOL = 'osi-handoff-v2' as const;
+export const SIGCURVE_HANDOFF_V1_PROTOCOL = 'sigcurve-handoff-v1' as const;
+
+export const OSI_LIVE_V2_APPS = [
+  'pixelogy',
+  'flowcyto',
+  'pstash',
+  'figsmith',
+  'sigcurve',
+  'openscienceinfra-ios',
+] as const;
+
+export type OsiLiveAppId = (typeof OSI_LIVE_V2_APPS)[number];
+
+const OSI_LIVE_V2_APP_SET: ReadonlySet<string> = new Set<string>(OSI_LIVE_V2_APPS);
+
+export const OSI_LIVE_V2_PORTS: Readonly<Record<OsiLiveAppId, number>> = {
+  flowcyto: 47831,
+  sigcurve: 47841,
+  pixelogy: 47851,
+  pstash: 47861,
+  figsmith: 47871,
+  'openscienceinfra-ios': 47881,
+};
+
+const OSI_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const OSI_NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const OSI_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const OSI_MIN_SECRET_BYTES = 16;
+const OSI_DEFAULT_MAX_AGE_MS = 5 * 60 * 1000;
+const OSI_DEFAULT_MAX_FUTURE_SKEW_MS = 30 * 1000;
+const OSI_DEFAULT_REPLAY_CACHE_MAX = 10_000;
+const STRICT_LOOPBACK_RAW_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])$/i;
+
+export interface OsiLiveV2EnvelopeLike {
+  protocol: typeof OSI_LIVE_V2_PROTOCOL;
+  envelopeId: string;
+  sourceApp: OsiLiveAppId;
+  targetApp: OsiLiveAppId;
+  messageType: string;
+  sentAtIso: string;
+  nonce: string;
+  seq?: number;
+  payload: { kind: string };
+  hmacAlg: 'HMAC-SHA256';
+  hmacSha256: string;
+}
+
+export function isLoopbackOsiUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(rawUrl)) return false;
+  const schemeMatch = rawUrl.match(/^(ws:|wss:|http:|https:)\/\//i);
+  if (!schemeMatch) return false;
+  const afterScheme = rawUrl.slice(schemeMatch[0].length);
+  const authority = afterScheme.split(/[/?#]/)[0] ?? '';
+  if (!authority || authority.includes('@') || authority.includes('\\')) return false;
+
+  let rawHost = authority;
+  let rawPort: string | null = null;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) return false;
+    rawHost = authority.slice(0, close + 1);
+    const rest = authority.slice(close + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return false;
+      rawPort = rest.slice(1);
+    }
+  } else {
+    const colon = authority.indexOf(':');
+    if (colon >= 0) {
+      if (authority.indexOf(':', colon + 1) >= 0) return false;
+      rawHost = authority.slice(0, colon);
+      rawPort = authority.slice(colon + 1);
+    }
+  }
+
+  if (!STRICT_LOOPBACK_RAW_HOST_RE.test(rawHost)) return false;
+  if (rawPort !== null) {
+    if (!/^\d{1,5}$/.test(rawPort)) return false;
+    const portNum = Number(rawPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function canonicalJsonRfc8785(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('RFC 8785 canonical JSON forbids non-finite numbers');
+    }
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => {
+      if (item === undefined) throw new Error('RFC 8785 canonical JSON forbids undefined array elements');
+      return canonicalJsonRfc8785(item);
+    }).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const key of keys) {
+      const v = obj[key];
+      if (v === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${canonicalJsonRfc8785(v)}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  throw new Error(`Unsupported canonical JSON value type "${typeof value}"`);
+}
+
+export interface VerifyOsiLiveV2FrameResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  envelope?: OsiLiveV2EnvelopeLike;
+}
+
+export function verifyOsiLiveV2Frame(
+  raw: unknown,
+  options?: {
+    secret?: string;
+    replayCache?: Map<string, number>;
+    nowMs?: number;
+    maxAgeMs?: number;
+    maxFutureSkewMs?: number;
+    maxReplayEntries?: number;
+  },
+): VerifyOsiLiveV2FrameResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'osi-live-v2 frame must be a JSON object' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.protocol !== OSI_LIVE_V2_PROTOCOL) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 protocol field' };
+  }
+  if (typeof obj.envelopeId !== 'string' || obj.envelopeId.length === 0 || obj.envelopeId.length > 128) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 envelopeId' };
+  }
+  if (typeof obj.sourceApp !== 'string' || !OSI_LIVE_V2_APP_SET.has(obj.sourceApp)) {
+    return { ok: false, code: 'OSI_APP_MISMATCH', error: `Disallowed sourceApp "${String(obj.sourceApp)}"` };
+  }
+  if (typeof obj.targetApp !== 'string' || !OSI_LIVE_V2_APP_SET.has(obj.targetApp)) {
+    return { ok: false, code: 'OSI_APP_MISMATCH', error: `Disallowed targetApp "${String(obj.targetApp)}"` };
+  }
+  if (obj.sourceApp === obj.targetApp) {
+    return { ok: false, code: 'OSI_APP_MISMATCH', error: 'sourceApp and targetApp must differ' };
+  }
+  if (typeof obj.messageType !== 'string' || obj.messageType.length === 0) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Missing osi-live-v2 messageType' };
+  }
+  if (typeof obj.sentAtIso !== 'string' || !OSI_ISO_DATETIME_RE.test(obj.sentAtIso)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 sentAtIso' };
+  }
+  if (typeof obj.nonce !== 'string' || !OSI_NONCE_RE.test(obj.nonce)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 nonce' };
+  }
+  if (obj.seq !== undefined && (typeof obj.seq !== 'number' || !Number.isInteger(obj.seq) || obj.seq < 0)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 seq' };
+  }
+  if (obj.hmacAlg !== 'HMAC-SHA256') {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Unsupported osi-live-v2 hmacAlg' };
+  }
+  if (typeof obj.hmacSha256 !== 'string' || !OSI_SHA256_HEX_RE.test(obj.hmacSha256)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Invalid osi-live-v2 hmacSha256' };
+  }
+  if (!obj.payload || typeof obj.payload !== 'object' || Array.isArray(obj.payload)) {
+    return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Missing osi-live-v2 payload object' };
+  }
+  const payload = obj.payload as Record<string, unknown>;
+  if (typeof payload.kind !== 'string' || payload.kind !== obj.messageType) {
+    return {
+      ok: false,
+      code: 'OSI_INVALID_ENVELOPE',
+      error: `messageType "${obj.messageType}" does not match payload.kind "${String(payload.kind)}"`,
+    };
+  }
+
+  const envelope: OsiLiveV2EnvelopeLike = {
+    protocol: OSI_LIVE_V2_PROTOCOL,
+    envelopeId: obj.envelopeId,
+    sourceApp: obj.sourceApp as OsiLiveAppId,
+    targetApp: obj.targetApp as OsiLiveAppId,
+    messageType: obj.messageType,
+    sentAtIso: obj.sentAtIso,
+    nonce: obj.nonce,
+    ...(obj.seq !== undefined ? { seq: obj.seq as number } : {}),
+    payload: payload as { kind: string; [key: string]: unknown },
+    hmacAlg: 'HMAC-SHA256',
+    hmacSha256: obj.hmacSha256,
+  };
+
+  if (options?.secret !== undefined) {
+    const secretBuf = Buffer.from(options.secret, 'utf8');
+    if (secretBuf.length < OSI_MIN_SECRET_BYTES) {
+      return { ok: false, code: 'OSI_WEAK_SECRET', error: 'OSI HMAC secret must be >= 16 bytes' };
+    }
+    const nowMs = options.nowMs ?? Date.now();
+    const maxAgeMs = options.maxAgeMs ?? OSI_DEFAULT_MAX_AGE_MS;
+    const maxFutureSkewMs = options.maxFutureSkewMs ?? OSI_DEFAULT_MAX_FUTURE_SKEW_MS;
+    const sentAtMs = Date.parse(envelope.sentAtIso);
+    if (!Number.isFinite(sentAtMs)) {
+      return { ok: false, code: 'OSI_INVALID_ENVELOPE', error: 'Unparseable sentAtIso timestamp' };
+    }
+    if (nowMs - sentAtMs > maxAgeMs) {
+      return { ok: false, code: 'OSI_EXPIRED_ENVELOPE', error: 'osi-live-v2 envelope expired' };
+    }
+    if (sentAtMs - nowMs > maxFutureSkewMs) {
+      return { ok: false, code: 'OSI_FUTURE_TIMESTAMP', error: 'osi-live-v2 timestamp is too far in the future' };
+    }
+
+    const unsigned = {
+      protocol: envelope.protocol,
+      envelopeId: envelope.envelopeId,
+      sourceApp: envelope.sourceApp,
+      targetApp: envelope.targetApp,
+      messageType: envelope.messageType,
+      sentAtIso: envelope.sentAtIso,
+      nonce: envelope.nonce,
+      ...(envelope.seq !== undefined ? { seq: envelope.seq } : {}),
+      payload: envelope.payload,
+    };
+    let canonical: string;
+    try {
+      canonical = canonicalJsonRfc8785(unsigned);
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'OSI_INVALID_ENVELOPE',
+        error: err instanceof Error ? err.message : 'Canonical JSON serialization failed',
+      };
+    }
+
+    const expectedMac = crypto
+      .createHmac('sha256', secretBuf)
+      .update(`${OSI_LIVE_V2_PROTOCOL}\n${canonical}`, 'utf8')
+      .digest();
+    const providedMac = Buffer.from(envelope.hmacSha256, 'hex');
+    if (expectedMac.length !== providedMac.length || !crypto.timingSafeEqual(expectedMac, providedMac)) {
+      return { ok: false, code: 'OSI_INVALID_SIGNATURE', error: 'osi-live-v2 HMAC-SHA256 verification failed' };
+    }
+
+    if (options.replayCache) {
+      const cache = options.replayCache;
+      for (const [k, exp] of cache.entries()) {
+        if (exp <= nowMs) cache.delete(k);
+      }
+      const key = `${envelope.sourceApp}:${envelope.nonce}`;
+      const existing = cache.get(key);
+      if (existing !== undefined && existing > nowMs) {
+        return { ok: false, code: 'OSI_REPLAY_DETECTED', error: 'Replayed osi-live-v2 nonce rejected' };
+      }
+      const maxEntries = options.maxReplayEntries ?? OSI_DEFAULT_REPLAY_CACHE_MAX;
+      while (cache.size >= maxEntries) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      cache.set(key, nowMs + maxAgeMs);
+    }
+  }
+
+  return { ok: true, envelope };
+}
+
 export type WsBridgeEventType =
   | 'workspace:update'
   | 'gate:propose'
@@ -25,6 +305,9 @@ export type WsBridgeEventType =
   | 'sample:load'
   | 'agent_activity'
   | 'agent_presence'
+  | 'osi-live-v2'
+  | 'osi-handoff-v2'
+  | 'sigcurve-handoff-v1'
   | 'ping'
   | 'ack'
   | 'error';
@@ -186,6 +469,33 @@ export function resolveWsBridgeEndpoint(
   return { host, port, url: `ws://${formatHostForAuthority(host)}:${port}` };
 }
 
+/**
+ * Push a signed `osi-live-v2` envelope to a target OSI peer's strict loopback bridge
+ * (e.g. Pixelogy on `127.0.0.1:47851`, FlowCyto on `127.0.0.1:47831`).
+ */
+export async function pushOsiLiveV2Envelope(
+  envelope: OsiLiveV2EnvelopeLike,
+  options: {
+    host?: string;
+    port?: number;
+    wsUrl?: string;
+    token?: string;
+    timeoutMs?: number;
+  } = {},
+): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
+  const defaultPort = OSI_LIVE_V2_PORTS[envelope.targetApp] ?? OSI_LIVE_V2_PORTS.pixelogy;
+  if (options.wsUrl !== undefined && !isLoopbackOsiUrl(options.wsUrl)) {
+    throw new SecurityError(`Refusing non-loopback osi-live-v2 URL: "${options.wsUrl}"`, 403);
+  }
+  return pushWsBridgeEvent(envelope, {
+    host: options.host ?? '127.0.0.1',
+    port: options.wsUrl ? options.port : (options.port ?? defaultPort),
+    wsUrl: options.wsUrl,
+    token: options.token,
+    timeoutMs: options.timeoutMs,
+  });
+}
+
 export interface CanvasWsBridgeOptions {
   port?: number;
   host?: string;
@@ -194,6 +504,12 @@ export interface CanvasWsBridgeOptions {
   token?: string;
   /** Optional path where the launch token is written with mode 0600. */
   tokenFile?: string;
+  /** Optional HMAC-SHA256 shared secret for verifying `osi-live-v2` frames before forwarding. */
+  osiLiveV2Secret?: string;
+  /** Optional maximum envelope age in ms for `osi-live-v2` frames (default 5 minutes). */
+  osiLiveV2MaxAgeMs?: number;
+  /** Optional maximum future clock skew in ms for `osi-live-v2` frames (default 30 seconds). */
+  osiLiveV2MaxFutureSkewMs?: number;
   maxPayloadBytes?: number;
   maxClients?: number;
   onMessage?: (msg: WsBridgeMessage) => void;
@@ -281,6 +597,10 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
   private readonly requestedPort: number;
   private readonly authToken: string;
   private readonly tokenFile?: string;
+  private readonly osiLiveV2Secret?: string;
+  private readonly osiLiveV2MaxAgeMs: number;
+  private readonly osiLiveV2MaxFutureSkewMs: number;
+  private readonly osiReplayCache = new Map<string, number>();
   private readonly maxPayloadBytes: number;
   private readonly maxClients: number;
   private readonly onMessage?: (msg: WsBridgeMessage) => void;
@@ -298,10 +618,22 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     if (options.token !== undefined && options.token.trim().length === 0) {
       throw new SecurityError('WS bridge token must not be empty', 400);
     }
+    if (
+      options.osiLiveV2Secret !== undefined &&
+      Buffer.byteLength(options.osiLiveV2Secret, 'utf8') < OSI_MIN_SECRET_BYTES
+    ) {
+      throw new SecurityError(
+        `osi-live-v2 HMAC secret must be at least ${OSI_MIN_SECRET_BYTES} bytes`,
+        400,
+      );
+    }
     this.host = endpoint.host;
     this.requestedPort = options.port !== undefined ? options.port : endpoint.port;
     this.authToken = options.token ?? generateLaunchToken();
     this.tokenFile = options.tokenFile;
+    this.osiLiveV2Secret = options.osiLiveV2Secret;
+    this.osiLiveV2MaxAgeMs = options.osiLiveV2MaxAgeMs ?? OSI_DEFAULT_MAX_AGE_MS;
+    this.osiLiveV2MaxFutureSkewMs = options.osiLiveV2MaxFutureSkewMs ?? OSI_DEFAULT_MAX_FUTURE_SKEW_MS;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 1_048_576; // 1 MiB
     this.maxClients = options.maxClients ?? 16;
     this.onMessage = options.onMessage;
@@ -727,14 +1059,30 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
     }
   }
 
-  private handleTextMessage(sender: WsClient, text: string): void {
-    let msg: WsBridgeMessage;
-    try {
-      const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
-        throw new Error('Missing message type');
+  private broadcastRawText(rawText: string, excludeClientId?: string): number {
+    const frame = encodeServerFrame(0x1, Buffer.from(rawText, 'utf8'));
+    let count = 0;
+    for (const c of [...this.clients]) {
+      if (excludeClientId && c.id === excludeClientId) continue;
+      if (c.closed || c.socket.destroyed) continue;
+      if (c.socket.writableLength > MAX_WRITE_BUFFER_BYTES) {
+        this.closeClient(c, 1008, 'Write buffer limit exceeded');
+        continue;
       }
-      msg = parsed as WsBridgeMessage;
+      c.socket.write(frame);
+      count++;
+    }
+    return count;
+  }
+
+  private handleTextMessage(sender: WsClient, text: string): void {
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(text);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('Expected JSON object');
+      }
+      parsed = raw as Record<string, unknown>;
     } catch {
       this.sendToClient(sender, {
         type: 'error',
@@ -742,6 +1090,90 @@ export class CanvasWsBridge implements WsBridgeBroadcaster {
       });
       return;
     }
+
+    // 1. Live bidirectional `osi-live-v2` envelopes (bare or wrapped in { type: 'osi-live-v2', payload })
+    const isBareOsiLiveV2 = parsed.protocol === OSI_LIVE_V2_PROTOCOL;
+    const isWrappedOsiLiveV2 = parsed.type === OSI_LIVE_V2_PROTOCOL;
+    if (isBareOsiLiveV2 || isWrappedOsiLiveV2) {
+      const candidate = isBareOsiLiveV2 ? parsed : parsed.payload;
+      const verified = verifyOsiLiveV2Frame(candidate, {
+        secret: this.osiLiveV2Secret,
+        replayCache: this.osiLiveV2Secret ? this.osiReplayCache : undefined,
+        maxAgeMs: this.osiLiveV2MaxAgeMs,
+        maxFutureSkewMs: this.osiLiveV2MaxFutureSkewMs,
+      });
+      if (!verified.ok || !verified.envelope) {
+        this.sendToClient(sender, {
+          type: 'error',
+          status: 'error',
+          payload: {
+            code: verified.code ?? 'OSI_INVALID_ENVELOPE',
+            message: verified.error ?? 'Rejected invalid osi-live-v2 envelope',
+          },
+        });
+        return;
+      }
+
+      // Forward verbatim so downstream receivers verify the exact original signed envelope bytes.
+      const notified = this.broadcastRawText(text, sender.id);
+      this.onMessage?.({
+        type: OSI_LIVE_V2_PROTOCOL,
+        id: verified.envelope.envelopeId,
+        timestamp: verified.envelope.sentAtIso,
+        payload: verified.envelope,
+      });
+      this.sendToClient(sender, {
+        type: 'ack',
+        event: OSI_LIVE_V2_PROTOCOL,
+        status: 'ok',
+        id: verified.envelope.envelopeId,
+        timestamp: new Date().toISOString(),
+        payload: {
+          accepted: true,
+          clientsNotified: notified,
+          protocol: OSI_LIVE_V2_PROTOCOL,
+          messageType: verified.envelope.messageType,
+        },
+      });
+      return;
+    }
+
+    // 2. Backwards-compatible `osi-handoff-v2` and `sigcurve-handoff-v1` bare protocol envelopes
+    if (
+      parsed.type === undefined &&
+      (parsed.protocol === OSI_HANDOFF_V2_PROTOCOL || parsed.protocol === SIGCURVE_HANDOFF_V1_PROTOCOL)
+    ) {
+      const protocolName = parsed.protocol as 'osi-handoff-v2' | 'sigcurve-handoff-v1';
+      const handoffId =
+        typeof parsed.handoffId === 'string' && parsed.handoffId.length > 0
+          ? parsed.handoffId
+          : crypto.randomUUID();
+      const notified = this.broadcastRawText(text, sender.id);
+      this.onMessage?.({
+        type: protocolName,
+        id: handoffId,
+        timestamp: typeof parsed.sentAt === 'string' ? parsed.sentAt : new Date().toISOString(),
+        payload: parsed,
+      });
+      this.sendToClient(sender, {
+        type: 'ack',
+        event: protocolName,
+        status: 'ok',
+        id: handoffId,
+        timestamp: new Date().toISOString(),
+        payload: { accepted: true, clientsNotified: notified, protocol: protocolName },
+      });
+      return;
+    }
+
+    if (typeof parsed.type !== 'string' || parsed.type.trim().length === 0) {
+      this.sendToClient(sender, {
+        type: 'error',
+        payload: { message: 'Invalid JSON bridge message' },
+      });
+      return;
+    }
+    const msg = parsed as unknown as WsBridgeMessage;
 
     if (msg.type === 'ping') {
       this.sendToClient(sender, {
@@ -1076,11 +1508,11 @@ function discoverLocalWsToken(options: {
 }
 
 /**
- * Lightweight pure-Node RFC 6455 client helper to push a single event to `ws://127.0.0.1:47831`
- * and wait for the server's `ack` frame (used by CLI `--sync` and external MCP clients).
+ * Lightweight pure-Node RFC 6455 client helper to push a single event (or raw `osi-live-v2`
+ * signed envelope) to a strict loopback WS bridge (`127.0.0.1:47831` / `:47851`) and wait for `ack`.
  */
 export async function pushWsBridgeEvent(
-  event: WsBridgeMessage,
+  event: WsBridgeMessage | OsiLiveV2EnvelopeLike,
   options: {
     host?: string;
     port?: number;
@@ -1092,6 +1524,9 @@ export async function pushWsBridgeEvent(
     timeoutMs?: number;
   } = {},
 ): Promise<{ ok: boolean; statusCode?: number; ack?: WsBridgeMessage; error?: string }> {
+  if (options.wsUrl !== undefined && !isLoopbackOsiUrl(options.wsUrl)) {
+    throw new SecurityError(`Refusing non-loopback WS bridge URL: "${options.wsUrl}"`, 403);
+  }
   const endpoint = resolveWsBridgeEndpoint({
     host: options.host,
     port: options.port,
@@ -1185,6 +1620,16 @@ export async function pushWsBridgeEvent(
         }
         if (parsedMsg && parsedMsg.type === 'ack') {
           done({ ok: true, statusCode: 101, ack: parsedMsg });
+          return true;
+        }
+        if (parsedMsg && parsedMsg.type === 'error') {
+          const errPayload = parsedMsg.payload as { message?: string } | undefined;
+          done({
+            ok: false,
+            statusCode: 400,
+            ack: parsedMsg,
+            error: errPayload?.message ?? 'WebSocket bridge rejected frame',
+          });
           return true;
         }
         return false;

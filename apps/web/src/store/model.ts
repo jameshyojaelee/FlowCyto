@@ -36,6 +36,24 @@ export type SampleCytoNormRef = {
   modelId: string;
   batchId: string;
 };
+export interface PixelogySourceMeta {
+  studyId: string;
+  imageId: string;
+  imageSha256: string;
+  pixelSizeUm: number;
+  imageWidthPx: number;
+  imageHeightPx: number;
+  channelNames: string[];
+  featureNames: string[];
+  /** Dense mapping from FlowCyto event index `i` to Pixelogy `cellId`. */
+  cellIds: Uint32Array;
+  /** Flattened pixel centroids `[x0, y0, x1, y1, ...]` aligned with `cellIds`. */
+  centroidsPx: Float32Array;
+  /** Optional cell area in pixels aligned with `cellIds`. */
+  areasPx?: Float32Array;
+  /** Strict loopback WebSocket URL for Pixelogy back-gating (`ws://127.0.0.1:47851`). */
+  pixelogyWsUrl: string;
+}
 export type Sample = {
   raw: Data;
   data: Data;
@@ -53,6 +71,7 @@ export type Sample = {
   compensationId?: string;
   unmixingId?: string;
   transforms?: Record<string, TransformSpec>;
+  pixelogySource?: PixelogySourceMeta;
 };
 export type Study = {
   fixture: Fixture | 'local';
