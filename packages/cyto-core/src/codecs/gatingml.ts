@@ -91,7 +91,7 @@ export interface GatingMlDocument {
   droppedGateIds?: string[];
 }
 
-const COMP_PREFIX_RE = /^(?:FJComp-|Comp-|Comp_|Unmixed-)/i;
+const COMP_PREFIX_RE = /^(?:FJComp[-_]|Comp[-_]|Unmixed[-_])/i;
 
 function normalizeParentId(parentId: string | null | undefined): string | null {
   if (!parentId || parentId === 'root') return null;
@@ -905,6 +905,12 @@ export interface SerializeGateOptions {
   quadIdMap?: Map<string, { qgId: string; dxId: string; dyId: string }>;
   /** Optional map of raw spectrumMatrix ID -> sanitized unique NCName ID */
   matrixIdMap?: Map<string, string>;
+  /** Optional FlowJo v10 compensation prefix (e.g. "Comp-") emitted on compensated dimensions in `mode === 'wsp'` */
+  wspCompPrefix?: string;
+  /** Optional set of stripped channel names belonging to the sample's spillover matrix in `mode === 'wsp'` */
+  wspCompChannels?: ReadonlySet<string>;
+  /** Optional emitted spilloverMatrix ID (e.g. "comp_1") for `mode === 'wsp'` */
+  wspCompMatrixId?: string;
 }
 
 function inverseFinite(val: number, spec: TransformSpec): number {
@@ -1196,6 +1202,9 @@ function convertGateForExport(
       vertices,
       color: gate.color,
       coordinateSpace: 'raw',
+      ...(gate.compensationRef ? { compensationRef: gate.compensationRef } : {}),
+      ...(gate.xCompensationRef ? { xCompensationRef: gate.xCompensationRef } : {}),
+      ...(gate.yCompensationRef ? { yCompensationRef: gate.yCompensationRef } : {}),
       metadata: gate.metadata,
     };
     return { gate: polyGate, isRaw: true };
@@ -1231,7 +1240,10 @@ export function serializeGatingMlGate(
   const resolveCompRef = (dimCompRef?: string): string | undefined => {
     const raw = dimCompRef ?? outGate.compensationRef;
     if (!raw || raw === 'uncompensated' || raw === 'FCS') return raw;
-    return options.matrixIdMap?.get(raw) ?? raw;
+    if (raw.trim().toLowerCase() === 'uncompensated') return 'uncompensated';
+    if (options.matrixIdMap?.has(raw)) return options.matrixIdMap.get(raw)!;
+    if (isWsp && options.wspCompMatrixId) return options.wspCompMatrixId;
+    return raw;
   };
   const compAttrFor = (dimCompRef?: string): string => {
     const resolved = resolveCompRef(dimCompRef);
@@ -1241,6 +1253,28 @@ export function serializeGatingMlGate(
         : '';
     }
     return ` gating:compensation-ref="${escapeXml(resolved ?? 'uncompensated')}"`;
+  };
+  const wspCompPrefix = isWsp ? options.wspCompPrefix : undefined;
+  const wspCompChannels =
+    wspCompPrefix && options.wspCompChannels && options.wspCompChannels.size > 0
+      ? options.wspCompChannels
+      : undefined;
+  const wspCompChannelsLower = wspCompChannels
+    ? new Set(Array.from(wspCompChannels, (ch) => ch.toLowerCase()))
+    : undefined;
+  const stripWspCompPrefix = (ch: string): string => {
+    const trimmed = ch.trim();
+    if (wspCompPrefix && trimmed.startsWith(wspCompPrefix)) {
+      return trimmed.slice(wspCompPrefix.length);
+    }
+    return trimmed.replace(COMP_PREFIX_RE, '');
+  };
+  const isWspCompChannel = (stripped: string): boolean => {
+    if (!wspCompChannels) return false;
+    return (
+      wspCompChannels.has(stripped) ||
+      Boolean(wspCompChannelsLower?.has(stripped.toLowerCase()))
+    );
   };
   const dimInnerXml = (channel: string, dimCompRef?: string): string => {
     const resolvedComp = resolveCompRef(dimCompRef);
@@ -1252,7 +1286,16 @@ export function serializeGatingMlGate(
       }
     }
     let outName = channel;
-    if (resolvedComp && options.spectrumDetToFluor?.has(resolvedComp)) {
+    if (isWsp && wspCompPrefix && wspCompChannels) {
+      const stripped = stripWspCompPrefix(channel);
+      if (resolvedComp === 'uncompensated') {
+        // Explicitly uncompensated: emit bare channel name (never prepend Comp-; strip accidental Comp- if present)
+        outName = stripped;
+      } else if (isWspCompChannel(stripped)) {
+        // Default (undefined) or explicit matrix compensationRef on a spillover channel -> emit Comp-<channel>
+        outName = `${wspCompPrefix}${stripped}`;
+      }
+    } else if (resolvedComp && options.spectrumDetToFluor?.has(resolvedComp)) {
       const mapped = options.spectrumDetToFluor.get(resolvedComp)!.get(channel);
       if (mapped) outName = mapped;
     }

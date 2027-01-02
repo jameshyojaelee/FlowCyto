@@ -1529,7 +1529,11 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
           };
         case 'r-script':
           return { format: 'r-script', content: exportRFlowCoreScript(exportDs) };
-        case 'wsp':
+        case 'wsp': {
+          const activeComp = ctx.workspace.compensationMatrices.at(-1);
+          const wspSpillover = activeComp
+            ? { channels: activeComp.channels, matrix: activeComp.spillover, sourceKeyword: 'computed' as const }
+            : ds.spillover;
           return {
             format: 'wsp',
             content: writeWsp({
@@ -1537,12 +1541,13 @@ export const CYTO_TOOLS: Record<CytoToolName, CytoToolDefinition<any, any>> = {
                 {
                   name: ds.sampleName,
                   gates: ctx.workspace.gates,
-                  spillover: ds.spillover,
+                  spillover: wspSpillover,
                   transforms: ctx.workspace.transforms,
                 },
               ],
             }),
           };
+        }
         case 'gatingml':
           return {
             format: 'gatingml',

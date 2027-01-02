@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseFcs } from '@flowcyto/cyto-core';
+import {
+  buildCompensationMatrix,
+  createEmptyWorkspace,
+  parseFcs,
+  serializeWorkspaceJson,
+  writeFcs,
+  type FcsDataset,
+  type GateNode,
+  type SpilloverMatrixData,
+} from '@flowcyto/cyto-core';
 import {
   generateCellCycleAndProliferationFixture,
   generateMultiplexBeadFixture,
@@ -737,5 +746,184 @@ describe('@flowcyto/cli E2E', () => {
     const cliHandoffRawJson = JSON.parse(cliHandoffRaw.stdout);
     expect(cliHandoffRawJson.table.compensationQc.applied).toBe(false);
     expect(cliHandoffRawJson.table.compensationQc.conditionNumber).toBeNull();
+  });
+
+  it('preserves exact compensated gate counts across convert --to wsp -> migrate -> verify on native gates without compensationRef', () => {
+    const tmp = makeTmp('flowcyto-cli-wsp-comp-rt-');
+    const nPerPop = 1200;
+    const n = nPerPop * 2;
+    const spillover: SpilloverMatrixData = {
+      channels: ['FITC-A', 'PE-A', 'APC-A'],
+      matrix: [
+        [1, 0.5, 0],
+        [0, 1, 0.4],
+        [0, 0, 1],
+      ],
+      sourceKeyword: '$SPILLOVER',
+    };
+
+    const fsc = new Float32Array(n);
+    const ssc = new Float32Array(n);
+    const fitc = new Float32Array(n);
+    const pe = new Float32Array(n);
+    const apc = new Float32Array(n);
+    const jitter = (idx: number, salt: number): number => {
+      const x = Math.sin((idx + 1) * 12.9898 + salt * 78.233) * 43758.5453;
+      return (x - Math.floor(x)) * 2 - 1;
+    };
+
+    for (let i = 0; i < nPerPop; i++) {
+      const fComp = 40_000 + 2_000 * jitter(i, 1);
+      const pComp = 2_000 + 200 * jitter(i, 2);
+      const aComp = 15_000 + 1_000 * jitter(i, 3);
+      fsc[i] = 120_000 + 5_000 * jitter(i, 4);
+      ssc[i] = 60_000 + 3_000 * jitter(i, 5);
+      fitc[i] = fComp;
+      pe[i] = 0.5 * fComp + pComp;
+      apc[i] = 0.4 * pComp + aComp;
+    }
+    for (let i = nPerPop; i < n; i++) {
+      const fComp = 1_000 + 100 * jitter(i, 6);
+      const pComp = 50_000 + 2_000 * jitter(i, 7);
+      const aComp = 500 + 100 * jitter(i, 8);
+      fsc[i] = 130_000 + 5_000 * jitter(i, 9);
+      ssc[i] = 70_000 + 3_000 * jitter(i, 10);
+      fitc[i] = fComp;
+      pe[i] = 0.5 * fComp + pComp;
+      apc[i] = 0.4 * pComp + aComp;
+    }
+
+    const rawDs: FcsDataset = {
+      version: 'FCS3.1',
+      sampleName: 'CompRoundtrip.fcs',
+      modality: 'conventional',
+      eventCount: n,
+      byteOrder: 'LE',
+      dataType: 'F',
+      delimiter: '/',
+      channels: [
+        { index: 1, name: 'FSC-A', stain: '', label: 'FSC-A', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: true },
+        { index: 2, name: 'SSC-A', stain: '', label: 'SSC-A', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: true },
+        { index: 3, name: 'FITC-A', stain: 'CD3', label: 'CD3 (FITC-A)', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: false },
+        { index: 4, name: 'PE-A', stain: 'CD4', label: 'CD4 (PE-A)', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: false },
+        { index: 5, name: 'APC-A', stain: 'CD45', label: 'CD45 (APC-A)', range: 262144, bits: 32, amplification: [0, 0], gain: 1, isScatterOrTime: false },
+      ],
+      columns: [fsc, ssc, fitc, pe, apc],
+      keywords: { $FIL: 'CompRoundtrip.fcs', $TOT: String(n) },
+      spillover,
+    };
+
+    const fcsPath = path.join(tmp, 'CompRoundtrip.fcs');
+    fs.writeFileSync(fcsPath, writeFcs(rawDs, { version: 'FCS3.1' }));
+
+    const origWs = createEmptyWorkspace('Comp WSP Roundtrip');
+    const gates: GateNode[] = [
+      {
+        id: 'g_cells',
+        name: 'Cells',
+        parentId: null,
+        type: 'polygon',
+        xChannel: 'FSC-A',
+        yChannel: 'SSC-A',
+        vertices: [
+          [80_000, 30_000],
+          [170_000, 30_000],
+          [170_000, 100_000],
+          [80_000, 100_000],
+        ],
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'g_cd4',
+        name: 'CD4+',
+        parentId: 'g_cells',
+        type: 'rectangle',
+        xChannel: 'FITC-A',
+        yChannel: 'PE-A',
+        xMin: 25_000,
+        xMax: 55_000,
+        yMin: 0,
+        yMax: 5_000,
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'g_apc_q1',
+        name: 'APC+ PE- Q1',
+        parentId: 'g_cells',
+        type: 'quadrant',
+        xChannel: 'PE-A',
+        yChannel: 'APC-A',
+        cx: 10_000,
+        cy: 10_000,
+        region: 'Q1',
+        coordinateSpace: 'raw',
+      },
+      {
+        id: 'g_raw_pe',
+        name: 'Uncomp PE',
+        parentId: 'g_cells',
+        type: 'range',
+        xChannel: 'PE-A',
+        min: 18_000,
+        max: 26_000,
+        compensationRef: 'uncompensated',
+        coordinateSpace: 'raw',
+      },
+    ];
+    origWs.gates = gates;
+    origWs.compensationMatrices = [
+      buildCompensationMatrix(spillover, 'comp_orig', 'Synthetic Comp Matrix'),
+    ];
+    origWs.transforms = {
+      'FSC-A': { type: 'linear', min: 0, max: 262144 },
+      'SSC-A': { type: 'linear', min: 0, max: 262144 },
+      'FITC-A': { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 },
+      'PE-A': { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 },
+      'APC-A': { type: 'logicle', T: 262144, W: 0.5, M: 4.5, A: 0 },
+    };
+
+    const origWsPath = path.join(tmp, 'orig.flowcyto.json');
+    fs.writeFileSync(origWsPath, serializeWorkspaceJson(origWs), 'utf8');
+
+    // 1. Baseline verify on original workspace
+    const origVerify = runFlowCyto(['verify', fcsPath, '--workspace', origWsPath, '--json']);
+    expect(origVerify.status).toBe(0);
+    const origVerifyJson = JSON.parse(origVerify.stdout);
+    expect(origVerifyJson.passed).toBe(true);
+    const origCounts = new Map<string, number>(
+      origVerifyJson.results[0].populations.map((p: { gateId: string; count: number }) => [p.gateId, p.count]),
+    );
+    expect(origCounts.get('g_cells')).toBe(2400);
+    expect(origCounts.get('g_cd4')).toBe(1200);
+    expect(origCounts.get('g_apc_q1')).toBe(1200);
+    expect(origCounts.get('g_raw_pe')).toBe(1200);
+
+    // 2. convert --to wsp
+    const wspPath = path.join(tmp, 'export.wsp');
+    const convRes = runFlowCyto(['convert', fcsPath, '--workspace', origWsPath, '--to', 'wsp', '--out', wspPath, '--json']);
+    expect(convRes.status).toBe(0);
+    const wspText = fs.readFileSync(wspPath, 'utf8');
+    expect(wspText).toContain('Comp-FITC-A');
+    expect(wspText).toContain('Comp-PE-A');
+    expect(wspText).toContain('Comp-APC-A');
+    expect(wspText).not.toContain('Comp-Comp-');
+
+    // 3. migrate .wsp -> .flowcyto.json
+    const migWsPath = path.join(tmp, 'migrated.flowcyto.json');
+    const migRes = runFlowCyto(['migrate', wspPath, '--out', migWsPath, '--json']);
+    expect(migRes.status).toBe(0);
+    expect(JSON.parse(migRes.stdout).importedGates).toBe(gates.length);
+
+    // 4. verify migrated workspace against original raw FCS
+    const migVerify = runFlowCyto(['verify', fcsPath, '--workspace', migWsPath, '--json']);
+    expect(migVerify.status).toBe(0);
+    const migVerifyJson = JSON.parse(migVerify.stdout);
+    expect(migVerifyJson.passed).toBe(true);
+    const migCounts = new Map<string, number>(
+      migVerifyJson.results[0].populations.map((p: { gateId: string; count: number }) => [p.gateId, p.count]),
+    );
+    for (const g of gates) {
+      expect(migCounts.get(g.id)).toBe(origCounts.get(g.id));
+    }
   });
 });

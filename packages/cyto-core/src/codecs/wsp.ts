@@ -87,38 +87,97 @@ ${rows.join('\n')}
 ${indent}</transforms:spilloverMatrix>`;
 }
 
+const WSP_COMP_PREFIX_RE = /^(?:FJComp[-_]|Comp[-_]|Unmixed[-_])/i;
+
+interface WspCompContext {
+  spilloverChannels: ReadonlySet<string>;
+  spilloverChannelsLower: ReadonlySet<string>;
+  compPrefix: string;
+  compMatrixId: string;
+}
+
+function buildWspCompContext(
+  sid: string,
+  spillover: SpilloverMatrixData | undefined,
+): WspCompContext | undefined {
+  if (!spillover || spillover.channels.length === 0) return undefined;
+  const compPrefix = 'Comp-';
+  const spilloverChannels = new Set<string>();
+  const spilloverChannelsLower = new Set<string>();
+  for (const rawCh of spillover.channels) {
+    const stripped = rawCh.trim().replace(WSP_COMP_PREFIX_RE, '');
+    if (!stripped) continue;
+    spilloverChannels.add(stripped);
+    spilloverChannelsLower.add(stripped.toLowerCase());
+  }
+  if (spilloverChannels.size === 0) return undefined;
+  return {
+    spilloverChannels,
+    spilloverChannelsLower,
+    compPrefix,
+    compMatrixId: `comp_${sid}`,
+  };
+}
+
+function serializeWspTransformItem(ch: string, spec: TransformSpec, indent: string): string {
+  const paramXml = `<data-type:parameter data-type:name="${escapeXml(ch)}"/>`;
+  switch (spec.type) {
+    case 'logicle': {
+      const widthBasis = logicleWToFlowJoWidth(spec.T, spec.W, spec.M);
+      return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${widthBasis}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
+    }
+    case 'hyperlog': {
+      return `${indent}  <transforms:hyperlog transforms:T="${spec.T}" transforms:W="${spec.W}" transforms:M="${spec.M}" transforms:A="${spec.A}">${paramXml}</transforms:hyperlog>`;
+    }
+    case 'arcsinh': {
+      const T = spec.max ?? 10000;
+      const M = fasinhCofactorToM(T, spec.cofactor);
+      const A = fasinhMinToA(spec.cofactor, spec.min);
+      return `${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${A}">${paramXml}</transforms:fasinh>`;
+    }
+    case 'linear':
+      return `${indent}  <transforms:linear transforms:minRange="${spec.min ?? 0}" transforms:maxRange="${spec.max ?? 262144}">${paramXml}</transforms:linear>`;
+    case 'log10': {
+      const minDec = spec.minDecade ?? 0;
+      const maxDec = spec.maxDecade ?? 5.5;
+      const offset = Math.pow(10, minDec);
+      return `${indent}  <transforms:log transforms:offset="${offset}" transforms:decades="${maxDec - minDec}">${paramXml}</transforms:log>`;
+    }
+  }
+}
+
 function serializeWspTransforms(
   transforms: Record<string, TransformSpec>,
   indent = '      ',
+  compContext?: WspCompContext,
 ): string {
   const entries = Object.entries(transforms);
   if (entries.length === 0) return '';
-  const items = entries.map(([ch, spec]) => {
-    const paramXml = `<data-type:parameter data-type:name="${escapeXml(ch)}"/>`;
-    switch (spec.type) {
-      case 'logicle': {
-        const widthBasis = logicleWToFlowJoWidth(spec.T, spec.W, spec.M);
-        return `${indent}  <transforms:biex transforms:length="256" transforms:maxRange="${spec.T}" transforms:neg="${spec.A}" transforms:width="${widthBasis}" transforms:pos="${spec.M}">${paramXml}</transforms:biex>`;
-      }
-      case 'hyperlog': {
-        return `${indent}  <transforms:hyperlog transforms:T="${spec.T}" transforms:W="${spec.W}" transforms:M="${spec.M}" transforms:A="${spec.A}">${paramXml}</transforms:hyperlog>`;
-      }
-      case 'arcsinh': {
-        const T = spec.max ?? 10000;
-        const M = fasinhCofactorToM(T, spec.cofactor);
-        const A = fasinhMinToA(spec.cofactor, spec.min);
-        return `${indent}  <transforms:fasinh transforms:T="${T}" transforms:M="${M}" transforms:A="${A}">${paramXml}</transforms:fasinh>`;
-      }
-      case 'linear':
-        return `${indent}  <transforms:linear transforms:minRange="${spec.min ?? 0}" transforms:maxRange="${spec.max ?? 262144}">${paramXml}</transforms:linear>`;
-      case 'log10': {
-        const minDec = spec.minDecade ?? 0;
-        const maxDec = spec.maxDecade ?? 5.5;
-        const offset = Math.pow(10, minDec);
-        return `${indent}  <transforms:log transforms:offset="${offset}" transforms:decades="${maxDec - minDec}">${paramXml}</transforms:log>`;
+  const items: string[] = [];
+  const emitted = new Set<string>();
+  const hasExplicitKey = (k: string): boolean => Object.prototype.hasOwnProperty.call(transforms, k);
+  for (const [ch, spec] of entries) {
+    if (!emitted.has(ch)) {
+      items.push(serializeWspTransformItem(ch, spec, indent));
+      emitted.add(ch);
+    }
+    if (compContext) {
+      const trimmed = ch.trim();
+      const alreadyPrefixed =
+        trimmed.startsWith(compContext.compPrefix) || WSP_COMP_PREFIX_RE.test(trimmed);
+      if (
+        !alreadyPrefixed &&
+        (compContext.spilloverChannels.has(trimmed) ||
+          compContext.spilloverChannelsLower.has(trimmed.toLowerCase()))
+      ) {
+        const compName = `${compContext.compPrefix}${trimmed}`;
+        if (!emitted.has(compName) && !hasExplicitKey(compName)) {
+          items.push(serializeWspTransformItem(compName, spec, indent));
+          emitted.add(compName);
+        }
       }
     }
-  });
+  }
   return `${indent}<Transformations>\n${items.join('\n')}\n${indent}</Transformations>`;
 }
 
@@ -152,6 +211,7 @@ function renderPopulationTree(
   visited: Set<string>,
   knownIds: Set<string>,
   transforms?: Record<string, TransformSpec>,
+  compContext?: WspCompContext,
 ): string {
   const children = gates.filter((g) => {
     if (visited.has(g.id)) return false;
@@ -165,9 +225,27 @@ function renderPopulationTree(
   if (children.length === 0) return '';
   const blocks = children.map((g) => {
     visited.add(g.id);
-    const sub = renderPopulationTree(gates, g.id, indent + '    ', visited, knownIds, transforms);
+    const sub = renderPopulationTree(
+      gates,
+      g.id,
+      indent + '    ',
+      visited,
+      knownIds,
+      transforms,
+      compContext,
+    );
     const subXml = sub ? `\n${indent}  <Subpopulations>\n${sub}\n${indent}  </Subpopulations>` : '';
-    const gateInner = serializeGatingMlGate(g, indent + '    ', { transforms, mode: 'wsp' });
+    const gateInner = serializeGatingMlGate(g, indent + '    ', {
+      transforms,
+      mode: 'wsp',
+      ...(compContext
+        ? {
+            wspCompPrefix: compContext.compPrefix,
+            wspCompChannels: compContext.spilloverChannels,
+            wspCompMatrixId: compContext.compMatrixId,
+          }
+        : {}),
+    });
     const eventsInsideAttr = g.complement === true ? ' eventsInside="0"' : '';
     return `${indent}<Population name="${escapeXml(g.name)}" annotation="" owningGroup="" expanded="1" sortPriority="10">
 ${indent}  <Graph smoothing="0" backColor="#ffffff" foreColor="#000000" type="Pseudocolor" fast="1"/>
@@ -196,10 +274,16 @@ export function writeWsp(options: {
   const sampleBlocks = options.samples.map((s, idx) => {
     const sid = s.sampleId ?? String(idx + 1);
     const uri = s.uri ?? `file:///${s.name}`;
+    const compContext = buildWspCompContext(sid, s.spillover);
     const spillXml = s.spillover
-      ? serializeSpilloverMatrixXml(`comp_${sid}`, `${s.name} Matrix`, s.spillover, '      ')
+      ? serializeSpilloverMatrixXml(
+          compContext?.compMatrixId ?? `comp_${sid}`,
+          `${s.name} Matrix`,
+          s.spillover,
+          '      ',
+        )
       : '';
-    const txXml = s.transforms ? serializeWspTransforms(s.transforms, '      ') : '';
+    const txXml = s.transforms ? serializeWspTransforms(s.transforms, '      ', compContext) : '';
     validateAcyclicParents(s.gates);
     const knownIds = new Set(s.gates.map((g) => g.id));
     const popTree = renderPopulationTree(
@@ -209,6 +293,7 @@ export function writeWsp(options: {
       new Set<string>(),
       knownIds,
       s.transforms,
+      compContext,
     );
     const subpops = popTree ? `\n        <Subpopulations>\n${popTree}\n        </Subpopulations>` : '';
 
