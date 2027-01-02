@@ -1,0 +1,1599 @@
+/*
+ * FlowCyto handbook: full-bleed stylesheet for FlowCytoHandbook.vue.
+ *
+ * Use it on a page with `layout: page`, inside one <div class="fc-handbook">.
+ * Every selector is .fc-* or nested under one, so the VitePress default theme is
+ * untouched. Colours come from the tokens in custom.css.
+ *
+ * Crimson (--gate) is reserved for gates, live gated values and failing states.
+ *
+ * Contents
+ *    1 Shell and type        2 Controls            3 Hero
+ *    4 Media theater         5 Quickstart          6 How it works
+ *    7 Workflow chooser      8 Vignette grid       9 Reader drawer
+ *   10 Guardrail lab        11 Validation, curtain, proof dialog
+ *   12 Tables and reference 13 Spotlight          14 Reduced motion
+ *   15 Print sheet
+ */
+
+/* ---------- 1. Shell and type ---------- */
+
+.fc-handbook {
+  --fc-gutter: clamp(16px, 3vw, 40px);
+  overflow-x: clip;
+  color: var(--text);
+  background: var(--panel);
+  font-family: var(--fc-sans);
+  font-size: 16px;
+  line-height: 1.55;
+}
+:where(.fc-handbook) :where(h1, h2, h3, h4, p, ul, ol, dl, dd, figure, pre) {
+  margin: 0;
+  padding: 0;
+}
+/* The mobile local nav would only offer "Return to top" here. */
+.Layout:has(.fc-handbook) .VPLocalNav {
+  display: none;
+}
+:where(.fc-handbook) :where(ul, ol) {
+  list-style: none;
+}
+:where(.fc-handbook, .fc-reader-shell, .fc-proof-dialog, .fc-spotlight) :where(img, video) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+:where(.fc-handbook, .fc-reader-shell, .fc-proof-dialog, .fc-spotlight)
+  :where(a, button, input, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.fc-wrap {
+  width: 100%;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding-inline: var(--fc-gutter);
+}
+.fc-section {
+  padding-block: clamp(52px, 6.5vw, 92px);
+  scroll-margin-top: var(--vp-nav-height, 64px);
+  border-top: 1px solid var(--line);
+}
+.fc-section.is-alt {
+  background: var(--bg);
+}
+.fc-section-head {
+  max-width: 720px;
+  margin-bottom: clamp(22px, 2.6vw, 34px);
+}
+.fc-section-head h2 {
+  color: var(--ink);
+  font-size: clamp(25px, 2.7vw, 34px);
+  font-weight: 600;
+  line-height: 1.16;
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+.fc-section-head p {
+  max-width: 62ch;
+  margin-top: 10px;
+  font-size: 16.5px;
+  text-wrap: pretty;
+}
+.fc-num {
+  font-family: var(--fc-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.fc-fine {
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.fc-handbook :not(pre) > code,
+.fc-reader-shell :not(pre) > code {
+  padding: 1px 5px;
+  color: var(--ink);
+  font: 500 0.87em var(--fc-mono);
+  background: var(--hover-bg);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 2. Controls ---------- */
+
+.fc-btn {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  min-height: 42px;
+  padding: 0 17px;
+  color: var(--ink);
+  font: 500 15px var(--fc-sans);
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.fc-btn:hover {
+  border-color: var(--soft);
+  background: color-mix(in srgb, var(--ink) 4%, var(--elev));
+}
+.fc-btn.is-primary {
+  color: var(--inverse);
+  background: var(--brand);
+  border-color: transparent;
+}
+.fc-btn.is-primary:hover {
+  background: color-mix(in srgb, var(--brand) 86%, var(--ink));
+}
+.fc-btn.is-small {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 13.5px;
+}
+.fc-link {
+  color: var(--brand);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--brand) 35%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.fc-link:hover {
+  text-decoration-color: currentColor;
+}
+
+/*
+ * Segmented control. Put <span class="seg-thumb glide"> first and set --seg-w and
+ * --seg-x on it, either as percentages for equal segments (width 100/n %, offset
+ * index * 100 %) or as pixels measured from the pressed button.
+ */
+.fc-segmented {
+  position: relative;
+  display: inline-grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  max-width: 100%;
+  padding: 3px;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  border-radius: 8px;
+}
+.fc-segmented > button {
+  position: relative;
+  z-index: 1;
+  min-height: 30px;
+  padding: 0 12px;
+  color: var(--text);
+  font: 500 13px var(--fc-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: color 0.15s;
+}
+.fc-segmented > button:hover {
+  color: var(--ink);
+}
+.fc-segmented > button:is([aria-pressed='true'], [aria-selected='true']) {
+  color: var(--ink);
+}
+.fc-segmented:not(.has-thumb) > button:is([aria-pressed='true'], [aria-selected='true']) {
+  background: var(--elev);
+  box-shadow: 0 0 0 1px var(--edge);
+}
+.fc-segmented .seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(var(--seg-w, 0px) - var(--seg-trim, 2px));
+  pointer-events: none;
+  background: var(--elev);
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--edge), 0 1px 2px rgba(0, 0, 0, 0.08);
+  transform: translateX(var(--seg-x, 0));
+}
+.fc-segmented .seg-thumb.glide {
+  transition: transform 0.24s var(--fc-ease), width 0.24s var(--fc-ease);
+}
+.dark .fc-segmented .seg-thumb {
+  background: #2a2a31;
+}
+.fc-segmented.is-scroll {
+  grid-auto-columns: max-content;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.fc-switch {
+  display: inline-flex;
+  gap: 9px;
+  align-items: center;
+  min-height: 34px;
+  color: var(--ink);
+  font: 500 13.5px var(--fc-sans);
+  cursor: pointer;
+  border-radius: 6px;
+}
+.fc-switch > i {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  background: var(--mute);
+  border-radius: 10px;
+  transition: background-color 0.18s;
+}
+.fc-switch > i::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  content: '';
+  background: var(--inverse);
+  border-radius: 50%;
+  transition: transform 0.18s var(--fc-ease);
+}
+.fc-switch[aria-checked='true'] > i {
+  background: var(--teal);
+}
+.fc-switch[aria-checked='true'] > i::after {
+  transform: translateX(14px);
+}
+
+/*
+ * Range input. With data-zones the track shows recommended and risky regions. Set
+ * the four boundaries as percentages of the track: --bad-lo, --good-lo, --good-hi,
+ * --bad-hi (crimson | amber | green | amber | crimson).
+ * data-zone="good | warn | bad" on the input colours the thumb.
+ */
+.fc-range {
+  --track: color-mix(in srgb, var(--ink) 18%, transparent);
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  cursor: pointer;
+  appearance: none;
+  background: none;
+  border-radius: 4px;
+}
+.fc-range[data-zones] {
+  --track: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--gate) 62%, transparent) 0 var(--bad-lo, 0%),
+    color-mix(in srgb, var(--amber) 55%, transparent) var(--bad-lo, 0%) var(--good-lo, 20%),
+    color-mix(in srgb, var(--success) 70%, transparent) var(--good-lo, 20%) var(--good-hi, 80%),
+    color-mix(in srgb, var(--amber) 55%, transparent) var(--good-hi, 80%) var(--bad-hi, 100%),
+    color-mix(in srgb, var(--gate) 62%, transparent) var(--bad-hi, 100%) 100%
+  );
+}
+.fc-range::-webkit-slider-runnable-track {
+  height: 4px;
+  background: var(--track);
+  border-radius: 2px;
+}
+.fc-range::-moz-range-track {
+  height: 4px;
+  background: var(--track);
+  border-radius: 2px;
+}
+.fc-range::-webkit-slider-thumb {
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  appearance: none;
+  background: var(--elev);
+  border: 2px solid var(--thumb, var(--ink));
+  border-radius: 50%;
+}
+.fc-range::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  background: var(--elev);
+  border: 2px solid var(--thumb, var(--ink));
+  border-radius: 50%;
+}
+.fc-range[data-zone='good'] {
+  --thumb: var(--success);
+}
+.fc-range[data-zone='warn'] {
+  --thumb: var(--amber);
+}
+.fc-range[data-zone='bad'] {
+  --thumb: var(--gate);
+}
+
+.fc-input {
+  width: 100%;
+  min-height: 42px;
+  padding: 0 13px;
+  color: var(--ink);
+  font: 400 15px var(--fc-sans);
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.fc-input::placeholder {
+  color: var(--mute);
+  opacity: 1;
+}
+
+/* ---------- 3. Hero ---------- */
+
+.fc-hero {
+  background: var(--bg);
+}
+.fc-hero > .fc-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1fr);
+  gap: clamp(28px, 3.6vw, 56px);
+  align-items: center;
+  padding-block: clamp(24px, 2.8vw, 44px) clamp(28px, 4vw, 56px);
+}
+.fc-hero-copy h1 {
+  color: var(--ink);
+  font-size: clamp(33px, 3.75vw, 52px);
+  font-weight: 600;
+  line-height: 1.06;
+  letter-spacing: -0.034em;
+  text-wrap: balance;
+}
+.fc-hero-copy > p {
+  max-width: 50ch;
+  margin-top: 18px;
+  font-size: clamp(16px, 1.25vw, 18px);
+  text-wrap: pretty;
+}
+.fc-hero-copy h1 span {
+  white-space: nowrap;
+}
+.fc-hero-copy > .fc-fine {
+  font-size: 13px;
+}
+.fc-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 26px;
+}
+.fc-hero-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 14px 22px;
+  margin-top: 32px;
+  padding-top: 20px;
+  border-top: 1px solid var(--edge);
+}
+.fc-hero-facts dt {
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fc-hero-facts > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+.fc-hero-facts dd {
+  color: var(--ink);
+  font: 600 21px/1.3 var(--fc-mono);
+  letter-spacing: -0.03em;
+}
+
+/* ---------- 4. Media theater ---------- */
+
+.fc-media-theater {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  overflow: hidden;
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.fc-media-stage {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: #0c0c0e;
+}
+.fc-media-stage > :is(img, video) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.fc-media-stage > .is-still {
+  display: none;
+}
+.fc-media-play {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  min-height: 34px;
+  padding: 0 12px;
+  color: #f4f4f6;
+  font: 500 13px var(--fc-sans);
+  cursor: pointer;
+  background: rgba(12, 12, 14, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 7px;
+}
+.fc-media-clips {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--edge);
+}
+.fc-media-clips button {
+  flex: 1;
+  padding: 11px 16px;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  border-bottom: 1px solid var(--line);
+  transition: background-color 0.15s;
+}
+.fc-media-clips button:last-child {
+  border-bottom: 0;
+}
+.fc-media-clips b {
+  display: block;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.fc-media-clips span {
+  display: block;
+  margin-top: 2px;
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fc-media-clips button:hover {
+  background: var(--hover-bg);
+}
+.fc-media-clips button:is([aria-pressed='true'], [aria-selected='true']) {
+  background: color-mix(in srgb, var(--brand) 9%, transparent);
+}
+.fc-media-clips button:is([aria-pressed='true'], [aria-selected='true']) b {
+  color: var(--brand);
+}
+.fc-media-clips button:is([aria-pressed='true'], [aria-selected='true']) span {
+  color: var(--text);
+}
+.fc-media-caption {
+  grid-column: 1 / -1;
+  padding: 11px 16px;
+  color: var(--mute);
+  font-size: 13.5px;
+  border-top: 1px solid var(--edge);
+}
+
+/* ---------- 5. Quickstart ---------- */
+
+.fc-quickstart {
+  display: grid;
+  grid-template-columns: minmax(0, 0.62fr) minmax(0, 1fr);
+  gap: clamp(22px, 3vw, 44px);
+  align-items: start;
+}
+.fc-steps {
+  counter-reset: fc-step;
+}
+.fc-steps > li {
+  position: relative;
+  padding: 0 0 20px 38px;
+  counter-increment: fc-step;
+}
+.fc-steps > li::before {
+  position: absolute;
+  top: 1px;
+  left: 0;
+  width: 24px;
+  color: var(--mute);
+  font: 500 15px var(--fc-mono);
+  content: counter(fc-step);
+}
+.fc-steps b {
+  display: block;
+  color: var(--ink);
+  font-weight: 600;
+}
+.fc-code-card {
+  min-width: 0;
+  overflow: hidden;
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.fc-code-head {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 42px;
+  padding: 4px 6px 4px 16px;
+  color: var(--mute);
+  font: 500 13px var(--fc-mono);
+  border-bottom: 1px solid var(--line);
+}
+.fc-copy {
+  min-width: 64px;
+  min-height: 32px;
+  margin-left: auto;
+  padding: 0 11px;
+  color: var(--brand);
+  font: 500 13px var(--fc-sans);
+  cursor: pointer;
+  border-radius: 6px;
+}
+.fc-copy:hover {
+  background: var(--hover-bg);
+}
+.fc-copy[data-copied='true'] {
+  color: var(--success);
+}
+.fc-code-card pre {
+  overflow-x: auto;
+  padding: 15px 0;
+  color: var(--ink);
+  font: 400 13.5px/1.7 var(--fc-mono);
+  tab-size: 2;
+}
+.fc-code-card pre code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: 16px;
+  font: inherit;
+}
+.fc-code-card .tok-cmd {
+  color: var(--brand);
+  font-weight: 500;
+}
+.fc-code-card .tok-flag {
+  color: var(--teal);
+}
+.fc-code-card .tok-str {
+  color: var(--amber);
+}
+.fc-code-card .tok-num {
+  color: var(--gate);
+}
+.fc-code-card .tok-key {
+  color: var(--brand);
+}
+.fc-code-card :is(.tok-com, .tok-out) {
+  color: var(--mute);
+}
+/* Re-add this class to a line whose content just changed. */
+.fc-code-card .diff-wash {
+  display: inline-block;
+  width: calc(100% + 32px);
+  margin-inline: -16px;
+  padding-inline: 16px;
+  animation: fc-diff-wash 1.1s ease-out;
+}
+@keyframes fc-diff-wash {
+  from {
+    background: color-mix(in srgb, var(--brand) 24%, transparent);
+  }
+  to {
+    background: transparent;
+  }
+}
+
+/* ---------- 6. How it works ---------- */
+
+.fc-pipeline {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  margin-bottom: 24px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--elev);
+}
+.fc-pipeline > li {
+  position: relative;
+  min-width: 0;
+  padding: 13px 16px 14px;
+}
+.fc-pipeline > li + li {
+  border-left: 1px solid var(--line);
+}
+.fc-pipeline > li + li::before {
+  position: absolute;
+  top: 50%;
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  content: '';
+  background: var(--elev);
+  border: solid var(--soft);
+  border-width: 1px 1px 0 0;
+  transform: translateY(-50%) rotate(45deg);
+}
+.fc-pipeline b {
+  display: block;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.fc-pipeline span {
+  display: block;
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fc-how-box {
+  display: grid;
+  grid-template-columns: minmax(0, 0.5fr) minmax(0, 1fr);
+  gap: clamp(20px, 2.8vw, 40px);
+  align-items: start;
+}
+.fc-how-box + .fc-how-box {
+  margin-top: clamp(32px, 4vw, 56px);
+}
+.fc-how-copy h3 {
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.014em;
+}
+.fc-how-copy p {
+  margin-top: 9px;
+  text-wrap: pretty;
+}
+.fc-how-demo {
+  min-width: 0;
+}
+
+/* ---------- 7. Workflow chooser ---------- */
+
+.fc-chooser {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.fc-chooser-options {
+  border-right: 1px solid var(--edge);
+}
+.fc-chooser-options button {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 18px;
+  color: var(--text);
+  font: 500 15px/1.4 var(--fc-sans);
+  text-align: left;
+  cursor: pointer;
+  border-bottom: 1px solid var(--line);
+}
+.fc-chooser-options > :last-child button,
+.fc-chooser-options > button:last-child {
+  border-bottom: 0;
+}
+.fc-chooser-options button:hover {
+  background: var(--hover-bg);
+}
+.fc-chooser-options button:is([aria-pressed='true'], [aria-checked='true'], [aria-selected='true']) {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--brand) 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 30%, transparent);
+}
+.fc-chooser-answer {
+  min-width: 0;
+  padding: clamp(18px, 2.4vw, 30px);
+}
+.fc-chooser-answer h3 {
+  color: var(--ink);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.014em;
+}
+.fc-chooser-answer > p {
+  margin-top: 8px;
+}
+.fc-chooser-answer .fc-code-card {
+  margin-top: 18px;
+  background: var(--panel);
+}
+.fc-chooser-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-top: 18px;
+}
+
+/* ---------- 8. Vignette grid ----------
+ * FLIP: measure, filter, set --dx/--dy on moved cards with .is-flip, then remove
+ * .is-flip on the next frame. Entering cards take .is-entering.
+ */
+
+.fc-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 18px;
+}
+.fc-filter-bar button {
+  min-height: 34px;
+  padding: 0 13px;
+  color: var(--text);
+  font: 500 13.5px var(--fc-sans);
+  cursor: pointer;
+  border: 1px solid var(--edge);
+  border-radius: 17px;
+}
+.fc-filter-bar button:hover {
+  border-color: var(--soft);
+}
+.fc-filter-bar button[aria-pressed='true'] {
+  color: var(--inverse);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.fc-filter-bar output {
+  margin-left: auto;
+  color: var(--mute);
+  font-size: 13.5px;
+}
+.fc-vignette-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+  gap: 14px;
+}
+.fc-vignette {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+  font: 400 14.5px/1.5 var(--fc-sans);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  transform: translate(var(--dx, 0), var(--dy, 0));
+  transition: transform 0.34s var(--fc-ease), opacity 0.2s, border-color 0.15s;
+}
+.fc-vignette:has(.fc-vignette-hit:focus-visible) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.fc-vignette-hit {
+  display: block;
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+.fc-vignette-hit:focus-visible {
+  outline: none;
+}
+.fc-vignette-hit::after {
+  position: absolute;
+  inset: 0;
+  content: '';
+}
+.fc-vignette.is-flip {
+  transition: none;
+}
+.fc-vignette.is-entering {
+  opacity: 0;
+}
+.fc-vignette:hover {
+  border-color: var(--soft);
+}
+.fc-vignette-art {
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--plot);
+  border-bottom: 1px solid var(--line);
+  border-radius: 9px 9px 0 0;
+}
+.fc-vignette-art > :is(img, svg, canvas) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.fc-vignette-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 14px 16px 15px;
+}
+.fc-vignette h3 {
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.008em;
+}
+.fc-vignette p {
+  margin-top: 5px;
+}
+.fc-vignette footer {
+  display: flex;
+  gap: 12px;
+  margin-top: auto;
+  padding-top: 12px;
+  color: var(--mute);
+  font-size: 13px;
+}
+
+/* ---------- 9. Reader drawer ----------
+ * Toggle data-open="true" on both elements, and keep the shell `inert` while closed.
+ */
+
+.fc-reader-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  visibility: hidden;
+  background: rgba(8, 8, 10, 0.52);
+  opacity: 0;
+  transition: opacity 0.22s, visibility 0s 0.22s;
+}
+.fc-reader-backdrop[data-open='true'] {
+  visibility: visible;
+  opacity: 1;
+  transition-delay: 0s;
+}
+.fc-reader-shell {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 71;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100vw);
+  visibility: hidden;
+  color: var(--text);
+  font: 400 16px/1.6 var(--fc-sans);
+  background: var(--panel);
+  border-left: 1px solid var(--edge);
+  box-shadow: var(--fc-shadow);
+  transform: translateX(100%);
+  transition: transform 0.3s var(--fc-ease), visibility 0s 0.3s;
+}
+.fc-reader-shell[data-open='true'] {
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+}
+.fc-reader-bar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 56px;
+  padding: 8px 12px 8px 24px;
+  border-bottom: 1px solid var(--edge);
+}
+.fc-reader-bar h2 {
+  min-width: 0;
+  margin: 0 auto 0 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-icon-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 38px;
+  height: 38px;
+  color: var(--text);
+  font: 500 17px var(--fc-sans);
+  cursor: pointer;
+  border-radius: 7px;
+}
+.fc-icon-btn:hover {
+  color: var(--ink);
+  background: var(--hover-bg);
+}
+.fc-icon-btn:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+.fc-reader-body {
+  flex: 1;
+  padding: 24px 24px 56px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.fc-reader-body > * {
+  margin-block: 0 16px;
+}
+.fc-reader-body h3 {
+  margin-top: 30px;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.fc-reader-body ul {
+  padding-left: 20px;
+  list-style: disc;
+}
+.fc-reader-body > :is(img, video, figure) {
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+
+/* ---------- 10. Guardrail lab ---------- */
+
+.fc-sandbox {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: clamp(18px, 2.2vw, 30px);
+  align-items: start;
+}
+.fc-sandbox-controls {
+  display: grid;
+  gap: 15px;
+}
+.fc-control {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1px 12px;
+  align-items: baseline;
+}
+.fc-control > label,
+.fc-control > .fc-control-label {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+}
+.fc-control > output {
+  color: var(--ink);
+  font: 500 13.5px var(--fc-mono);
+}
+.fc-control > :is(.fc-range, .fc-segmented, .fc-fine) {
+  grid-column: 1 / -1;
+}
+.fc-control > .fc-segmented {
+  margin-top: 5px;
+}
+.fc-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fc-sandbox-code {
+  grid-column: 1 / -1;
+}
+
+/* ---------- 11. Validation, curtain, proof dialog ---------- */
+
+.fc-validation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(20px, 2.8vw, 40px);
+  align-items: start;
+}
+.fc-proof-list > li {
+  border-bottom: 1px solid var(--edge);
+}
+.fc-proof-list > li:first-child {
+  border-top: 1px solid var(--edge);
+}
+.fc-proof-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 18px;
+  align-items: baseline;
+  width: 100%;
+  padding: 13px 4px;
+  color: var(--text);
+  font: 400 15px/1.45 var(--fc-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.fc-proof-row:hover {
+  background: var(--hover-bg);
+}
+.fc-proof-row > b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.fc-proof-row > strong {
+  color: var(--ink);
+  font: 600 16px var(--fc-mono);
+  letter-spacing: -0.02em;
+}
+.fc-proof-row > span {
+  grid-column: 1 / -1;
+  color: var(--mute);
+  font-size: 13.5px;
+}
+.fc-proof-row[aria-expanded='true'] > b,
+.fc-proof-row[aria-pressed='true'] > b {
+  color: var(--brand);
+}
+.fc-proof-detail {
+  padding: 2px 4px 16px;
+  font-size: 14.5px;
+}
+.fc-proof-figure {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  cursor: zoom-in;
+  background: #ffffff;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+
+.fc-compare-stage {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: pan-y;
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.fc-compare-stage > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.fc-compare-stage > img.is-top {
+  clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0);
+}
+.fc-compare-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--split, 50%);
+  width: 2px;
+  pointer-events: none;
+  background: var(--brand);
+  transform: translateX(-1px);
+}
+.fc-compare-line > i {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  color: var(--inverse);
+  font: 500 17px var(--fc-sans);
+  background: var(--brand);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.fc-compare-tag {
+  position: absolute;
+  bottom: 12px;
+  padding: 3px 9px;
+  font: 500 12.5px/1.5 var(--fc-sans);
+  pointer-events: none;
+  border-radius: 5px;
+}
+.fc-compare-tag.is-left {
+  left: 12px;
+  color: #0c0c0e;
+  background: #f4f4f6;
+}
+.fc-compare-tag.is-right {
+  right: 12px;
+  color: #f4f4f6;
+  background: #111114;
+}
+.fc-compare-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  pointer-events: none;
+  opacity: 0;
+}
+.fc-compare-stage:has(.fc-compare-range:focus-visible) {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+
+/* Native <dialog> elements opened with showModal(). */
+.fc-proof-dialog {
+  width: min(1480px, 96vw);
+  max-width: none;
+  max-height: 94vh;
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  color: var(--text);
+  font-family: var(--fc-sans);
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  box-shadow: var(--fc-shadow);
+}
+.fc-proof-dialog::backdrop,
+.fc-spotlight::backdrop {
+  background: rgba(8, 8, 10, 0.62);
+}
+.fc-proof-dialog > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 8px 7px 18px;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--elev);
+  border-bottom: 1px solid var(--edge);
+}
+.fc-proof-dialog > img {
+  width: 100%;
+}
+.fc-proof-dialog > p {
+  margin: 0;
+  padding: 12px 18px;
+  color: var(--mute);
+  font-size: 13.5px;
+}
+
+/* ---------- 12. Tables and reference ----------
+ * .is-stack turns each row into a labelled block on phones: give every <td> a
+ * data-label.
+ */
+
+.fc-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.fc-table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  border-collapse: collapse;
+}
+.fc-table tr {
+  background: none;
+  border: 0;
+}
+.fc-table :is(th, td) {
+  padding: 12px 22px 12px 0;
+  text-align: left;
+  vertical-align: top;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--edge);
+}
+.fc-table :is(th, td):last-child {
+  padding-right: 0;
+}
+.fc-table thead th {
+  padding-block: 8px;
+  color: var(--mute);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.fc-table tbody th,
+.fc-table td:first-child {
+  color: var(--ink);
+  font-weight: 500;
+}
+.fc-table .is-num {
+  font-family: var(--fc-mono);
+  text-align: right;
+}
+
+.fc-search {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.fc-search output {
+  flex: none;
+  color: var(--mute);
+  font-size: 13.5px;
+}
+.fc-ref-list {
+  columns: 2 380px;
+  column-gap: clamp(24px, 3.4vw, 48px);
+}
+.fc-ref-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 14px;
+  padding: 11px 0;
+  font-size: 14.5px;
+  border-bottom: 1px solid var(--line);
+  break-inside: avoid;
+}
+.fc-ref-item > code {
+  justify-self: start;
+}
+.fc-ref-item > p {
+  grid-column: 1 / -1;
+  color: var(--text);
+}
+.fc-ref-item mark,
+.fc-spotlight mark {
+  color: inherit;
+  background: color-mix(in srgb, var(--brand) 24%, transparent);
+  border-radius: 2px;
+}
+.fc-empty {
+  padding: 28px 0;
+  color: var(--mute);
+  text-align: center;
+}
+
+/* ---------- 13. Spotlight (Cmd/Ctrl K) ---------- */
+
+.fc-spotlight {
+  width: min(620px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(560px, 76vh);
+  margin: 12vh auto auto;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-family: var(--fc-sans);
+  background: var(--elev);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: var(--fc-shadow);
+}
+.fc-spotlight[open] {
+  display: flex;
+  flex-direction: column;
+}
+.fc-spotlight > input {
+  flex: none;
+  width: 100%;
+  height: 54px;
+  padding: 0 18px;
+  color: var(--ink);
+  font: 400 17px var(--fc-sans);
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--edge);
+  outline: none;
+}
+.fc-spotlight > input::placeholder {
+  color: var(--mute);
+  opacity: 1;
+}
+.fc-spotlight > ul {
+  flex: 1;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  list-style: none;
+}
+.fc-spotlight li {
+  display: flex;
+  gap: 14px;
+  align-items: baseline;
+  padding: 9px 12px;
+  color: var(--ink);
+  font-size: 15px;
+  cursor: pointer;
+  border-radius: 7px;
+}
+.fc-spotlight li > span {
+  margin-left: auto;
+  color: var(--mute);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.fc-spotlight li[aria-selected='true'] {
+  background: color-mix(in srgb, var(--brand) 13%, transparent);
+}
+.fc-spotlight li[aria-selected='true'] > span {
+  color: var(--text);
+}
+.fc-spotlight-empty {
+  padding: 14px 18px;
+  color: var(--mute);
+  font-size: 14.5px;
+}
+.fc-spotlight > footer {
+  display: flex;
+  gap: 16px;
+  padding: 8px 18px;
+  color: var(--mute);
+  font-size: 12.5px;
+  border-top: 1px solid var(--line);
+}
+.fc-kbd {
+  display: inline-block;
+  min-width: 20px;
+  padding: 0 5px;
+  color: var(--text);
+  font: 500 12px/1.6 var(--fc-mono);
+  text-align: center;
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 1080px) {
+  .fc-hero > .fc-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fc-hero > .fc-wrap {
+    padding-top: 32px;
+  }
+  .fc-sandbox {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fc-sandbox-controls {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    gap: 16px 28px;
+  }
+}
+@media (max-width: 900px) {
+  .fc-media-theater,
+  .fc-quickstart,
+  .fc-how-box,
+  .fc-chooser,
+  .fc-validation {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fc-media-clips {
+    flex-direction: row;
+    overflow-x: auto;
+    border-top: 1px solid var(--edge);
+    border-left: 0;
+    scroll-snap-type: x proximity;
+  }
+  .fc-media-clips button {
+    flex: 0 0 min(230px, 70vw);
+    border-right: 1px solid var(--line);
+    border-bottom: 0;
+    scroll-snap-align: start;
+  }
+  .fc-chooser-options {
+    border-right: 0;
+    border-bottom: 1px solid var(--edge);
+  }
+  .fc-pipeline {
+    grid-auto-flow: row;
+  }
+  .fc-pipeline > li + li {
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+  .fc-pipeline > li + li::before {
+    top: -5px;
+    left: 20px;
+    transform: rotate(135deg);
+  }
+}
+@media (max-width: 640px) {
+  .fc-section-head p {
+    font-size: 16px;
+  }
+  .fc-hero-actions .fc-btn {
+    flex: 1 1 auto;
+  }
+  .fc-segmented > button {
+    min-height: 38px;
+    padding-inline: 8px;
+  }
+  .fc-filter-bar button {
+    min-height: 40px;
+    border-radius: 20px;
+  }
+  .fc-reader-bar {
+    padding-left: 16px;
+  }
+  .fc-reader-body {
+    padding-inline: 16px;
+  }
+  .fc-spotlight > footer {
+    display: none;
+  }
+  .fc-table.is-stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .fc-table.is-stack,
+  .fc-table.is-stack :is(tbody, tr, th, td) {
+    display: block;
+    width: 100%;
+  }
+  .fc-table.is-stack tr {
+    padding: 13px 0;
+    border-bottom: 1px solid var(--edge);
+  }
+  .fc-table.is-stack :is(th, td) {
+    padding: 2px 0;
+    text-align: left;
+    border: 0;
+  }
+  .fc-table.is-stack td[data-label]::before {
+    display: block;
+    margin-top: 5px;
+    color: var(--mute);
+    font: 400 13px var(--fc-sans);
+    content: attr(data-label);
+  }
+}
+
+@media (max-width: 340px) {
+  .fc-segmented > button {
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+}
+
+/* ---------- 14. Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .fc-media-stage:has(> .is-still) > .is-motion {
+    display: none;
+  }
+  .fc-media-stage > .is-still {
+    display: block;
+  }
+  .fc-media-play {
+    display: none;
+  }
+  .fc-reader-shell,
+  .fc-reader-backdrop,
+  .fc-vignette,
+  .fc-segmented .seg-thumb.glide,
+  .fc-switch > i,
+  .fc-switch > i::after {
+    transition: none;
+  }
+  .fc-code-card .diff-wash {
+    animation: none;
+  }
+}
+
+/* ---------- 15. Print sheet ----------
+ * Put <section class="fc-print-sheet"> as a direct child of .fc-handbook. On
+ * screen it is hidden. In print it is the only thing shown, and it is sized for
+ * one Letter or A4 page.
+ *   <header><h1/><p/></header>
+ *   <div class="fc-print-cols"><section><h2/><ul|table|pre/></section>...</div>
+ *   <footer/>
+ */
+
+.fc-print-sheet {
+  display: none;
+}
+@media print {
+  @page {
+    size: portrait;
+    margin: 10mm 11mm;
+  }
+  html:has(.fc-print-sheet) {
+    color-scheme: light;
+  }
+  body:has(.fc-print-sheet),
+  .Layout:has(.fc-print-sheet) {
+    min-height: 0 !important;
+    background: #ffffff !important;
+    color: #111114 !important;
+  }
+  .fc-handbook {
+    color: #111114;
+    background: #ffffff;
+  }
+  .fc-handbook:has(> .fc-print-sheet) > :not(.fc-print-sheet) {
+    display: none !important;
+  }
+  .fc-print-sheet {
+    display: block;
+    max-height: 256mm;
+    overflow: hidden;
+    break-inside: avoid;
+    page-break-after: avoid;
+    color: #111114;
+    font: 400 8pt/1.38 var(--fc-sans);
+  }
+  .fc-print-sheet > header {
+    display: flex;
+    gap: 8mm;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 2mm;
+    border-bottom: 1.2pt solid #111114;
+  }
+  .fc-print-sheet h1 {
+    font-size: 14pt;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+  }
+  .fc-print-cols {
+    margin-top: 3.5mm;
+    columns: 2;
+    column-gap: 7mm;
+  }
+  .fc-print-cols > section {
+    margin-bottom: 3.4mm;
+    break-inside: avoid;
+  }
+  .fc-print-sheet h2 {
+    margin-bottom: 1mm;
+    color: #0369a1;
+    font-size: 9pt;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .fc-print-sheet ul {
+    padding-left: 3.4mm;
+    list-style: disc;
+  }
+  .fc-print-sheet table {
+    display: table;
+    width: 100%;
+    margin: 0;
+    font-size: 7.6pt;
+    border-collapse: collapse;
+  }
+  .fc-print-sheet :is(th, td) {
+    padding: 0.7mm 2mm 0.7mm 0;
+    text-align: left;
+    vertical-align: top;
+    border: 0;
+    border-bottom: 0.4pt solid #c8c8d0;
+  }
+  .fc-print-sheet pre {
+    padding: 1.4mm 2mm;
+    font: 400 7.2pt/1.45 var(--fc-mono);
+    white-space: pre-wrap;
+    border: 0.5pt solid #c8c8d0;
+    border-radius: 1mm;
+    overflow-wrap: anywhere;
+  }
+  .fc-print-sheet > footer {
+    margin-top: 2mm;
+    color: #55555e;
+    font-size: 7pt;
+  }
+}

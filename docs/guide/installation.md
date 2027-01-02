@@ -42,7 +42,7 @@ Verify installation:
 
 ```bash
 flowcyto --help
-flowcyto-mcp --help
+command -v flowcyto-mcp
 ```
 
 *(You can also run without global linking via `./node_modules/.bin/flowcyto`.)*

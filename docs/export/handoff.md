@@ -27,8 +27,8 @@ Or publish directly to a Notion page or database (with automatic database schema
 export NOTION_TOKEN="ntn_..."   # read from environment; never commit tokens
 flowcyto notion publish *.fcs \
   --workspace study.flowcyto.json \
-  --parent-page <page_or_db_id> \
-  --plots
+  --plots \
+  --parent-page <page_id>   # or --database <database_id> for Notion databases
 ```
 
 For built-in demo datasets, you can also embed live interactive plots inside Notion `/embed` blocks using `?embed=notion&fixture=...&sample=...&gate=...`. For private local `.fcs` files, use static PNG uploads or Markdown export so raw files stay on your machine.

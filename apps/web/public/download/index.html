@@ -84,6 +84,13 @@
         height: 30px;
         display: block;
       }
+      .topbar-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
       .nav-link {
         font-size: 13px;
         font-weight: 600;
@@ -416,7 +423,10 @@
         <img src="../flowcyto-icon.svg" alt="FlowCyto" />
         <span>FlowCyto</span>
       </a>
-      <a class="nav-link" href="../">Launch Web Studio →</a>
+      <div class="topbar-actions">
+        <a class="nav-link" href="../docs/">Handbook</a>
+        <a class="nav-link" href="../">Launch Web Studio →</a>
+      </div>
     </header>
 
     <main>
@@ -476,6 +486,7 @@
     <footer>
       <span id="release-status">Latest release on GitHub</span>
       <span>
+        <a href="../docs/">Handbook</a> ·
         <a href="https://github.com/jameshyojaelee/FlowCyto/releases/latest">All files &amp; SHA-256 checksums</a> ·
         <a href="https://github.com/jameshyojaelee/FlowCyto">GitHub Repository</a>
       </span>

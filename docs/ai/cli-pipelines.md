@@ -16,7 +16,7 @@ flowcyto qc *.fcs --min-good 0.85 --json
 flowcyto compensate sample.fcs --controls ./comp_controls --out sample_comp.fcs
 
 # Full-spectrum unmixing with Autofluorescence extraction (ols | wls | nnls)
-flowcyto unmix aurora.fcs --controls ./spectral_refs --method wls --autofluorescence --out unmixed.fcs
+flowcyto unmix aurora.fcs --controls ./spectral_refs --method ols --autofluorescence --out unmixed.fcs
 
 # Propose gates + FMO leakage check
 flowcyto gate sample_comp.fcs --propose --workspace study.flowcyto.json --sync

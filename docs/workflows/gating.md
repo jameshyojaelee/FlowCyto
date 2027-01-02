@@ -2,6 +2,12 @@
 
 FlowCyto represents every gating hierarchy as a deterministic **Directed Acyclic Graph (DAG)** supporting 6 gate geometries, multi-gate overlays, live drag-and-undo, and FMO boundary validation.
 
+<figure class="fc-doc-media">
+  <img class="is-motion" :src="$withBase('/media/demo-live-gating-fmo.webp')" alt="Live gating cascade and FMO boundary leakage audit in FlowCyto" width="1440" height="810" />
+  <img class="is-still" :src="$withBase('/media/demo-live-gating-fmo-still.webp')" alt="Live gating cascade and FMO boundary audit (reduced-motion still)" width="1440" height="810" />
+  <figcaption>Interactive biaxial gating cascade and FMO boundary check (static still shown automatically under reduced motion). Practice dragging live polygon vertices on the <a :href="$withBase('/#top')">Hero Cytometry Plate</a> or tune Logicle <code>W</code> and FMO α in the <a :href="$withBase('/#guardrail-lab')">Interactive Guardrail Lab</a>.</figcaption>
+</figure>
+
 ## Supported Gate Types
 
 1. **Polygon** — Arbitrary multi-vertex regions (e.g., Lymphocytes on `FSC-A` vs `SSC-A`, or singlets on `FSC-A` vs `FSC-H`).

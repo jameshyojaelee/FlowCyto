@@ -1,23 +1,374 @@
+/*
+ * FlowCyto documentation theme.
+ *
+ * Tokens match the Studio (apps/web/src/style.css). Light values sit on :root and
+ * dark values on VitePress's .dark class. handbook.css and the Vue exhibits read
+ * the same tokens, so change a colour here and it changes everywhere.
+ */
+@import '@fontsource/ibm-plex-sans/latin-400.css';
+@import '@fontsource/ibm-plex-sans/latin-500.css';
+@import '@fontsource/ibm-plex-sans/latin-600.css';
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-500.css';
+@import '@fontsource/ibm-plex-mono/latin-600.css';
+
+/* ---------- Tokens ---------- */
+
 :root {
-  --vp-c-brand-1: #0369a1;
-  --vp-c-brand-2: #0284c7;
-  --vp-c-brand-3: #0f766e;
-  --vp-c-brand-soft: rgba(2, 132, 199, 0.12);
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #0369a1 20%, #0f766e 85%);
-  --vp-home-hero-image-background-image: radial-gradient(
-    circle,
-    rgba(2, 132, 199, 0.18) 0%,
-    rgba(15, 118, 110, 0.08) 50%,
-    transparent 72%
-  );
-  --vp-home-hero-image-filter: blur(44px);
+  --bg: #f4f4f6;
+  --panel: #fafafa;
+  --elev: #ffffff;
+  --plot: #ffffff;
+  --ink: #111114;
+  --text: #3b3b42;
+  --mute: #6e6e78;
+  --inverse: #ffffff;
+  --brand: #0369a1;
+  --teal: #0f766e;
+  --gate: #be123c;
+  --success: #15803d;
+  --amber: #9a3412;
+  --line: rgba(0, 0, 0, 0.07);
+  --edge: rgba(0, 0, 0, 0.12);
+  --soft: rgba(0, 0, 0, 0.2);
+  --grid: rgba(0, 0, 0, 0.055);
+  --hover-bg: rgba(0, 0, 0, 0.045);
+  --fc-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  --fc-mono: 'IBM Plex Mono', 'SF Mono', ui-monospace, monospace;
+  --fc-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --fc-shadow: 0 16px 40px rgba(17, 17, 20, 0.16);
 }
 
 .dark {
-  --vp-c-brand-1: #38bdf8;
-  --vp-c-brand-2: #0ea5e9;
-  --vp-c-brand-3: #2dd4bf;
+  --bg: #0c0c0e;
+  --panel: #121215;
+  --elev: #18181c;
+  --plot: #0e0e11;
+  --ink: #f4f4f6;
+  --text: #d1d1d8;
+  --mute: #8e8e98;
+  --inverse: #0c0c0e;
+  --brand: #38bdf8;
+  --teal: #2dd4bf;
+  --gate: #fb7185;
+  --success: #4ade80;
+  --amber: #f59e0b;
+  --line: rgba(255, 255, 255, 0.07);
+  --edge: rgba(255, 255, 255, 0.13);
+  --soft: rgba(255, 255, 255, 0.22);
+  --grid: rgba(255, 255, 255, 0.06);
+  --hover-bg: rgba(255, 255, 255, 0.06);
+  --fc-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+/* ---------- VitePress variables ---------- */
+
+:root {
+  --vp-font-family-base: var(--fc-sans);
+  --vp-font-family-mono: var(--fc-mono);
+
+  --vp-c-bg: var(--panel);
+  --vp-c-bg-alt: var(--bg);
+  --vp-c-bg-elv: var(--elev);
+  --vp-c-bg-soft: var(--bg);
+  --vp-c-text-1: var(--ink);
+  --vp-c-text-2: var(--text);
+  --vp-c-text-3: var(--mute);
+  --vp-c-divider: var(--edge);
+  --vp-c-gutter: var(--line);
+  --vp-c-border: var(--edge);
+
+  --vp-c-brand-1: var(--brand);
+  --vp-c-brand-2: #075985;
+  --vp-c-brand-3: var(--brand);
+  --vp-c-brand-soft: rgba(3, 105, 161, 0.1);
+  --vp-c-tip-1: var(--teal);
+  --vp-c-tip-soft: rgba(15, 118, 110, 0.1);
+  --vp-c-warning-1: var(--amber);
+  --vp-c-warning-soft: rgba(154, 52, 18, 0.1);
+  --vp-c-danger-1: var(--gate);
+  --vp-c-danger-soft: rgba(190, 18, 60, 0.09);
+
+  --vp-button-brand-text: var(--inverse);
+  --vp-button-brand-hover-text: var(--inverse);
+  --vp-button-brand-active-text: var(--inverse);
+
+  --vp-code-block-bg: var(--elev);
+  --vp-code-font-size: 0.86em;
+  --vp-code-line-height: 1.65;
+  --vp-nav-bg-color: var(--panel);
+  --vp-sidebar-bg-color: var(--bg);
+  --vp-local-search-highlight-bg: rgba(3, 105, 161, 0.18);
+  --vp-local-search-highlight-text: var(--ink);
+
+  --vp-home-hero-name-color: var(--ink);
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
+}
+
+.dark {
+  --vp-c-brand-2: #7dd3fc;
   --vp-c-brand-soft: rgba(56, 189, 248, 0.14);
-  --vp-home-hero-name-background: linear-gradient(120deg, #7dd3fc 15%, #2dd4bf 85%);
+  --vp-c-tip-soft: rgba(45, 212, 191, 0.12);
+  --vp-c-warning-soft: rgba(245, 158, 11, 0.13);
+  --vp-c-danger-soft: rgba(251, 113, 133, 0.13);
+  --vp-local-search-highlight-bg: rgba(56, 189, 248, 0.28);
+}
+
+::selection {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--brand) 26%, transparent);
+}
+
+/* ---------- Navigation ---------- */
+
+.VPNavBarTitle .title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.VPSidebarItem.level-0 > .item .text {
+  font-size: 13px;
+  font-weight: 600;
+}
+.VPSidebarItem.level-1 .text {
+  font-size: 13.5px;
+}
+.VPSidebarItem.level-1.is-active > .item .text {
+  font-weight: 500;
+}
+
+/* ---------- Article typography ---------- */
+
+.vp-doc {
+  font-variant-numeric: lining-nums;
+}
+.vp-doc h1 {
+  font-size: clamp(28px, 3vw, 34px);
+  font-weight: 600;
+  line-height: 1.16;
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+.vp-doc h2 {
+  margin-top: 44px;
+  padding-top: 22px;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.014em;
+  text-wrap: balance;
+}
+.vp-doc h3 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.006em;
+}
+.vp-doc :is(p, li) {
+  text-wrap: pretty;
+}
+.vp-doc strong {
+  color: var(--ink);
+}
+.vp-doc a {
+  font-weight: 500;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+.vp-doc :not(pre) > code {
+  padding: 2px 5px;
+  color: var(--ink);
+  background: var(--hover-bg);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.vp-doc table {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+.vp-doc tr,
+.vp-doc tr:nth-child(2n) {
+  background: none;
+}
+.vp-doc th,
+.vp-doc td {
+  border-width: 0 0 1px;
+  padding: 9px 14px 9px 0;
+}
+.vp-doc th {
+  color: var(--mute);
+  font-weight: 500;
+  background: none;
+}
+.vp-doc .custom-block {
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+
+/* ---------- Media in articles ----------
+ * <figure class="fc-doc-media"><img|video|canvas|component/><figcaption/></figure>
+ * Add .is-still beside .is-motion to swap in a still image under reduced motion.
+ */
+
+.fc-doc-media {
+  margin: 26px 0;
+}
+.fc-doc-media > :is(img, video, canvas),
+.fc-doc-media > a > img {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--plot);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.fc-doc-media > video {
+  aspect-ratio: 16 / 9;
+}
+.fc-doc-media figcaption {
+  margin-top: 9px;
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.fc-doc-media > .is-still {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fc-doc-media:has(> .is-still) > .is-motion {
+    display: none;
+  }
+  .fc-doc-media > .is-still {
+    display: block;
+  }
+}
+
+/* ---------- Scroll progress ----------
+ * Drawn on the fixed nav with no extra markup or script. Browsers without scroll
+ * timelines can use <div class="fc-scroll-progress" style="--fc-progress: 0..1">.
+ */
+
+@keyframes fc-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+@supports (animation-timeline: scroll()) {
+  @media (min-width: 960px) {
+    .VPNav::after {
+      position: absolute;
+      inset: auto 0 0;
+      z-index: 2;
+      height: 2px;
+      content: '';
+      pointer-events: none;
+      background: var(--brand);
+      transform-origin: 0 50%;
+      animation: fc-progress linear both !important;
+      animation-duration: auto !important;
+      animation-timeline: scroll(root block) !important;
+    }
+  }
+  .fc-scroll-progress {
+    display: none;
+  }
+}
+@supports not (animation-timeline: scroll()) {
+  .fc-scroll-progress {
+    position: fixed;
+    inset: 0 0 auto;
+    z-index: 65;
+    height: 2px;
+    pointer-events: none;
+    background: var(--brand);
+    transform: scaleX(var(--fc-progress, 0));
+    transform-origin: 0 50%;
+  }
+}
+
+/* ---------- View Transition hooks ----------
+ * Theme switch: add .fc-vt-theme to <html>, set --fc-vt-x / --fc-vt-y (click
+ * point), then call document.startViewTransition(). The new theme opens as a
+ * circle from that point.
+ * Shared elements: .fc-vt-hero, .fc-vt-media and .fc-vt-reader name an element
+ * so it moves between states. Only one element may carry each class at a time.
+ */
+
+.fc-vt-hero {
+  view-transition-name: fc-hero;
+}
+.fc-vt-media {
+  view-transition-name: fc-media;
+}
+.fc-vt-reader {
+  view-transition-name: fc-reader;
+}
+::view-transition-group(*) {
+  animation-duration: 260ms;
+  animation-timing-function: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+html.fc-vt-theme::view-transition-old(root),
+html.fc-vt-theme::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: none;
+}
+html.fc-vt-theme::view-transition-new(root) {
+  animation: fc-theme-open 420ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+@keyframes fc-theme-open {
+  from {
+    clip-path: circle(0 at var(--fc-vt-x, 100%) var(--fc-vt-y, 0));
+  }
+  to {
+    clip-path: circle(150vmax at var(--fc-vt-x, 100%) var(--fc-vt-y, 0));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/* ---------- Print ---------- */
+
+/* VitePress shows its full link row from 768px, where this nav is wider than the bar. Keep the menu until 960px. */
+@media (min-width: 768px) and (max-width: 959px) {
+  .VPNavBar .content-body :is(.VPNavBarMenu, .VPNavBarExtra) {
+    display: none;
+  }
+  .VPNavBar .content-body .VPNavBarHamburger {
+    display: flex;
+  }
+  .VPNav .VPNavScreen.VPNavScreen {
+    display: block;
+  }
+}
+
+@media print {
+  .VPNav,
+  .VPLocalNav,
+  .VPSidebar,
+  .VPDocAside,
+  .VPDocFooter,
+  .VPFooter,
+  .aside,
+  .VPSkipLink,
+  .VPBackdrop,
+  .VPLocalSearchBox {
+    display: none !important;
+  }
+  .VPContent {
+    margin: 0 !important;
+    padding: 0 !important;
+  }
 }

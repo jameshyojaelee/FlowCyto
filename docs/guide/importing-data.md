@@ -8,7 +8,7 @@ FlowCyto reads raw listmode files and existing commercial workspaces directly in
 | :--- | :--- | :--- |
 | **FCS Listmode** | `.fcs` | FCS **2.0, 3.0, 3.1, and 3.2** (`HEADER`/`TEXT`/`DATA`, `F`/`D`/`I`/`A`, little- and big-endian, `$PnE`, multi-dataset `$NEXTDATA`, embedded `$SPILLOVER`) |
 | **Beckman Coulter** | `.lmd`, `.xit` | Chained `.lmd` listmode files and CytExpert `.xit` experiment/template/compensation files |
-| **FlowJo Workspaces** | `.wsp` | Imports FlowJo v10 gating hierarchies, groups, transforms, and compensation matrices (`flowcyto migrate legacy.wsp --out study.flowcyto.json`) |
+| **FlowJo Workspaces** | `.wsp` | Imports FlowJo v9/v10 gating hierarchies, groups, negated gates, transforms, and square compensation or rectangular spectral matrices (`flowcyto migrate legacy.wsp --out study.flowcyto.json`) |
 | **ISAC Standards** | `.acs`, `.xml` | Archival Cytometry Standard (`.acs`) ZIP bundles and **Gating-ML 2.0** XML gate definitions |
 | **FlowCyto Workspaces** | `.flowcyto.json` | Canonical, human-readable JSON workspace format with full provenance and deterministic SHA-256 recipe hashing |
 

@@ -1,6 +1,12 @@
 # Full-Spectrum Unmixing (OLS / WLS / NNLS + AF)
 
-**Full-spectrum flow cytometers** (such as the Cytek Aurora, Sony ID7000, and BD FACSymphony A5 SE) record every cell’s **entire emission spectrum** across dozens of detectors (e.g., 30–64 detectors across multiple lasers) instead of assigning one detector per fluorophore.
+**Full-spectrum flow cytometers** (such as the Cytek Aurora, Sony ID7000, BD FACSymphony A5 SE, and BD FACSDiscover S8) record every cell’s **entire emission spectrum** across dozens of detectors (e.g., 30–78 detectors across multiple lasers) instead of assigning one detector per fluorophore.
+
+<figure class="fc-doc-media">
+  <img class="is-motion" :src="$withBase('/media/demo-spectral-unmixing-af.webp')" alt="Full-spectrum unmixing comparing OLS, WLS, and NNLS with autofluorescence extraction" width="1440" height="810" />
+  <img class="is-still" :src="$withBase('/media/demo-spectral-unmixing-af-still.webp')" alt="Full-spectrum unmixing with autofluorescence extraction (reduced-motion still)" width="1440" height="810" />
+  <figcaption>Adding an unstained autofluorescence endmember isolates intrinsic background and collapses per-event RMS residuals (static still shown under reduced motion). Toggle OLS/WLS/NNLS and AF live in the <a :href="$withBase('/#how-it-works')">Interactive Spectral Lab</a> or test downstream gating impact in the <a :href="$withBase('/#guardrail-lab')">Guardrail Lab</a>.</figcaption>
+</figure>
 
 Because there are **more detectors than fluorophores**, you solve an overdetermined linear system (`y = M·x + ε`) to **unmix** each cell’s raw multi-detector spectrum `y` into fluorophore abundances `x` using reference spectral signatures `M` extracted from single-stain controls.
 
@@ -32,7 +38,7 @@ Every unmixed event also receives a **Root-Mean-Square (RMS) residual** measurin
 ```bash
 flowcyto unmix aurora_sample.fcs \
   --controls ./spectral_refs \
-  --method wls \
+  --method ols \
   --autofluorescence \
   --out aurora_unmixed.fcs
 ```

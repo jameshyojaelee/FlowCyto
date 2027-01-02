@@ -18,6 +18,7 @@ export default defineConfig({
     siteTitle: 'FlowCyto Guidebook',
 
     nav: [
+      { text: 'Handbook', link: '/' },
       { text: 'Quickstart', link: '/guide/quickstart' },
       { text: 'Workflows', link: '/workflows/spectral-unmixing' },
       { text: 'BYO AI (MCP)', link: '/ai/byo-ai' },

@@ -2,6 +2,12 @@
 
 Bad acquisition segments—clogged fluidics, air bubbles, unstable laser power, or margin-clipped detectors—silently corrupt downstream gating and clustering if left unchecked. FlowCyto runs time-series QC and panel health checks automatically.
 
+<figure class="fc-doc-media">
+  <img class="is-motion" :src="$withBase('/media/demo-peacoqc-umap-flowsom.webp')" alt="PeacoQC time-series anomaly ribbon paired with UMAP and FlowSOM clustering" width="1440" height="810" />
+  <img class="is-still" :src="$withBase('/media/demo-peacoqc-umap-flowsom-still.webp')" alt="PeacoQC time-series QC and UMAP/FlowSOM overview (reduced-motion still)" width="1440" height="810" />
+  <figcaption>PeacoQC highlights fluidics bursts and signal drift before UMAP/FlowSOM embedding (static still shown under reduced motion). Sweep MAD cutoffs and <code>--min-good</code> exit-code thresholds live in the <a :href="$withBase('/#guardrail-lab')">Interactive Guardrail Lab</a>.</figcaption>
+</figure>
+
 ## Time-Series Quality Control (PeacoQC / FlowAI Style)
 
 FlowCyto segments acquisition over the `Time` channel into bins and checks for:
