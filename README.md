@@ -6,8 +6,9 @@
 
   <p>
     <a href="https://jameshyojaelee.github.io/FlowCyto/download/"><img src="assets/btn-download.svg" alt="Download Desktop App" height="40" /></a>&nbsp;&nbsp;
-    <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="Install CLI &amp; MCP" height="40" /></a>&nbsp;&nbsp;
-    <a href="https://jameshyojaelee.github.io/FlowCyto/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
+    <a href="https://jameshyojaelee.github.io/FlowCyto/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>&nbsp;&nbsp;
+    <a href="https://jameshyojaelee.github.io/FlowCyto/docs/"><img src="assets/btn-guide.svg" alt="Interactive Guide Book" height="40" /></a>&nbsp;&nbsp;
+    <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="Install CLI &amp; MCP" height="40" /></a>
   </p>
 
   <p>
@@ -20,7 +21,7 @@
     <img src="assets/flowcyto-launch-reel.webp" alt="FlowCyto walkthrough: dragging gates across plots, UMAP and FlowSOM, light and dark modes, and panel diagnostics" width="100%" />
   </a>
   <br/>
-  <sub>28 s walkthrough · <a href="https://openscienceinfra.com/flowcyto/demos">Watch in 1440p</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/docs/">Documentation</a> · <a href="https://openscienceinfra.com/flowcyto">Website</a></sub>
+  <sub>28 s walkthrough · <a href="https://openscienceinfra.com/flowcyto/demos">Watch in 1440p</a> · <a href="https://jameshyojaelee.github.io/FlowCyto/docs/">Interactive Guide Book</a> · <a href="https://openscienceinfra.com/flowcyto">Website</a></sub>
 </div>
 
 ## What it does
